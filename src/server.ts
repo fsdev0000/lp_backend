@@ -254,17 +254,7 @@ const pingHandler = (_req: express.Request, res: express.Response) => {
 
 app.get('/ping', pingHandler);
 
-import { crmHealthService } from './modules/automation/monitoring/crmHealth.service';
-
-const crmHealthHandler = async (_req: express.Request, res: express.Response) => {
-  try {
-    const report = await crmHealthService.getHealthStatus();
-    const code = report.status === 'UNHEALTHY' ? 503 : 200;
-    res.status(code).json(report);
-  } catch (err: any) {
-    res.status(500).json({ status: 'UNHEALTHY', error: err?.message });
-  }
-};
+import { crmHealthService, crmHealthHandler } from './modules/automation/monitoring/crmHealth.service';
 
 app.get('/crm/health', crmHealthHandler);
 app.get('/api/crm/health', crmHealthHandler);

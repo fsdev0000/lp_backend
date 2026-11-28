@@ -32,6 +32,10 @@ export class InstagramAdapter {
   // In-memory connection fallback for resiliency
   private static memoryConnection: any = null;
 
+  public static resetMemoryConnectionForTests(): void {
+    InstagramAdapter.memoryConnection = null;
+  }
+
   constructor() {
     this.appId = process.env.META_APP_ID || '2399278297568224';
     this.appSecret = process.env.META_APP_SECRET || '';

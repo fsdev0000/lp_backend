@@ -436,6 +436,51 @@ export async function requireCrmAuth(req: Request, res: Response, next: NextFunc
 }
 
 /**
+ * Evaluates whether a request comes from an authenticated CRM session or verified CRM admin API key.
+ * Does not write HTTP responses; returns true if authenticated, false otherwise.
+ */
+export async function isCrmAuthenticated(req: Request): Promise<boolean> {
+  if (req.crmUser) return true;
+
+  const authHeader = String(req.headers.authorization || '').trim();
+  const apiKeyHeader = (req.headers['x-api-key'] || req.headers['x-api-token']) as string | undefined;
+
+  const crmAdminKeys = [process.env.ADMIN_API_KEY, process.env.CRM_API_KEY]
+    .map((k) => k?.trim())
+    .filter(Boolean) as string[];
+
+  const bearerToken = authHeader.startsWith('Bearer ')
+    ? authHeader.slice('Bearer '.length).trim()
+    : authHeader;
+
+  const candidateKey = apiKeyHeader?.trim() || bearerToken;
+  if (candidateKey && crmAdminKeys.includes(candidateKey)) {
+    return true;
+  }
+
+  if (!bearerToken) return false;
+  if (isTokenRevoked(bearerToken)) return false;
+
+  // 1. Internal signed CRM session token (lp_sess.*)
+  if (bearerToken.startsWith('lp_sess.')) {
+    const verified = verifyCrmSessionToken(bearerToken);
+    if (verified) {
+      const crmUser = crmUserFromSessionPayload(verified);
+      return Boolean(crmUser);
+    }
+    return false;
+  }
+
+  // 2. Supabase Auth JWT
+  const supabaseUser = await verifySupabaseToken(bearerToken);
+  if (supabaseUser) {
+    return !isSupabaseUserDeactivated(supabaseUser) && isStaffSupabaseUser(supabaseUser);
+  }
+
+  return false;
+}
+
+/**
  * Optional authentication: verifies session token if present, but does not block requests if omitted.
  */
 export async function optionalCrmAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
