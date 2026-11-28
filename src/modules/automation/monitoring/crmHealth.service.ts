@@ -1,6 +1,9 @@
+import { Request, Response } from 'express';
 import { automationPrisma } from '../state/transition';
 import { notificationService, getRecipientLists } from '../notifications/notification.service';
 import { notificationSettingsService } from '../notifications/settings.service';
+import { isCrmAuthenticated } from '../../../middleware/crmRoleAuth';
+import { InstagramAdapter } from '../../social/adapters/instagram.adapter';
 
 export interface PlatformHealthStatus {
   status: 'CONNECTED' | 'TOKEN_EXPIRING' | 'DISCONNECTED' | 'AUDIT_PENDING' | 'APPROVAL_PENDING';
@@ -195,15 +198,24 @@ export class CrmHealthService {
       }
     };
 
-    // Query social account connections with 5s timeout
+    // Query social account connections with 5s timeout (combines crm_social_accounts and social_account_connections)
     const fetchConnections = async (): Promise<any[]> => {
       try {
-        return await withTimeout(
-          automationPrisma.socialAccount.findMany({
-            where: { isActive: true },
-          }),
-          5000
-        );
+        const [crmAccounts, oauthConnections] = await Promise.all([
+          withTimeout<any[]>(
+            automationPrisma.socialAccount.findMany({
+              where: { isActive: true },
+            }),
+            5000
+          ).catch(() => []),
+          withTimeout<any[]>(
+            (automationPrisma as any).socialAccountConnection.findMany({
+              where: { status: { not: 'DISCONNECTED' } },
+            }),
+            5000
+          ).catch(() => []),
+        ]);
+        return [...(crmAccounts || []), ...(oauthConnections || [])];
       } catch {
         return [];
       }
@@ -231,28 +243,46 @@ export class CrmHealthService {
     // Platform 1: YouTube
     const ytAccount = connections.find((c) => c.platform === 'YOUTUBE');
     const ytDays = getDaysRemaining(ytAccount?.tokenExpiresAt);
+    const hasYtEnv = Boolean(
+      process.env.YOUTUBE_API_KEY ||
+      process.env.YOUTUBE_REFRESH_TOKEN ||
+      process.env.YOUTUBE_OAUTH_REFRESH_TOKEN
+    );
     const ytStatus: PlatformHealthStatus = {
       label: 'YouTube Data API v3',
-      status: ytAccount ? (ytDays !== null && ytDays < 7 ? 'TOKEN_EXPIRING' : 'CONNECTED') : 'DISCONNECTED',
+      status: ytAccount
+        ? (ytDays !== null && ytDays < 7 ? 'TOKEN_EXPIRING' : 'CONNECTED')
+        : (hasYtEnv ? 'CONNECTED' : 'DISCONNECTED'),
       tokenExpiresAt: ytAccount?.tokenExpiresAt ? new Date(ytAccount.tokenExpiresAt).toISOString() : null,
       daysUntilExpiry: ytDays,
       autoPublishEnabled: publishingFlags.youtube && !publishingFlags.dryRunGlobal,
       details: ytAccount
         ? 'YouTube Data API connected with verified OAuth credentials'
-        : 'YouTube account not connected',
+        : (hasYtEnv
+            ? 'YouTube Data API active via environment credentials'
+            : 'YouTube account not connected'),
     };
 
-    // Platform 2: Instagram
-    const igAccount = connections.find((c) => c.platform === 'INSTAGRAM');
+    // Platform 2: Instagram (reads active connection or environment token matching InstagramAnalyticsAdapter)
+    let igActiveConn: any = null;
+    try {
+      igActiveConn = await new InstagramAdapter().getActiveConnection();
+    } catch {}
+
+    const igAccount = connections.find((c) => c.platform === 'INSTAGRAM') || igActiveConn;
     const igDays = getDaysRemaining(igAccount?.tokenExpiresAt);
     const igStatus: PlatformHealthStatus = {
       label: 'Instagram Graph API Professional',
-      status: igAccount ? (igDays !== null && igDays < 7 ? 'TOKEN_EXPIRING' : 'CONNECTED') : 'DISCONNECTED',
+      status: igAccount
+        ? (igDays !== null && igDays < 7 ? 'TOKEN_EXPIRING' : 'CONNECTED')
+        : 'DISCONNECTED',
       tokenExpiresAt: igAccount?.tokenExpiresAt ? new Date(igAccount.tokenExpiresAt).toISOString() : null,
       daysUntilExpiry: igDays,
       autoPublishEnabled: publishingFlags.instagram && !publishingFlags.dryRunGlobal,
       details: igAccount
-        ? 'Meta Graph API active for @lioneleersteling'
+        ? (igAccount.accessToken === process.env.INSTAGRAM_ACCESS_TOKEN
+            ? 'Instagram Graph API active via environment access token'
+            : 'Meta Graph API active for @lioneleersteling')
         : 'Instagram Professional account not connected',
     };
 
@@ -388,3 +418,25 @@ export class CrmHealthService {
 }
 
 export const crmHealthService = new CrmHealthService();
+
+export const crmHealthHandler = async (req: Request, res: Response): Promise<void> => {
+  try {
+    const isAuthed = await isCrmAuthenticated(req);
+
+    // Finding 17: Public probe returns minimal status; hide internal platform diagnostics, token expiry, and flags
+    if (!isAuthed) {
+      res.status(200).json({
+        status: 'OK',
+        uptimeSeconds: Math.round(process.uptime()),
+        timestamp: new Date().toISOString(),
+      });
+      return;
+    }
+
+    const report = await crmHealthService.getHealthStatus();
+    const code = report.status === 'UNHEALTHY' ? 503 : 200;
+    res.status(code).json(report);
+  } catch (err: any) {
+    res.status(500).json({ status: 'UNHEALTHY', error: err?.message });
+  }
+};
