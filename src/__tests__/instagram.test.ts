@@ -8,6 +8,7 @@ import { InstagramService } from '../modules/social/services/instagram.service';
 import { InstagramAnalyticsAdapter } from '../modules/analytics/adapters/instagramAnalytics.adapter';
 import { InstagramPublishingService } from '../modules/content/services/instagramPublishing.service';
 import { InstagramAnalyticsSyncJob } from '../modules/analytics/jobs/instagramAnalyticsSyncJob';
+import { Ga4Adapter } from '../modules/analytics/adapters/ga4.adapter';
 import { socialPrisma } from '../modules/social/adapters/linkedin.adapter';
 import {
   generateAuthoritativeSignature,
@@ -90,6 +91,11 @@ describe('Meta Instagram Integration Suite', () => {
     });
     jest.spyOn(InstagramAnalyticsAdapter.prototype, 'getPosts').mockResolvedValue([]);
     jest.spyOn(InstagramAnalyticsSyncJob, 'runSync').mockResolvedValue(undefined as any);
+    jest.spyOn(Ga4Adapter.prototype, 'getInstagramWebsiteVisitors').mockResolvedValue({
+      totalVisitors: 15,
+      sessions: 18,
+      leads: 2,
+    });
   });
 
   afterEach(() => {

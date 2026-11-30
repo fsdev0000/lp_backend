@@ -497,6 +497,8 @@ export interface InstagramAnalyticsData {
   followerGrowth: number | null;
   followerGrowthFormatted: string | null;
   reach: number | null;
+  reachDays?: number | null;
+  reachLabel?: string | null;
   impressions: number | null;
   profileViews: number | null;
   engagementRate: number | null;
