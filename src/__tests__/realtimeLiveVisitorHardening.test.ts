@@ -104,38 +104,37 @@ describe('Realtime Live Visitors Hardening & Test Traffic Filtering', () => {
     });
   });
 
-  describe('2. Filtering out the team test traffic (internal traffic / test flag)', () => {
-    it('filters out internal and test visits tagged via testDataFilterName in runRealtimeReport', async () => {
+  describe('2. Realtime total active users query without unsupported dimensions', () => {
+    it('queries activeUsers without dimensions in Query 1 (preventing Realtime API schema errors)', async () => {
       const adapter = new Ga4Adapter();
 
-      // Mock the internal client.runRealtimeReport call
-      const mockClient = {
-        runRealtimeReport: jest.fn().mockImplementation((async (req: any) => {
-          // If query has testDataFilterName dimension, return rows with internal traffic + external traffic
-          if (req.dimensions?.[0]?.name === 'testDataFilterName') {
-            return [
-              {
-                rows: [
-                  { dimensionValues: [{ value: 'Internal Traffic' }], metricValues: [{ value: '4' }] },
-                  { dimensionValues: [{ value: 'Test Filter' }], metricValues: [{ value: '2' }] },
-                  { dimensionValues: [{ value: '(not set)' }], metricValues: [{ value: '11' }] },
-                ],
-              },
-            ];
-          }
-
-          // Breakdown query mock
+      const mockRunRealtimeReport = jest.fn().mockImplementation((async (req: any) => {
+        // Query 1: Total active users without dimensions
+        if (!req.dimensions) {
           return [
             {
               rows: [
-                {
-                  dimensionValues: [{ value: 'United Arab Emirates' }, { value: 'Dubai' }, { value: 'Home' }],
-                  metricValues: [{ value: '11' }],
-                },
+                { metricValues: [{ value: '11' }] },
               ],
             },
           ];
-        }) as any),
+        }
+
+        // Query 2: Breakdown query
+        return [
+          {
+            rows: [
+              {
+                dimensionValues: [{ value: 'United Arab Emirates' }, { value: 'Dubai' }, { value: 'Home' }],
+                metricValues: [{ value: '11' }],
+              },
+            ],
+          },
+        ];
+      }) as any);
+
+      const mockClient = {
+        runRealtimeReport: mockRunRealtimeReport,
         runReport: jest.fn(),
       };
 
@@ -145,26 +144,19 @@ describe('Realtime Live Visitors Hardening & Test Traffic Filtering', () => {
       const report = await adapter.runRealtimeReport('leadersperformance.ae');
 
       expect(report.status).toBe('healthy');
-      // 4 internal + 2 test must be filtered out, leaving only the 11 external visitors
       expect(report.activeUsers).toBe(11);
+
+      // Verify Query 1 did NOT include unsupported dimensions like testDataFilterName
+      const firstCall = mockRunRealtimeReport.mock.calls[0][0];
+      expect(firstCall.dimensions).toBeUndefined();
+      expect(firstCall.metrics).toEqual([{ name: 'activeUsers' }]);
     });
 
-    it('returns a real 0 when there are no external visitors (only test visits)', async () => {
+    it('returns null and error status when Realtime API fails (never fake zeros)', async () => {
       const adapter = new Ga4Adapter();
 
       const mockClient = {
-        runRealtimeReport: jest.fn().mockImplementation((async (req: any) => {
-          if (req.dimensions?.[0]?.name === 'testDataFilterName') {
-            return [
-              {
-                rows: [
-                  { dimensionValues: [{ value: 'Internal Traffic' }], metricValues: [{ value: '3' }] },
-                ],
-              },
-            ];
-          }
-          return [{ rows: [] }];
-        }) as any),
+        runRealtimeReport: jest.fn().mockRejectedValue(new Error('RESOURCE_EXHAUSTED')),
         runReport: jest.fn(),
       };
 
@@ -173,9 +165,9 @@ describe('Realtime Live Visitors Hardening & Test Traffic Filtering', () => {
 
       const report = await adapter.runRealtimeReport('leadersperformance.ae');
 
-      expect(report.status).toBe('healthy');
-      // Only internal visits exist; after filtering them out, count is 0
-      expect(report.activeUsers).toBe(0);
+      expect(report.status).toBe('error');
+      expect(report.activeUsers).toBeNull();
+      expect(report.error).toContain('RESOURCE_EXHAUSTED');
     });
   });
 });
