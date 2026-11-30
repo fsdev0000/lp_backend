@@ -236,56 +236,18 @@ export class Ga4Adapter implements IGa4Adapter {
     }
 
     try {
-      // Query 1: Total active users, excluding internal traffic / team test visits the same way GA4 reports do.
-      // In GA4, internal traffic defined by IP address or test flag is labeled via data filter dimension testDataFilterName.
-      let totalActiveUsers: number | null = null;
-      try {
-        const [filteredResponse] = await this.executeWithBackoff(async () => {
-          return this.client!.runRealtimeReport(
-            {
-              property: `properties/${target.propertyId}`,
-              dimensions: [{ name: 'testDataFilterName' }],
-              metrics: [{ name: 'activeUsers' }],
-            },
-            { timeout: GA4_TIMEOUT_MS }
-          );
-        });
+      // Query 1: Total active users without dimensions (Item 3.2: true unique count)
+      const [totalResponse] = await this.executeWithBackoff(async () => {
+        return this.client!.runRealtimeReport(
+          {
+            property: `properties/${target.propertyId}`,
+            metrics: [{ name: 'activeUsers' }],
+          },
+          { timeout: GA4_TIMEOUT_MS }
+        );
+      });
 
-        if (filteredResponse.rows && filteredResponse.rows.length > 0) {
-          let sum = 0;
-          for (const row of filteredResponse.rows) {
-            const filterName = (row.dimensionValues?.[0]?.value || '').toLowerCase();
-            const users = parseInt(row.metricValues?.[0]?.value || '0', 10);
-            if (isNaN(users) || users <= 0) continue;
-
-            const isInternalOrTest =
-              filterName.includes('internal') ||
-              filterName.includes('test') ||
-              filterName.includes('team') ||
-              filterName.includes('developer');
-
-            if (!isInternalOrTest) {
-              sum += users;
-            }
-          }
-          totalActiveUsers = sum;
-        } else {
-          totalActiveUsers = 0;
-        }
-      } catch (filterErr: any) {
-        // Fallback to query without dimension if testDataFilterName dimension is unsupported
-        const [totalResponse] = await this.executeWithBackoff(async () => {
-          return this.client!.runRealtimeReport(
-            {
-              property: `properties/${target.propertyId}`,
-              metrics: [{ name: 'activeUsers' }],
-            },
-            { timeout: GA4_TIMEOUT_MS }
-          );
-        });
-        const parsed = parseInt(totalResponse.rows?.[0]?.metricValues?.[0]?.value || '0', 10);
-        totalActiveUsers = isNaN(parsed) ? 0 : parsed;
-      }
+      const totalActiveUsers = parseInt(totalResponse.rows?.[0]?.metricValues?.[0]?.value || '0', 10);
 
       // Query 2: Breakdown by screen and country/city
       const [breakdownResponse] = await this.executeWithBackoff(async () => {
