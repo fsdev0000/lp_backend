@@ -16,6 +16,7 @@ export interface NewsletterEmailPayload {
   subject: string;
   campaignTitle: string;
   previewText?: string;
+  bodyText?: string;
   pdfUrl?: string | null;
   unsubscribeUrl: string;
   subscriberId: string;
@@ -41,7 +42,7 @@ export interface INewsletterEmailProvider {
 export class GhlNewsletterEmailProvider implements INewsletterEmailProvider {
   async sendCampaignEmail(payload: NewsletterEmailPayload): Promise<NewsletterSendResult> {
     try {
-      const { toEmail, firstName, subject, campaignTitle, previewText, pdfUrl, unsubscribeUrl, campaignKey } = payload;
+      const { toEmail, firstName, subject, campaignTitle, previewText, bodyText, pdfUrl, unsubscribeUrl, campaignKey } = payload;
 
       // 1. Resolve dynamic signed PDF attachment URL from Supabase Storage (bucket: news-letter)
       const pdfAttachmentUrl = await getNewsletterPdfAttachmentUrl(pdfUrl || campaignKey);
@@ -65,12 +66,14 @@ export class GhlNewsletterEmailProvider implements INewsletterEmailProvider {
 
       if (fs.existsSync(templatePath)) {
         const rawTemplate = fs.readFileSync(templatePath, 'utf8');
+        const defaultBody = 'Before setting your ambitions for 2027, consider who you need to become to achieve them.';
         html = renderTemplate(rawTemplate, {
           email: toEmail,
           first_name: firstName || 'Leader',
           campaign_title: campaignTitle,
           subject: subject,
           preview_text: previewText || '',
+          body_text: bodyText || defaultBody,
           pdf_url: pdfAttachmentUrl || 'https://leadersperformance.ae',
           unsubscribe_url: unsubscribeUrl,
         });
@@ -178,6 +181,7 @@ export async function getEligibleSubscribersForSend(cutoffDate: Date) {
 
 export interface CampaignSendOptions {
   previewText?: string;
+  bodyText?: string;
   subjectVariant?: string;
   enableAbTest?: boolean;
 }
@@ -305,12 +309,19 @@ export async function processNewsletterCampaignSend(campaignId: string, options?
         ? 'Before setting your ambitions for 2027, consider who you need to become to achieve them.'
         : undefined);
 
+    const bodyText =
+      options?.bodyText ||
+      (campaign.campaignKey === '2026-12'
+        ? 'Before setting your ambitions for 2027, consider who you need to become to achieve them.'
+        : undefined);
+
     const sendResult = await provider.sendCampaignEmail({
       toEmail: recipient.email,
       firstName: recipient.subscriber?.firstName,
       subject: recipientSubject,
       campaignTitle: campaign.title,
       previewText,
+      bodyText,
       pdfUrl: campaign.pdfPath,
       unsubscribeUrl,
       subscriberId: recipient.subscriberId,
