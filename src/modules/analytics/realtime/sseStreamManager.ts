@@ -3,7 +3,7 @@ import { Request, Response } from 'express';
 export class SseStreamManager {
   private static instance: SseStreamManager;
   private clientsByDomain: Map<string, Set<Response>> = new Map();
-  private lastActiveVisitorCountByDomain: Map<string, number> = new Map();
+  private lastActiveVisitorCountByDomain: Map<string, number | null> = new Map();
   private heartbeatInterval: NodeJS.Timeout | null = null;
 
   // Rate limiting & connection controls (Finding 14)
@@ -69,11 +69,11 @@ export class SseStreamManager {
     const hasInitialCount = this.lastActiveVisitorCountByDomain.has(canonicalDomain);
     const lastCount = hasInitialCount ? this.lastActiveVisitorCountByDomain.get(canonicalDomain) : null;
 
-    // Send initial connection acknowledgment and domain-specific active visitor state (null if not yet fetched)
+    // Send initial connection acknowledgment and domain-specific active visitor state (null if not yet fetched or if failed)
     res.write(`:connected\n\n`);
     res.write(
       `event: initial_state\ndata: ${JSON.stringify({
-        activeVisitors: lastCount,
+        activeVisitors: lastCount ?? null,
         domain: canonicalDomain,
         timestamp: new Date().toISOString(),
         clientCount: domainClients.size,
@@ -100,7 +100,7 @@ export class SseStreamManager {
     });
   }
 
-  public broadcastActiveVisitors(count: number, metadata: Record<string, any> = {}, targetDomain = 'leadersperformance.ae'): void {
+  public broadcastActiveVisitors(count: number | null, metadata: Record<string, any> = {}, targetDomain = 'leadersperformance.ae'): void {
     const canonicalDomain = this.normalizeDomain(targetDomain);
     this.lastActiveVisitorCountByDomain.set(canonicalDomain, count);
 

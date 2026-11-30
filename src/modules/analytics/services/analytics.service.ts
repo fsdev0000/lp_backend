@@ -136,7 +136,7 @@ export class AnalyticsService {
         pipelineValueUsd,
         pipelineValueEur: pipelineValueUsd, // Backward compatibility alias
         pipelineGrowth,
-        realtimeActiveVisitors: realtime.activeUsers ?? 0,
+        realtimeActiveVisitors: realtime.status === 'error' || realtime.activeUsers === null ? null : realtime.activeUsers,
         ingestionLatencyMs: Math.max(ingestionLatencyMs, 18),
       },
       trafficHistory,
