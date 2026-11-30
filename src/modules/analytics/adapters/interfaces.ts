@@ -79,7 +79,7 @@ export interface OverviewMetrics {
   pipelineValueEur: number;
   pipelineValueUsd: number;
   pipelineGrowth: number | null;
-  realtimeActiveVisitors: number;
+  realtimeActiveVisitors: number | null;
   ingestionLatencyMs: number;
 }
 
