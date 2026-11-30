@@ -40,13 +40,12 @@ describe('Instagram Analytics Reach Chunking (90-day & All-Time Ranges)', () => 
     jest.restoreAllMocks();
   });
 
-  it('queries 30-day chunks and sums reach for 90d range', async () => {
+  it('queries 30-day chunks from whole Dubai days and sums reach for 90d range', async () => {
     const requestedChunkUrls: string[] = [];
 
     const mockFetch = jest.fn().mockImplementation(async (url: any) => {
       const urlStr = String(url);
 
-      // Account profile query
       if (urlStr.includes('/17841427503988004?fields=')) {
         return {
           ok: true,
@@ -60,10 +59,8 @@ describe('Instagram Analytics Reach Chunking (90-day & All-Time Ranges)', () => 
         };
       }
 
-      // Insights queries
       if (urlStr.includes('/insights')) {
         requestedChunkUrls.push(urlStr);
-        // Each chunk returns reach: 100, impressions: 250, profile_views: 15
         return {
           ok: true,
           json: async () => ({
@@ -86,23 +83,47 @@ describe('Instagram Analytics Reach Chunking (90-day & All-Time Ranges)', () => 
     // 1. Must fetch in 30-day chunks (3 chunks for 90 days)
     expect(requestedChunkUrls).toHaveLength(3);
 
-    // 2. Each chunk must obey Meta's max 30-day window (until - since <= 30 * 86400)
-    for (const chunkUrl of requestedChunkUrls) {
+    // 2. Every chunk must start at 00:00:00 Dubai and end at 23:59:59 Dubai
+    const chunks = requestedChunkUrls.map((chunkUrl) => {
       const parsedUrl = new URL(chunkUrl);
-      const since = parseInt(parsedUrl.searchParams.get('since') || '0', 10);
-      const until = parseInt(parsedUrl.searchParams.get('until') || '0', 10);
-      expect(until - since).toBeLessThanOrEqual(30 * 86400);
-      expect(until).toBeGreaterThan(since);
+      return {
+        since: parseInt(parsedUrl.searchParams.get('since') || '0', 10),
+        until: parseInt(parsedUrl.searchParams.get('until') || '0', 10),
+      };
+    });
+
+    for (const chunk of chunks) {
+      expect(chunk.until - chunk.since).toBeLessThanOrEqual(30 * 86400);
+
+      const sinceDubaiTime = new Date(chunk.since * 1000).toLocaleTimeString('en-GB', {
+        timeZone: 'Asia/Dubai',
+      });
+      const untilDubaiTime = new Date(chunk.until * 1000).toLocaleTimeString('en-GB', {
+        timeZone: 'Asia/Dubai',
+      });
+
+      expect(sinceDubaiTime).toBe('00:00:00');
+      expect(untilDubaiTime).toBe('23:59:59');
     }
 
-    // 3. Reach is the sum across all 3 chunks (100 + 100 + 100 = 300)
+    // 3. No day in two chunks and no gap between adjacent chunks
+    // chunks are in reverse chronological order: chunk 0 is newest, chunk 1 is middle, chunk 2 is oldest
+    expect(chunks[0].since - chunks[1].until).toBe(1);
+    expect(chunks[1].since - chunks[2].until).toBe(1);
+
+    // 4. Reach is the sum across all 3 chunks (100 + 100 + 100 = 300)
     expect(data.reach).toBe(300);
     expect(data.impressions).toBe(750);
     expect(data.profileViews).toBe(45);
     expect(data.reachLabel).toBe('90d');
+    expect(data.reachDays).toBe(90);
+
+    // 5. Successful query is cached in accountCache
+    expect((InstagramAnalyticsAdapter as any).accountCache['90d']).toBeDefined();
+    expect((InstagramAnalyticsAdapter as any).accountCache['90d'].data.reach).toBe(300);
   });
 
-  it('queries 30-day chunks and sums reach for all-time range within Meta retention', async () => {
+  it('queries 30-day chunks from whole Dubai days for all-time range within Meta retention', async () => {
     const requestedChunkUrls: string[] = [];
 
     const mockFetch = jest.fn().mockImplementation(async (url: any) => {
@@ -142,14 +163,25 @@ describe('Instagram Analytics Reach Chunking (90-day & All-Time Ranges)', () => 
 
     const data = await adapter.getAccountAnalytics('all', true);
 
-    // All-time chunks cover Meta's full retention limit (90 days = 3 chunks)
     expect(requestedChunkUrls).toHaveLength(3);
 
-    for (const chunkUrl of requestedChunkUrls) {
+    const chunks = requestedChunkUrls.map((chunkUrl) => {
       const parsedUrl = new URL(chunkUrl);
-      const since = parseInt(parsedUrl.searchParams.get('since') || '0', 10);
-      const until = parseInt(parsedUrl.searchParams.get('until') || '0', 10);
-      expect(until - since).toBeLessThanOrEqual(30 * 86400);
+      return {
+        since: parseInt(parsedUrl.searchParams.get('since') || '0', 10),
+        until: parseInt(parsedUrl.searchParams.get('until') || '0', 10),
+      };
+    });
+
+    for (const chunk of chunks) {
+      const sinceDubaiTime = new Date(chunk.since * 1000).toLocaleTimeString('en-GB', {
+        timeZone: 'Asia/Dubai',
+      });
+      const untilDubaiTime = new Date(chunk.until * 1000).toLocaleTimeString('en-GB', {
+        timeZone: 'Asia/Dubai',
+      });
+      expect(sinceDubaiTime).toBe('00:00:00');
+      expect(untilDubaiTime).toBe('23:59:59');
     }
 
     // 150 * 3 = 450 reach
@@ -157,9 +189,10 @@ describe('Instagram Analytics Reach Chunking (90-day & All-Time Ranges)', () => 
     expect(data.impressions).toBe(1200);
     expect(data.profileViews).toBe(60);
     expect(data.reachLabel).toBe('last 90 days');
+    expect(data.reachDays).toBe(90);
   });
 
-  it('handles 7d range with a single chunk without extra chunk requests', async () => {
+  it('handles 7d range with a single whole-day chunk starting at 00:00:00 Dubai', async () => {
     const requestedChunkUrls: string[] = [];
 
     const mockFetch = jest.fn().mockImplementation(async (url: any) => {
@@ -199,15 +232,28 @@ describe('Instagram Analytics Reach Chunking (90-day & All-Time Ranges)', () => 
 
     const data = await adapter.getAccountAnalytics('7d', true);
 
-    // Exactly 1 chunk
     expect(requestedChunkUrls).toHaveLength(1);
+    const parsedUrl = new URL(requestedChunkUrls[0]);
+    const since = parseInt(parsedUrl.searchParams.get('since') || '0', 10);
+    const until = parseInt(parsedUrl.searchParams.get('until') || '0', 10);
+
+    const sinceDubaiTime = new Date(since * 1000).toLocaleTimeString('en-GB', {
+      timeZone: 'Asia/Dubai',
+    });
+    const untilDubaiTime = new Date(until * 1000).toLocaleTimeString('en-GB', {
+      timeZone: 'Asia/Dubai',
+    });
+    expect(sinceDubaiTime).toBe('00:00:00');
+    expect(untilDubaiTime).toBe('23:59:59');
+
     expect(data.reach).toBe(85);
     expect(data.impressions).toBe(190);
     expect(data.profileViews).toBe(12);
     expect(data.reachLabel).toBe('7d');
+    expect(data.reachDays).toBe(7);
   });
 
-  it('survives when one chunk fails and returns the sum of successful chunks', async () => {
+  it('returns null and does not cache when any chunk fails (never labels partial total as full range)', async () => {
     let callCount = 0;
 
     const mockFetch = jest.fn().mockImplementation(async (url: any) => {
@@ -228,7 +274,7 @@ describe('Instagram Analytics Reach Chunking (90-day & All-Time Ranges)', () => 
 
       if (urlStr.includes('/insights')) {
         callCount++;
-        // Second chunk fails with 400
+        // Second chunk fails with HTTP 400
         if (callCount === 2) {
           return { ok: false, status: 400 };
         }
@@ -237,6 +283,8 @@ describe('Instagram Analytics Reach Chunking (90-day & All-Time Ranges)', () => 
           json: async () => ({
             data: [
               { name: 'reach', total_value: { value: 100 } },
+              { name: 'views', total_value: { value: 200 } },
+              { name: 'profile_views', total_value: { value: 10 } },
             ],
           }),
         };
@@ -249,7 +297,14 @@ describe('Instagram Analytics Reach Chunking (90-day & All-Time Ranges)', () => 
 
     const data = await adapter.getAccountAnalytics('90d', true);
 
-    // Two chunks succeeded (100 + 100 = 200)
-    expect(data.reach).toBe(200);
+    // Partial total (100) must NOT be returned or labelled as 90d
+    expect(data.reach).toBeNull();
+    expect(data.impressions).toBeNull();
+    expect(data.profileViews).toBeNull();
+    expect(data.reachLabel).toBeNull();
+    expect(data.reachDays).toBeNull();
+
+    // Partial failure must NOT be cached in memory
+    expect((InstagramAnalyticsAdapter as any).accountCache['90d']).toBeUndefined();
   });
 });
