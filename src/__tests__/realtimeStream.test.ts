@@ -97,35 +97,32 @@ describe('Realtime SSE Stream & Analytics Route Security', () => {
     });
   });
 
-  it('connects to stream via ?token= query parameter (EventSource mode)', (done) => {
-    const server = app.listen(0, () => {
-      const port = (server.address() as any).port;
+  it('strictly refuses query-parameter tokens (?token=) even with a valid session token (401)', async () => {
+    const res = await request(app).get(
+      `/api/v1/analytics/realtime/stream?domain=leadersperformance.ae&token=${encodeURIComponent(validAdminToken)}`
+    );
+    expect(res.status).toBe(401);
+    expect(res.body.code).toBe('UNAUTHORIZED');
+    expect(res.body.error).toContain('Passing authentication tokens or API keys via query parameters is not permitted');
+  });
 
-      const req = http.get(
-        `http://localhost:${port}/api/v1/analytics/realtime/stream?domain=leadersperformance.ae&token=${encodeURIComponent(
-          validAdminToken
-        )}`,
-        (res: any) => {
-          expect(res.statusCode).toBe(200);
-          expect(res.headers['content-type']).toBe('text/event-stream');
+  it('strictly refuses query-parameter API keys (?token= or ?accessToken=) to prevent credential logging (401)', async () => {
+    const adminKey = 'test-admin-api-key-for-stream';
+    const crmKey = 'test-crm-api-key-for-stream';
+    process.env.ADMIN_API_KEY = adminKey;
+    process.env.CRM_API_KEY = crmKey;
 
-          let buffer = '';
-          res.on('data', (chunk: Buffer) => {
-            buffer += chunk.toString();
-            if (buffer.includes('initial_state')) {
-              expect(buffer).toContain(':connected');
-              expect(buffer).toContain('initial_state');
-              res.destroy();
-              server.close(done);
-            }
-          });
-        }
-      );
+    const resAdmin = await request(app).get(
+      `/api/v1/analytics/realtime/stream?token=${adminKey}`
+    );
+    expect(resAdmin.status).toBe(401);
+    expect(resAdmin.body.code).toBe('UNAUTHORIZED');
 
-      req.on('error', (err: any) => {
-        server.close(() => done(err));
-      });
-    });
+    const resCrm = await request(app).get(
+      `/api/v1/analytics/realtime/stream?accessToken=${crmKey}`
+    );
+    expect(resCrm.status).toBe(401);
+    expect(resCrm.body.code).toBe('UNAUTHORIZED');
   });
 
   it('enforces per-IP connection limit using req.ip and prevents bypass via spoofed X-Forwarded-For', async () => {

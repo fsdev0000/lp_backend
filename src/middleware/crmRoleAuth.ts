@@ -508,16 +508,20 @@ export async function optionalCrmAuth(req: Request, res: Response, next: NextFun
 
 /**
  * Stream-level authentication middleware for SSE / realtime endpoints.
- * Accepts CRM session token via standard Authorization header OR query parameter (?token= or ?accessToken=)
- * to support EventSource clients and direct fetch streams alike, then validates workspace authorization.
+ * Requires CRM authentication strictly via the Authorization header (Bearer token).
+ * Query parameter tokens/API keys (?token= or ?accessToken=) are explicitly rejected
+ * to prevent leaking credentials into URL query strings, browser history, and proxy/access logs.
  */
 export async function requireStreamAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
-  if (!req.headers.authorization) {
-    const queryToken = (req.query.token as string) || (req.query.accessToken as string);
-    if (typeof queryToken === 'string' && queryToken.trim().length > 0) {
-      req.headers.authorization = `Bearer ${queryToken.trim()}`;
-    }
+  if (req.query?.token !== undefined || req.query?.accessToken !== undefined) {
+    res.status(401).json({
+      success: false,
+      code: 'UNAUTHORIZED',
+      error: 'Passing authentication tokens or API keys via query parameters is not permitted. Use the Authorization header.',
+    });
+    return;
   }
+
   await requireCrmAuth(req, res, () => {
     requireWorkspaceAuth(req, res, next);
   });

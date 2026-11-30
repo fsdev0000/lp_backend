@@ -15,7 +15,7 @@ analyticsRoutes.post('/clarity/webhook', controller.ingestClarityWebhook);
 /**
  * @route GET /api/v1/analytics/realtime/stream
  * @desc Persistent Server-Sent Events (SSE) stream for live active visitor ticker
- * @access Protected SSE stream (requires valid CRM session via Authorization header or ?token=)
+ * @access Protected SSE stream (requires valid CRM session via Authorization header)
  */
 analyticsRoutes.get('/realtime/stream', requireStreamAuth, controller.streamRealtime);
 
