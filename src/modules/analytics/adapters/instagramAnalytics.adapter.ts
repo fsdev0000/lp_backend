@@ -5,7 +5,13 @@ import {
   InstagramPostDetailRow,
 } from './interfaces';
 import { InstagramAdapter } from '../../social/adapters/instagram.adapter';
-import { resolveWindow, dubaiDateToStartOfDayUtc, dubaiDateToEndOfDayUtc } from '../utils/dateRange';
+import { resolveWindow, dubaiDateToStartOfDayUtc, dubaiDateToEndOfDayUtc, formatDubaiDateString } from '../utils/dateRange';
+
+function addDubaiDays(dateStr: string, days: number): string {
+  const d = new Date(`${dateStr}T12:00:00+04:00`);
+  d.setDate(d.getDate() + days);
+  return formatDubaiDateString(d);
+}
 
 const prisma = new PrismaClient();
 
@@ -100,7 +106,7 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
       }
 
       // 4. Query Insights metrics (Meta Graph API limits a single query to 30 days).
-      // For long periods (e.g. 90d, all-time), fetch in 30-day chunks and sum them up.
+      // For long periods (e.g. 90d, all-time), fetch in whole Dubai day 30-day chunks and sum them up.
       let reach: number | null = null;
       let reachDays: number | null = null;
       let reachLabel: string | null = null;
@@ -108,72 +114,86 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
       let profileViews: number | null = null;
       let followerGrowth: number | null = null;
       let followerGrowthFormatted: string | null = null;
+      let allChunksSucceeded = false;
 
       try {
-        // Item 17: Dubai days, like every other range in the CRM (were UTC days).
-        const rawStartUnix = Math.floor(dubaiDateToStartOfDayUtc(win.startDate).getTime() / 1000);
-        const endUnix = Math.floor(dubaiDateToEndOfDayUtc(win.endDate).getTime() / 1000);
-        const CHUNK_SECONDS = 30 * 86400;
         // Meta Graph API Instagram insights retention is up to 90 days. Cap lookback so range 'all' does not query 2015.
-        const MAX_RETENTION_SECONDS = 90 * 86400;
-        const startUnix = Math.max(rawStartUnix, endUnix - MAX_RETENTION_SECONDS);
+        // In Dubai whole days: 90 days back from win.endDate is addDubaiDays(win.endDate, -89) (90 whole days).
+        const maxRetentionStartDate = addDubaiDays(win.endDate, -89);
+        const effectiveStartDate = win.startDate < maxRetentionStartDate ? maxRetentionStartDate : win.startDate;
 
-        // Build 30-day non-overlapping chunks backwards from endUnix down to startUnix
-        const chunks: Array<{ since: number; until: number }> = [];
-        let currentUntil = endUnix;
-        while (currentUntil > startUnix) {
-          const currentSince = Math.max(startUnix, currentUntil - CHUNK_SECONDS);
-          chunks.push({ since: currentSince, until: currentUntil });
-          currentUntil = currentSince - 1;
+        // Build 30-day non-overlapping chunks from whole Dubai days (since = 00:00:00 Dubai, until = 23:59:59 Dubai)
+        const chunks: Array<{ since: number; until: number; startDate: string; endDate: string }> = [];
+        let curEnd = win.endDate;
+
+        while (curEnd >= effectiveStartDate) {
+          const targetStart = addDubaiDays(curEnd, -29);
+          const curStart = targetStart < effectiveStartDate ? effectiveStartDate : targetStart;
+          chunks.push({
+            startDate: curStart,
+            endDate: curEnd,
+            since: Math.floor(dubaiDateToStartOfDayUtc(curStart).getTime() / 1000),
+            until: Math.floor(dubaiDateToEndOfDayUtc(curEnd).getTime() / 1000),
+          });
+          curEnd = addDubaiDays(curStart, -1);
         }
 
         let totalReach = 0;
         let totalImpressions = 0;
         let totalProfileViews = 0;
-        let hasReach = false;
-        let hasImpressions = false;
-        let hasProfileViews = false;
+        let successfulChunks = 0;
 
         for (const chunk of chunks) {
           try {
             const insightsUrl = `https://graph.facebook.com/v21.0/${accountId}/insights?metric=views,profile_views,reach&metric_type=total_value&period=day&since=${chunk.since}&until=${chunk.until}&access_token=${token}`;
             const insightsRes = await fetch(insightsUrl);
 
-            if (insightsRes.ok) {
-              const insData = (await insightsRes.json()) as any;
-              const rows = insData.data || [];
-              for (const row of rows) {
-                const val = typeof row.total_value?.value === 'number'
-                  ? row.total_value.value
-                  : (row.values || []).reduce((acc: number, v: any) => acc + (v.value || 0), 0);
-                if (typeof val === 'number') {
-                  if (row.name === 'reach') {
-                    totalReach += val;
-                    hasReach = true;
-                  }
-                  if (row.name === 'views' || row.name === 'impressions') {
-                    totalImpressions += val;
-                    hasImpressions = true;
-                  }
-                  if (row.name === 'profile_views') {
-                    totalProfileViews += val;
-                    hasProfileViews = true;
-                  }
+            if (!insightsRes.ok) {
+              break;
+            }
+
+            const insData = (await insightsRes.json()) as any;
+            if (insData.error) {
+              break;
+            }
+
+            const rows = insData.data || [];
+
+            for (const row of rows) {
+              const val = typeof row.total_value?.value === 'number'
+                ? row.total_value.value
+                : (row.values || []).reduce((acc: number, v: any) => acc + (v.value || 0), 0);
+              if (typeof val === 'number') {
+                if (row.name === 'reach') {
+                  totalReach += val;
+                }
+                if (row.name === 'views' || row.name === 'impressions') {
+                  totalImpressions += val;
+                }
+                if (row.name === 'profile_views') {
+                  totalProfileViews += val;
                 }
               }
             }
+
+            successfulChunks++;
           } catch {
-            // Non-blocking per chunk
+            break;
           }
         }
 
-        if (hasReach) {
+        // Only accept metrics if ALL chunks succeeded. A failed chunk never gives a number labelled as the full range.
+        if (successfulChunks === chunks.length && chunks.length > 0) {
+          allChunksSucceeded = true;
           reach = totalReach;
-          reachDays = Math.round((endUnix - startUnix) / 86400);
+          impressions = totalImpressions;
+          profileViews = totalProfileViews;
+          reachDays = Math.round(
+            (dubaiDateToEndOfDayUtc(win.endDate).getTime() - dubaiDateToStartOfDayUtc(effectiveStartDate).getTime()) /
+              86400000
+          );
           reachLabel = range === 'all' ? `last ${reachDays} days` : `${range}`;
         }
-        if (hasImpressions) impressions = totalImpressions;
-        if (hasProfileViews) profileViews = totalProfileViews;
       } catch (e: any) {
         console.warn('[InstagramAnalyticsAdapter] Insights query notice:', e?.message);
       }
@@ -206,14 +226,14 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         isFallback: false,
       };
 
-      // Persist in memory cache
-      InstagramAnalyticsAdapter.accountCache[range] = {
-        data: result,
-        cachedAt: now,
-      };
-
-      // Persist snapshot to database asynchronously
-      this.persistSnapshot(result).catch(() => {});
+      // Persist in memory cache and snapshot ONLY if all chunks succeeded
+      if (allChunksSucceeded) {
+        InstagramAnalyticsAdapter.accountCache[range] = {
+          data: result,
+          cachedAt: now,
+        };
+        this.persistSnapshot(result).catch(() => {});
+      }
 
       return result;
     } catch (err: any) {
