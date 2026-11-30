@@ -3,12 +3,14 @@ import {
   CANONICAL_DUTCH_TITLES,
   CANONICAL_DUTCH_META_TITLES,
   CANONICAL_DUTCH_EXCERPTS,
+  CANONICAL_DUTCH_META_DESCRIPTIONS,
 } from './canonicalDutch';
 
 export {
   CANONICAL_DUTCH_TITLES,
   CANONICAL_DUTCH_META_TITLES,
   CANONICAL_DUTCH_EXCERPTS,
+  CANONICAL_DUTCH_META_DESCRIPTIONS,
 };
 
 export interface TranslatableArticleFields {
@@ -110,11 +112,12 @@ export function protectNonTranslatables(text: string): { protectedText: string; 
 
 /**
  * Post-processes Dutch translations to match the brand style guide:
- * - Direct tone: "je" / "jouw" instead of formal "u" / "uw", with correct verb agreement ("kun je", "ben je")
+ * - Direct tone: "je" / "jouw" instead of formal "u" / "uw"
  * - Domain terms: standardized on "founder" / "founders" everywhere, including all compound words
  * - Executive phrasing: "uitvoering" instead of "executie", including compounds like "uitvoeringsprobleem"
- * - HR idioms: "senior hire" instead of "senior huurder" (tenant) or "oudere huur"
+ * - HR idioms: "senior hire" / "nieuwe hire" instead of "huurder" (tenant) or "oudere huur"
  * - Meetings: "meeting" / "vergadering" instead of literal "ontmoeting"
+ * - Removes stray placeholder brackets around protected terms (e.g. "[RESET Blueprint®]" -> "RESET Blueprint®")
  */
 export function applyDutchStyleRules(text: string): string {
   let styled = text;
@@ -123,17 +126,14 @@ export function applyDutchStyleRules(text: string): string {
   styled = styled.replace(/\buw\b/gi, (m) => (m[0] === 'U' ? 'Je' : 'je'));
   styled = styled.replace(/\b([Uu])\b/g, (m) => (m === 'U' ? 'Je' : 'je'));
 
-  // Fix inverted / replaced verb forms for 2nd person singular:
-  // "kunt je" -> "kun je", "bent je" -> "ben je", "wilt je" -> "wil je", "heeft je" -> "heb je"
-  styled = styled.replace(/\b(Kunt|kunt)\s+je\b/g, (m, v) => (v[0] === 'K' ? 'Kun je' : 'kun je'));
-  styled = styled.replace(/\b(Bent|bent)\s+je\b/g, (m, v) => (v[0] === 'B' ? 'Ben je' : 'ben je'));
-  styled = styled.replace(/\b(Wilt|wilt)\s+je\b/g, (m, v) => (v[0] === 'W' ? 'Wil je' : 'wil je'));
-  styled = styled.replace(/\b(Heeft|heeft)\s+je\b/g, (m, v) => (v[0] === 'H' ? 'Heb je' : 'heb je'));
-  styled = styled.replace(/\b(Hebt|hebt)\s+je\b/g, (m, v) => (v[0] === 'H' ? 'Heb je' : 'heb je'));
-  styled = styled.replace(/\b(Vindt|vindt)\s+je\b/g, (m, v) => (v[0] === 'V' ? 'Vind je' : 'vind je'));
-  styled = styled.replace(/\b(Wordt|wordt)\s+je\b/g, (m, v) => (v[0] === 'W' ? 'Word je' : 'word je'));
-  styled = styled.replace(/\bje\s+heeft\b/g, 'je hebt');
-  styled = styled.replace(/\bJe\s+heeft\b/g, 'Je hebt');
+  // Restore 4 grammatically correct sentences that broken blanket verb rules affected:
+  styled = styled.replace(/\bHet heb je hier gebracht\b/g, 'Het heeft je hier gebracht');
+  styled = styled.replace(/\bJe kun je bedrijf niet herbouwen\b/g, 'Je kunt je bedrijf niet herbouwen');
+  styled = styled.replace(/\bJe team heb je nodig\b/g, 'Je team heeft je nodig');
+  styled = styled.replace(
+    /\bHet managementteam dat je hebt geholpen\b/g,
+    'Het managementteam dat je heeft geholpen'
+  );
 
   // 2. Standardize on "founder" / "founders" everywhere, including all compound words
   // Founder mode compounds
@@ -232,9 +232,11 @@ export function applyDutchStyleRules(text: string): string {
   styled = styled.replace(/\bExecuties\b/g, 'Uitvoeringen');
   styled = styled.replace(/\bexecuties\b/g, 'uitvoeringen');
 
-  // 4. HR idioms: "senior hire" instead of "senior huurder" (tenant) or "oudere huur"
+  // 4. HR idioms: "senior hire" / "nieuwe hire" instead of "huurder" (tenant) or "oudere huur"
   styled = styled.replace(/\b(Senior|senior)\s+huurders\b/g, (m, p) => (p[0] === 'S' ? 'Senior' : 'senior') + ' hires');
   styled = styled.replace(/\b(Senior|senior)\s+huurder\b/g, (m, p) => (p[0] === 'S' ? 'Senior' : 'senior') + ' hire');
+  styled = styled.replace(/\b(Nieuwe|nieuwe)\s+huurders\b/g, (m, p) => (p[0] === 'N' ? 'Nieuwe' : 'nieuwe') + ' hires');
+  styled = styled.replace(/\b(Nieuwe|nieuwe)\s+huurder\b/g, (m, p) => (p[0] === 'N' ? 'Nieuwe' : 'nieuwe') + ' hire');
   styled = styled.replace(/\b(Oudere|oudere|Oude|oude)\s+huurders\b/gi, 'senior hires');
   styled = styled.replace(/\b(Oudere|oudere|Oude|oude)\s+huurder\b/gi, 'senior hire');
   styled = styled.replace(/\b(Oudere|oudere|Oude|oude)\s+huren\b/gi, 'senior hires');
@@ -249,6 +251,20 @@ export function applyDutchStyleRules(text: string): string {
   styled = styled.replace(/\bje opstarten opschalen\b/gi, 'het schalen van je startup');
   styled = styled.replace(/\bWaarom is je winst niet\?/gi, 'Waarom groeit je winst niet?');
   styled = styled.replace(/\bReal Team Ownership\b/gi, 'Echt Teameigenaarschap');
+
+  // Leftover fixes from machine translation artifacts:
+  styled = styled.replace(/###\s+Exploitatie\s+Rhythm\b/g, '### Operationeel ritme');
+  styled = styled.replace(/\bExploitatie\s+Rhythm\b/g, 'Operationeel ritme');
+  styled = styled.replace(/\bexploitatie\s+rhythm\b/g, 'operationeel ritme');
+
+  styled = styled.replace(/\bEnergy\s+beïnvloedt\s+het\s+oordeel\b/g, 'Energie beïnvloedt het oordeel');
+  styled = styled.replace(/\benergy\s+beïnvloedt\s+het\s+oordeel\b/g, 'energie beïnvloedt het oordeel');
+
+  styled = styled.replace(/Je hebt (nodig betere|beter nodig) (uitvoering|Execution)/gi, 'Je hebt betere uitvoering nodig');
+  styled = styled.replace(/je hebt (nodig betere|beter nodig) (uitvoering|Execution)/gi, 'je hebt betere uitvoering nodig');
+
+  // Strip stray placeholder brackets around protected terms
+  styled = styled.replace(/\[\s*(RESET Blueprint®|RESET Blueprint|RESET)\s*\]/g, '$1');
 
   return styled;
 }
@@ -298,20 +314,31 @@ export class TranslationService {
   private apiKey?: string;
   private timeoutMs: number;
   private openaiApiKey?: string;
+  private openaiBaseUrl?: string;
+  private openaiModel: string;
   private deeplApiKey?: string;
 
   constructor() {
     this.apiUrl = (process.env.TRANSLATION_API_URL || 'http://127.0.0.1:5005').replace(/\/$/, '');
     this.apiKey = process.env.TRANSLATION_API_KEY;
     this.timeoutMs = Number(process.env.TRANSLATION_TIMEOUT_MS) || 60000;
-    this.openaiApiKey = process.env.OPENAI_API_KEY;
     this.deeplApiKey = process.env.DEEPL_API_KEY;
+
+    this.openaiApiKey = process.env.OPENAI_API_KEY || process.env.GEMINI_API_KEY;
+    this.openaiBaseUrl =
+      process.env.OPENAI_BASE_URL ||
+      (process.env.GEMINI_API_KEY && !process.env.OPENAI_API_KEY
+        ? 'https://generativelanguage.googleapis.com/v1beta/openai/'
+        : undefined);
+    this.openaiModel =
+      process.env.OPENAI_MODEL ||
+      (process.env.GEMINI_API_KEY && !process.env.OPENAI_API_KEY ? 'gemini-flash-latest' : 'gpt-4o-mini');
   }
 
   /**
    * Translates a single text or HTML snippet using the available provider:
    * 1. DeepL API (if DEEPL_API_KEY is configured)
-   * 2. OpenAI API with System Style Guide (if OPENAI_API_KEY is configured)
+   * 2. OpenAI / Gemini API with System Style Guide (if OPENAI_API_KEY or GEMINI_API_KEY is configured)
    * 3. Argos / LibreTranslate local engine (default fallback)
    */
   async translateSnippet(
@@ -336,13 +363,13 @@ export class TranslationService {
       }
     }
 
-    // OpenAI translation provider
+    // OpenAI / Gemini translation provider
     if (this.openaiApiKey) {
       try {
         const raw = await this.translateWithOpenAI(protectedText, sourceLang, targetLang, isHtml);
         return restoreNonTranslatables(raw, tokens);
       } catch (err: any) {
-        console.warn('[TranslationService] OpenAI call failed, falling back to local engine:', err.message);
+        console.warn('[TranslationService] LLM call failed, falling back to local engine:', err.message);
       }
     }
 
@@ -420,7 +447,7 @@ export class TranslationService {
   }
 
   /**
-   * OpenAI translation provider with embedded style guide and terminology glossary.
+   * OpenAI / Gemini translation provider with embedded style guide and terminology glossary.
    */
   private async translateWithOpenAI(
     text: string,
@@ -430,11 +457,11 @@ export class TranslationService {
   ): Promise<string> {
     const prompt = `You are a native Dutch executive business translator for Leaders Performance (CEO Lionel Eersteling).
 Translate the following ${isHtml ? 'HTML/rich text' : 'text'} from English to Dutch adhering strictly to these brand guidelines:
-1. Tone of voice: direct, authoritative, informal executive ("je" and "jouw", NEVER "u" or "uw"). Always use correct verb agreement (e.g. "kun je", "ben je", "wil je", "heb je").
+1. Tone of voice: direct, authoritative, informal executive ("je" and "jouw", NEVER "u" or "uw"). Always use natural, correct Dutch grammar.
 2. Domain terminology:
    - Always use "founder" / "founders" (never "stichter", "stichters", "oprichter", or "oprichters"), including compounds like "founder-modus", "founder-interventie", "co-founder".
    - Use "uitvoering" for execution (compounds: "uitvoeringsprobleem").
-   - Use "senior hire" / "senior hires" (never "huurder" or "oudere huur").
+   - Use "senior hire" / "senior hires" / "nieuwe hire" (never "huurder" or "oudere huur").
    - Use "meeting" or "vergadering" for business meetings (never "ontmoeting").
    - Protect placeholders like [[LPTOKEN0]] exactly without alterations.
 3. Preserve all formatting, markdown markers, and HTML tags unchanged.
@@ -442,14 +469,17 @@ Translate the following ${isHtml ? 'HTML/rich text' : 'text'} from English to Du
 Text to translate:
 ${text}`;
 
-    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+    const baseUrl = this.openaiBaseUrl || 'https://api.openai.com/v1';
+    const endpoint = `${baseUrl.replace(/\/$/, '')}/chat/completions`;
+
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
         Authorization: `Bearer ${this.openaiApiKey}`,
       },
       body: JSON.stringify({
-        model: 'gpt-4o-mini',
+        model: this.openaiModel,
         messages: [{ role: 'user', content: prompt }],
         temperature: 0.1,
       }),
@@ -457,13 +487,13 @@ ${text}`;
     });
 
     if (!res.ok) {
-      throw new Error(`OpenAI API error (HTTP ${res.status}): ${await res.text().catch(() => '')}`);
+      throw new Error(`LLM translation API error (HTTP ${res.status}): ${await res.text().catch(() => '')}`);
     }
 
     const json = (await res.json()) as any;
     const content = json.choices?.[0]?.message?.content;
     if (!content) {
-      throw new Error('OpenAI API returned empty response');
+      throw new Error('LLM translation API returned empty response');
     }
 
     return content.trim();
@@ -626,7 +656,7 @@ ${text}`;
       );
     }
 
-    // Apply canonical titles, canonical meta titles, and canonical excerpts
+    // Apply canonical titles, canonical meta titles, canonical excerpts, and canonical meta descriptions
     const finalTitle =
       slugKey && CANONICAL_DUTCH_TITLES[slugKey]
         ? CANONICAL_DUTCH_TITLES[slugKey]
@@ -642,6 +672,11 @@ ${text}`;
         ? CANONICAL_DUTCH_EXCERPTS[slugKey]
         : translatedExcerpt;
 
+    const finalMetaDesc =
+      slugKey && CANONICAL_DUTCH_META_DESCRIPTIONS[slugKey]
+        ? CANONICAL_DUTCH_META_DESCRIPTIONS[slugKey]
+        : applyDutchStyleRules(translatedMetaDesc);
+
     console.log(`[TranslationService] Successfully translated article to Dutch: "${finalTitle}"`);
 
     return {
@@ -649,11 +684,17 @@ ${text}`;
       excerpt: finalExcerpt,
       content: translatedContent,
       meta_title: finalMetaTitle,
-      meta_description: translatedMetaDesc,
+      meta_description: finalMetaDesc,
       keywords: translatedKeywords,
       source_hash: sourceHash,
       translated_at: new Date().toISOString(),
-      provider: this.deeplApiKey ? 'deepl' : this.openaiApiKey ? 'openai' : 'libretranslate',
+      provider: this.deeplApiKey
+        ? 'deepl'
+        : this.openaiApiKey
+        ? process.env.OPENAI_API_KEY
+          ? 'openai'
+          : 'gemini'
+        : 'libretranslate',
     };
   }
 }

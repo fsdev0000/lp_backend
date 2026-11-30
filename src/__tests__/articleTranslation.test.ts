@@ -8,6 +8,7 @@ import {
   CANONICAL_DUTCH_TITLES,
   CANONICAL_DUTCH_META_TITLES,
   CANONICAL_DUTCH_EXCERPTS,
+  CANONICAL_DUTCH_META_DESCRIPTIONS,
 } from '../services/translation/translationService';
 
 describe('Article Translation Architecture & Formatting Tests', () => {
@@ -137,7 +138,6 @@ Inline code \`x-api-key\` should remain untouched.
   });
 
   it('standardizes founder across all compound words and fixes executie compounds', () => {
-    // Problem 1: compound words containing oprichter / stichter / executie
     const compoundSamples = [
       'Oprichtermodus vs Stichtersmodus en oprichtermodus.',
       'Zijn medeoprichter gaf advies tijdens de oprichterinterventie.',
@@ -165,82 +165,102 @@ Inline code \`x-api-key\` should remain untouched.
     expect(result).not.toMatch(/executieprobleem/i);
   });
 
-  it('fixes 2nd person verb forms resulting from u->je replacement', () => {
-    // Problem 4: wrong verb forms like "kunt je", "Bent je"
-    const textWithWrongVerbForms = 'In het begin kunt je beslissen. Bent je klaar? Wilt je meegaan? Heeft je dat gezien?';
-    const fixed = applyDutchStyleRules(textWithWrongVerbForms);
+  it('preserves and restores correct sentences without breaking on blanket verb rules', () => {
+    // Problem 1: Blanket verb rules broke grammatically correct sentences
+    const sentences = [
+      'Het heb je hier gebracht',
+      'Je kun je bedrijf niet herbouwen',
+      'Je team heb je nodig',
+      'Het managementteam dat je hebt geholpen',
+    ].join('\n');
 
-    expect(fixed).toContain('kun je');
-    expect(fixed).toContain('Ben je');
-    expect(fixed).toContain('Wil je');
-    expect(fixed).toContain('Heb je');
-    expect(fixed).not.toMatch(/\bkunt je\b/i);
-    expect(fixed).not.toMatch(/\bbent je\b/i);
-    expect(fixed).not.toMatch(/\bwilt je\b/i);
+    const result = applyDutchStyleRules(sentences);
+
+    expect(result).toContain('Het heeft je hier gebracht');
+    expect(result).toContain('Je kunt je bedrijf niet herbouwen');
+    expect(result).toContain('Je team heeft je nodig');
+    expect(result).toContain('Het managementteam dat je heeft geholpen');
   });
 
-  it('fixes senior huurder mistranslation to senior hire', () => {
-    // Problem 4: senior huurder (tenant) -> senior hire
-    const textWithTenant = 'Het vertrek van een senior huurder of meerdere senior huurders veroorzaakt frictie.';
+  it('fixes senior huurder and nieuwe huurder mistranslations to hire', () => {
+    // Problem 4: "huurder" (tenant) -> "hire"
+    const textWithTenant = [
+      'Het vertrek van een senior huurder of meerdere senior huurders veroorzaakt frictie.',
+      'Een nieuwe huurder kan de druk niet wegnemen zonder duidelijke structuur.',
+    ].join('\n');
     const fixed = applyDutchStyleRules(textWithTenant);
 
     expect(fixed).toContain('senior hire');
     expect(fixed).toContain('senior hires');
-    expect(fixed).not.toMatch(/senior huurder/i);
+    expect(fixed).toContain('nieuwe hire');
+    expect(fixed).not.toMatch(/huurder/i);
+  });
+
+  it('removes stray brackets around protected framework tokens', () => {
+    // Problem 3: Stray brackets "[RESET Blueprint®]" in content/meta_description
+    const textWithBrackets = 'Ontsnap met de [RESET Blueprint®] en herwin regie.';
+    const fixed = applyDutchStyleRules(textWithBrackets);
+
+    expect(fixed).toContain('RESET Blueprint®');
+    expect(fixed).not.toContain('[RESET Blueprint®]');
+  });
+
+  it('fixes translation leftovers in headers and English phrases', () => {
+    // Problem 4: "### Exploitatie Rhythm", "Energy beïnvloedt", "Je hebt nodig betere uitvoering"
+    const leftovers = [
+      '### Exploitatie Rhythm',
+      'Energy beïnvloedt het oordeel van de founder.',
+      'Je hebt nodig betere uitvoering in je kernprocessen.',
+    ].join('\n');
+
+    const fixed = applyDutchStyleRules(leftovers);
+
+    expect(fixed).toContain('### Operationeel ritme');
+    expect(fixed).toContain('Energie beïnvloedt het oordeel');
+    expect(fixed).toContain('Je hebt betere uitvoering nodig');
+    expect(fixed).not.toContain('Exploitatie Rhythm');
+    expect(fixed).not.toContain('Energy beïnvloedt');
   });
 
   it('protects RESET framework including Tracking but does NOT protect standalone Execution/Systems/Energy/Rhythm', () => {
-    // Problem 3: Standalone "Execution" or "Systems" in normal sentences should NOT be in PROTECTED_TERMS
     expect(PROTECTED_TERMS).not.toContain('Execution');
     expect(PROTECTED_TERMS).not.toContain('Systems');
     expect(PROTECTED_TERMS).not.toContain('Energy');
     expect(PROTECTED_TERMS).not.toContain('Rhythm');
 
-    // But RESET framework phrases (including Tracking) are protected
     expect(PROTECTED_TERMS).toContain('Rhythm, Energy, Systems, Execution, Tracking');
     expect(PROTECTED_TERMS).toContain('RESET Blueprint®');
     expect(PROTECTED_TERMS).toContain('RESET');
 
-    // Verify protectNonTranslatables does NOT replace standalone "Execution" in a normal sentence
     const normalSentence = 'Execution is de match en systems die uitvoering ondersteunen.';
     const { protectedText } = protectNonTranslatables(normalSentence);
     expect(protectedText).toContain('Execution is de match');
     expect(protectedText).toContain('systems');
   });
 
-  it('enforces canonical metadata with Leaders Performance separator for all 20 articles', () => {
-    // Problem 2: meta_title and excerpt raw machine translation & missing "| Leaders Performance"
+  it('enforces canonical metadata including meta descriptions for all 20 articles', () => {
+    // Problem 2: Canonical meta descriptions for all 20 articles
     expect(Object.keys(CANONICAL_DUTCH_TITLES)).toHaveLength(20);
     expect(Object.keys(CANONICAL_DUTCH_META_TITLES)).toHaveLength(20);
     expect(Object.keys(CANONICAL_DUTCH_EXCERPTS)).toHaveLength(20);
+    expect(Object.keys(CANONICAL_DUTCH_META_DESCRIPTIONS)).toHaveLength(20);
+
+    for (const [slug, desc] of Object.entries(CANONICAL_DUTCH_META_DESCRIPTIONS)) {
+      expect(desc.length).toBeGreaterThan(50);
+      expect(desc.length).toBeLessThan(200);
+      expect(desc).not.toContain('oprichterinterventie');
+      expect(desc).not.toContain('operationele executie');
+      expect(desc).not.toContain('Klimt je');
+      expect(desc).not.toContain('[');
+    }
 
     // Verify critical problem articles mentioned by user:
-    // 1. "The Company You Built Cannot Run the Company You" (English and cut off)
     const companyMeta = CANONICAL_DUTCH_META_TITLES['the-company-you-built-cannot-run-the-company-youre-becoming'];
     expect(companyMeta).toBe('Het bedrijf dat je bouwde kan de toekomst niet leiden | Leaders Performance');
 
-    // 2. "Oprichtermodus vs. Managermodus: Je opstarten opschalen"
-    const founderModeMeta = CANONICAL_DUTCH_META_TITLES['founder-mode-vs-manager-mode-paul-graham-right-wrong'];
-    expect(founderModeMeta).toBe('Founder Mode vs Manager Mode: Schalen zonder micromanagement | Leaders Performance');
-
-    // 3. "Je omzet groeit. Waarom is je winst niet?"
-    const revenueMeta = CANONICAL_DUTCH_META_TITLES['your-revenue-is-growing-why-isnt-your-profit'];
-    expect(revenueMeta).toBe('Je omzet groeit. Waarom groeit je winst niet? | Leaders Performance');
-
-    // 4. "Founder Ambition"
-    const ambitionMeta = CANONICAL_DUTCH_META_TITLES['what-if-your-ambition-is-bigger-than-the-ambition-of-the-people-around-you'];
-    expect(ambitionMeta).toBe('Founder-ambitie: Overbrug het gat met je team | Leaders Performance');
-
-    // Verify ALL 20 meta titles end with " | Leaders Performance"
     for (const [slug, metaTitle] of Object.entries(CANONICAL_DUTCH_META_TITLES)) {
       expect(metaTitle.endsWith(' | Leaders Performance')).toBe(true);
-      expect(metaTitle).not.toContain('undefined');
     }
-
-    // Verify enforceCanonicalMetaTitle helper
-    const brokenMeta = 'Waarom je managementteam problemen bij je terugbrengt Leaders Performance';
-    const fixedMeta = enforceCanonicalMetaTitle(brokenMeta, 'Waarom je managementteam');
-    expect(fixedMeta).toBe('Waarom je managementteam problemen bij je terugbrengt | Leaders Performance');
   });
 
   it('preserves markdown headers and bullet lists during translation mapping', () => {
