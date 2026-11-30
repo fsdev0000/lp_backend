@@ -19,10 +19,15 @@ const db = prisma as any;
 
 export const newsletterRouter = Router();
 // Public: resolves the current month's newsletter PDF to a fresh signed URL on every request.
-newsletterRouter.get('/newsletter/pdf', async (_req: Request, res: Response) => {
+newsletterRouter.get('/newsletter/pdf', async (req: Request, res: Response) => {
   try {
+    const queryKey = typeof req.query.month === 'string' && /^\d{4}-\d{2}$/.test(req.query.month)
+      ? req.query.month
+      : typeof req.query.key === 'string' && /^\d{4}-\d{2}$/.test(req.query.key)
+      ? req.query.key
+      : null;
     const now = new Date();
-    const campaignKey = `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
+    const campaignKey = queryKey || `${now.getUTCFullYear()}-${String(now.getUTCMonth() + 1).padStart(2, '0')}`;
     const signedUrl = await getNewsletterPdfAttachmentUrl(campaignKey);
     if (!signedUrl) {
       return res.status(404).json({ success: false, message: 'Newsletter PDF not available' });
@@ -636,7 +641,7 @@ function isValidUuid(val: any): boolean {
 
 newsletterRouter.post('/send', authenticateInternalApiKey, async (req: Request, res: Response) => {
   try {
-    const { campaignId, campaignKey } = req.body || {};
+    const { campaignId, campaignKey, title, subject, pdfPath } = req.body || {};
 
     const now = new Date();
     const year = now.getFullYear();
@@ -646,7 +651,6 @@ newsletterRouter.post('/send', authenticateInternalApiKey, async (req: Request, 
       'January', 'February', 'March', 'April', 'May', 'June',
       'July', 'August', 'September', 'October', 'November', 'December'
     ];
-    const monthName = monthNames[now.getMonth()];
 
     let targetCampaignId: string | undefined;
 
@@ -676,35 +680,54 @@ newsletterRouter.post('/send', authenticateInternalApiKey, async (req: Request, 
       }
     }
 
-    // 2. ZERO-CONFIGURATION AUTOMATION:
-    // If no campaign was specified, automatically find or create and approve the current month's campaign
+    // 2. ZERO-CONFIGURATION / TARGET KEY RESOLUTION:
+    // If no existing campaign resolved, automatically find or create and approve for targetKey
     if (!targetCampaignId) {
+      const targetKey = cleanCampaignKey && cleanCampaignKey !== 'string' ? cleanCampaignKey : defaultKey;
+      const [tYear, tMonthNum] = targetKey.split('-');
+      const mIdx = tMonthNum ? parseInt(tMonthNum, 10) - 1 : now.getMonth();
+      const targetMonthName = monthNames[mIdx] || monthNames[now.getMonth()];
+      const targetYearNum = tYear || String(year);
+
       let currentCamp = await db.newsletterCampaign.findUnique({
-        where: { campaignKey: defaultKey },
+        where: { campaignKey: targetKey },
       });
+
+      const isDecember = targetKey === '2026-12' || (mIdx === 11 && targetYearNum === '2026');
+      const resolvedTitle = title || (isDecember ? 'Before You Set New Goals, Reset Yourself.' : `The Founder Performance Newsletter — ${targetMonthName} ${targetYearNum}`);
+      const resolvedSubject = subject || (isDecember ? 'The Founder Performance Newsletter — December 2026: Before You Set New Goals, Reset Yourself.' : `The Founder Performance Newsletter — ${targetMonthName} ${targetYearNum}`);
+      const resolvedPdfPath = pdfPath || (isDecember ? '2026/12/NEWSLETTER DECEMBER.pdf' : `${targetYearNum}/${tMonthNum || monthNum}`);
 
       if (!currentCamp) {
         currentCamp = await db.newsletterCampaign.create({
           data: {
-            campaignKey: defaultKey,
-            campaignMonth: defaultKey,
-            title: `The Founder Performance Newsletter — ${monthName} ${year}`,
-            subject: `The Founder Performance Newsletter — Issue #2: Performance Under Pressure`,
-            pdfPath: `${year}/${monthNum}/NEWSLETTER_DESKTOP_FINAL_REVISED.pdf`,
+            campaignKey: targetKey,
+            campaignMonth: targetKey,
+            title: resolvedTitle,
+            subject: resolvedSubject,
+            pdfPath: resolvedPdfPath,
             status: 'draft',
             approvalStatus: 'approved',
             approvedAt: new Date(),
           },
         });
-        console.log(`[NewsletterSend] Auto-created campaign ${defaultKey} for current month.`);
-      } else if (currentCamp.approvalStatus !== 'approved') {
-        currentCamp = await db.newsletterCampaign.update({
-          where: { id: currentCamp.id },
-          data: {
-            approvalStatus: 'approved',
-            approvedAt: new Date(),
-          },
-        });
+        console.log(`[NewsletterSend] Auto-created campaign ${targetKey} (${resolvedTitle}).`);
+      } else {
+        const updateData: any = {};
+        if (currentCamp.approvalStatus !== 'approved') {
+          updateData.approvalStatus = 'approved';
+          updateData.approvedAt = new Date();
+        }
+        if (title && currentCamp.status !== 'sent') updateData.title = title;
+        if (subject && currentCamp.status !== 'sent') updateData.subject = subject;
+        if (pdfPath && currentCamp.status !== 'sent') updateData.pdfPath = pdfPath;
+
+        if (Object.keys(updateData).length > 0) {
+          currentCamp = await db.newsletterCampaign.update({
+            where: { id: currentCamp.id },
+            data: updateData,
+          });
+        }
       }
 
       targetCampaignId = currentCamp.id;
