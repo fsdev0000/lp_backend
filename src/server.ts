@@ -254,17 +254,7 @@ const pingHandler = (_req: express.Request, res: express.Response) => {
 
 app.get('/ping', pingHandler);
 
-import { crmHealthService } from './modules/automation/monitoring/crmHealth.service';
-
-const crmHealthHandler = async (_req: express.Request, res: express.Response) => {
-  try {
-    const report = await crmHealthService.getHealthStatus();
-    const code = report.status === 'UNHEALTHY' ? 503 : 200;
-    res.status(code).json(report);
-  } catch (err: any) {
-    res.status(500).json({ status: 'UNHEALTHY', error: err?.message });
-  }
-};
+import { crmHealthService, crmHealthHandler } from './modules/automation/monitoring/crmHealth.service';
 
 app.get('/crm/health', crmHealthHandler);
 app.get('/api/crm/health', crmHealthHandler);
@@ -372,12 +362,14 @@ import { ensureAudiobookFromSupabase } from './services/audiobookService';
 import { initAppointmentReminderWorker } from './services/reminderService';
 
 import { validateAnalyticsCredentials } from './modules/analytics/adapters/credentialValidator';
+import { assertTokenEncryptionKeyConfigured } from './modules/automation/crypto/tokenCrypto';
 import { GscIngestionJob } from './modules/analytics/jobs/gscIngestionJob';
 import { LinkedInAnalyticsSyncJob } from './modules/analytics/jobs/linkedinAnalyticsSyncJob';
 import { InstagramAnalyticsSyncJob } from './modules/analytics/jobs/instagramAnalyticsSyncJob';
 
 httpServer.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
+  assertTokenEncryptionKeyConfigured();
   const creds = validateAnalyticsCredentials();
   console.log(`[Startup] Analytics credentials validated on boot: GA4 (${creds.ga4.isConfigured ? 'OK' : 'MISSING'}), GSC (${creds.gsc.isConfigured ? 'OK' : 'MISSING'}), Clarity (${creds.clarity.isConfigured ? 'OK' : 'DECOUPLED'}), GHL (${creds.ghl.isConfigured ? 'OK' : 'WEBHOOK_ONLY'})`);
   RealtimePollingJob.start();

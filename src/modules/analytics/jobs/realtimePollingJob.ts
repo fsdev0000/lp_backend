@@ -20,15 +20,27 @@ export class RealtimePollingJob {
         for (const domain of activeDomains) {
           try {
             const data = await this.ga4Adapter.getRealtimeActiveUsers(domain);
-            if (data.activeUsers !== null) {
+            if (data.status !== 'error' && data.activeUsers !== null) {
               streamManager.broadcastActiveVisitors(
                 data.activeUsers,
                 { byCountry: data.byCountry },
                 domain
               );
+            } else {
+              // Item: Send null (unknown) when Google's live data fails, not 0
+              streamManager.broadcastActiveVisitors(
+                null,
+                { error: data.error || 'Live data unavailable' },
+                domain
+              );
             }
-          } catch (domainErr) {
+          } catch (domainErr: any) {
             console.error(`[RealtimePollingJob] Polling error for ${domain}:`, domainErr);
+            streamManager.broadcastActiveVisitors(
+              null,
+              { error: domainErr?.message || 'Live data polling error' },
+              domain
+            );
           }
         }
       } catch (err) {

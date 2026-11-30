@@ -3,8 +3,17 @@ import { crmPostsService } from '../review/crmPosts.service';
 import { publisherService } from '../publisher/publisher.service';
 import { InvalidTransitionError } from '../state/transition';
 import { FatalError } from '../publisher/adapters/base.adapter';
+import { normalizeWorkspace } from '../../../middleware/crmRoleAuth';
 
 function handleControllerError(res: Response, err: any, fallbackMessage: string): void {
+  if (err?.statusCode === 401) {
+    res.status(401).json({
+      success: false,
+      code: err?.code || 'UNAUTHORIZED',
+      error: err.message,
+    });
+    return;
+  }
   if (err?.statusCode === 403) {
     res.status(403).json({
       success: false,
@@ -40,7 +49,28 @@ function handleControllerError(res: Response, err: any, fallbackMessage: string)
 export class CrmPostsController {
   public listPosts = async (req: Request, res: Response): Promise<void> => {
     try {
-      const workspace = req.query.workspace ? String(req.query.workspace) : undefined;
+      const user = req.crmUser;
+      let workspace = req.query.workspace ? String(req.query.workspace) : undefined;
+
+      // Issue 9: Brand isolation enforcement for calendar posts
+      if (user && user.role !== 'super_admin' && user.role !== 'admin') {
+        const allowed = user.workspaces || [];
+        if (workspace) {
+          const norm = normalizeWorkspace(workspace);
+          if (!allowed.includes(norm)) {
+            res.status(403).json({
+              success: false,
+              code: 'FORBIDDEN_WORKSPACE',
+              error: `Access denied to workspace "${norm}".`,
+            });
+            return;
+          }
+          workspace = norm;
+        } else if (allowed.length === 1) {
+          workspace = allowed[0];
+        }
+      }
+
       const result = await crmPostsService.listPosts({
         workspace,
         status: req.query.status ? String(req.query.status) : undefined,
@@ -64,7 +94,7 @@ export class CrmPostsController {
   public getPostDetail = async (req: Request, res: Response): Promise<void> => {
     try {
       const postId = String(req.params.id || '').trim();
-      const post = await crmPostsService.getPostDetail(postId);
+      const post = await crmPostsService.getPostDetail(postId, req.crmUser);
       res.status(200).json({
         success: true,
         data: post,
@@ -78,7 +108,7 @@ export class CrmPostsController {
     try {
       const postId = String(req.params.id || '').trim();
       const assetId = req.query.assetId ? String(req.query.assetId) : undefined;
-      const content = await crmPostsService.getCaptionFileContent(postId, assetId);
+      const content = await crmPostsService.getCaptionFileContent(postId, assetId, req.crmUser);
       res.status(200).json({
         success: true,
         data: content,
@@ -280,15 +310,21 @@ export class CrmPostsController {
   public publishNow = async (req: Request, res: Response): Promise<void> => {
     try {
       const postId = String(req.params.id || '').trim();
-      if (req.crmUser) {
-        await crmPostsService.assertCanApprovePost(postId, req.crmUser);
+      if (!req.crmUser) {
+        res.status(401).json({
+          success: false,
+          code: 'UNAUTHORIZED',
+          error: 'Authentication required.',
+        });
+        return;
       }
+      await crmPostsService.assertCanApprovePost(postId, req.crmUser);
       const outcome = await publisherService.publishSinglePost(postId, {
         now: new Date(),
         forceImmediate: true,
-        actorId: req.crmUser?.email || 'crm-publish-now',
+        actorId: req.crmUser.email || 'crm-publish-now',
       });
-      const detail = await crmPostsService.getPostDetail(postId);
+      const detail = await crmPostsService.getPostDetail(postId, req.crmUser);
       res.status(200).json({
         success: true,
         data: detail,

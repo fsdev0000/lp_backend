@@ -79,7 +79,7 @@ export interface OverviewMetrics {
   pipelineValueEur: number;
   pipelineValueUsd: number;
   pipelineGrowth: number | null;
-  realtimeActiveVisitors: number;
+  realtimeActiveVisitors: number | null;
   ingestionLatencyMs: number;
 }
 
@@ -497,6 +497,8 @@ export interface InstagramAnalyticsData {
   followerGrowth: number | null;
   followerGrowthFormatted: string | null;
   reach: number | null;
+  reachDays?: number | null;
+  reachLabel?: string | null;
   impressions: number | null;
   profileViews: number | null;
   engagementRate: number | null;

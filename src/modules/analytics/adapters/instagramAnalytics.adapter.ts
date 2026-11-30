@@ -5,7 +5,13 @@ import {
   InstagramPostDetailRow,
 } from './interfaces';
 import { InstagramAdapter } from '../../social/adapters/instagram.adapter';
-import { resolveWindow, dubaiDateToStartOfDayUtc, dubaiDateToEndOfDayUtc } from '../utils/dateRange';
+import { resolveWindow, dubaiDateToStartOfDayUtc, dubaiDateToEndOfDayUtc, formatDubaiDateString } from '../utils/dateRange';
+
+function addDubaiDays(dateStr: string, days: number): string {
+  const d = new Date(`${dateStr}T12:00:00+04:00`);
+  d.setDate(d.getDate() + days);
+  return formatDubaiDateString(d);
+}
 
 const prisma = new PrismaClient();
 
@@ -99,37 +105,94 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         }
       }
 
-      // 4. Query Insights metrics (strict null if permission not granted or range > 30 days)
+      // 4. Query Insights metrics (Meta Graph API limits a single query to 30 days).
+      // For long periods (e.g. 90d, all-time), fetch in whole Dubai day 30-day chunks and sum them up.
       let reach: number | null = null;
+      let reachDays: number | null = null;
+      let reachLabel: string | null = null;
       let impressions: number | null = null;
       let profileViews: number | null = null;
       let followerGrowth: number | null = null;
       let followerGrowthFormatted: string | null = null;
+      let allChunksSucceeded = false;
 
       try {
-        // Item 17: Dubai days, like every other range in the CRM (were UTC days).
-        const rawStartUnix = Math.floor(dubaiDateToStartOfDayUtc(win.startDate).getTime() / 1000);
-        const endUnix = Math.floor(dubaiDateToEndOfDayUtc(win.endDate).getTime() / 1000);
-        const maxWindowSeconds = 30 * 86400;
+        // Meta Graph API Instagram insights retention is up to 90 days. Cap lookback so range 'all' does not query 2015.
+        // In Dubai whole days: 90 days back from win.endDate is addDubaiDays(win.endDate, -89) (90 whole days).
+        const maxRetentionStartDate = addDubaiDays(win.endDate, -89);
+        const effectiveStartDate = win.startDate < maxRetentionStartDate ? maxRetentionStartDate : win.startDate;
 
-        // Item 6.1: Meta Graph API insights are strictly capped at 30 days.
-        // If range > 30 days, do NOT substitute capped 30-day data as the full range total.
-        if (endUnix - rawStartUnix <= maxWindowSeconds) {
-          const insightsUrl = `https://graph.facebook.com/v21.0/${accountId}/insights?metric=views,profile_views,reach&metric_type=total_value&period=day&since=${rawStartUnix}&until=${endUnix}&access_token=${token}`;
-          const insightsRes = await fetch(insightsUrl);
+        // Build 30-day non-overlapping chunks from whole Dubai days (since = 00:00:00 Dubai, until = 23:59:59 Dubai)
+        const chunks: Array<{ since: number; until: number; startDate: string; endDate: string }> = [];
+        let curEnd = win.endDate;
 
-          if (insightsRes.ok) {
+        while (curEnd >= effectiveStartDate) {
+          const targetStart = addDubaiDays(curEnd, -29);
+          const curStart = targetStart < effectiveStartDate ? effectiveStartDate : targetStart;
+          chunks.push({
+            startDate: curStart,
+            endDate: curEnd,
+            since: Math.floor(dubaiDateToStartOfDayUtc(curStart).getTime() / 1000),
+            until: Math.floor(dubaiDateToEndOfDayUtc(curEnd).getTime() / 1000),
+          });
+          curEnd = addDubaiDays(curStart, -1);
+        }
+
+        let totalReach = 0;
+        let totalImpressions = 0;
+        let totalProfileViews = 0;
+        let successfulChunks = 0;
+
+        for (const chunk of chunks) {
+          try {
+            const insightsUrl = `https://graph.facebook.com/v21.0/${accountId}/insights?metric=views,profile_views,reach&metric_type=total_value&period=day&since=${chunk.since}&until=${chunk.until}&access_token=${token}`;
+            const insightsRes = await fetch(insightsUrl);
+
+            if (!insightsRes.ok) {
+              break;
+            }
+
             const insData = (await insightsRes.json()) as any;
+            if (insData.error) {
+              break;
+            }
+
             const rows = insData.data || [];
+
             for (const row of rows) {
               const val = typeof row.total_value?.value === 'number'
                 ? row.total_value.value
                 : (row.values || []).reduce((acc: number, v: any) => acc + (v.value || 0), 0);
-              if (row.name === 'reach') reach = val;
-              if (row.name === 'views' || row.name === 'impressions') impressions = val;
-              if (row.name === 'profile_views') profileViews = val;
+              if (typeof val === 'number') {
+                if (row.name === 'reach') {
+                  totalReach += val;
+                }
+                if (row.name === 'views' || row.name === 'impressions') {
+                  totalImpressions += val;
+                }
+                if (row.name === 'profile_views') {
+                  totalProfileViews += val;
+                }
+              }
             }
+
+            successfulChunks++;
+          } catch {
+            break;
           }
+        }
+
+        // Only accept metrics if ALL chunks succeeded. A failed chunk never gives a number labelled as the full range.
+        if (successfulChunks === chunks.length && chunks.length > 0) {
+          allChunksSucceeded = true;
+          reach = totalReach;
+          impressions = totalImpressions;
+          profileViews = totalProfileViews;
+          reachDays = Math.round(
+            (dubaiDateToEndOfDayUtc(win.endDate).getTime() - dubaiDateToStartOfDayUtc(effectiveStartDate).getTime()) /
+              86400000
+          );
+          reachLabel = range === 'all' ? `last ${reachDays} days` : `${range}`;
         }
       } catch (e: any) {
         console.warn('[InstagramAnalyticsAdapter] Insights query notice:', e?.message);
@@ -146,6 +209,8 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         followerGrowth,
         followerGrowthFormatted,
         reach,
+        reachDays,
+        reachLabel,
         impressions,
         profileViews,
         engagementRate,
@@ -161,14 +226,14 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         isFallback: false,
       };
 
-      // Persist in memory cache
-      InstagramAnalyticsAdapter.accountCache[range] = {
-        data: result,
-        cachedAt: now,
-      };
-
-      // Persist snapshot to database asynchronously
-      this.persistSnapshot(result).catch(() => {});
+      // Persist in memory cache and snapshot ONLY if all chunks succeeded
+      if (allChunksSucceeded) {
+        InstagramAnalyticsAdapter.accountCache[range] = {
+          data: result,
+          cachedAt: now,
+        };
+        this.persistSnapshot(result).catch(() => {});
+      }
 
       return result;
     } catch (err: any) {
@@ -222,45 +287,51 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         nextUrl = json.paging?.next || null;
       }
 
-      // Item 6.3: Fetch per-post reach via /{media-id}/insights?metric=reach
-      const posts: InstagramPostDetailRow[] = await Promise.all(
-        allRawPosts.map(async (m: any) => {
-          let mediaReach: number | null = null;
-          try {
-            const insRes = await fetch(
-              `https://graph.facebook.com/v21.0/${m.id}/insights?metric=reach&access_token=${token}`
-            );
-            if (insRes.ok) {
-              const insJson = (await insRes.json()) as any;
-              const val = insJson?.data?.[0]?.values?.[0]?.value;
-              if (typeof val === 'number') {
-                mediaReach = val;
+      // Item 6.3: Fetch per-post reach via /{media-id}/insights in controlled batches of 5 to avoid Meta rate limits
+      const posts: InstagramPostDetailRow[] = [];
+      const BATCH_SIZE = 5;
+      for (let i = 0; i < allRawPosts.length; i += BATCH_SIZE) {
+        const batch = allRawPosts.slice(i, i + BATCH_SIZE);
+        const batchResults = await Promise.all(
+          batch.map(async (m: any) => {
+            let mediaReach: number | null = null;
+            try {
+              const insRes = await fetch(
+                `https://graph.facebook.com/v21.0/${m.id}/insights?metric=reach&access_token=${token}`
+              );
+              if (insRes.ok) {
+                const insJson = (await insRes.json()) as any;
+                const val = insJson?.data?.[0]?.values?.[0]?.value;
+                if (typeof val === 'number') {
+                  mediaReach = val;
+                }
               }
+            } catch {
+              // Insights permission not available
             }
-          } catch {
-            // Insights permission not available
-          }
 
-          return {
-            id: m.id,
-            caption: m.caption || null,
-            mediaType: m.media_type || 'IMAGE',
-            mediaUrl: m.media_url || null,
-            thumbnailUrl: m.thumbnail_url || m.media_url || null,
-            permalink: m.permalink || `https://www.instagram.com/p/${m.id}/`,
-            // Item 6.7: Missing timestamps return null, never substitute current time
-            publishedAt: m.timestamp || null,
-            likes: typeof m.like_count === 'number' ? m.like_count : null,
-            comments: typeof m.comments_count === 'number' ? m.comments_count : null,
-            reach: mediaReach,
-            impressions: null,
-            saved: null,
-            shares: null,
-            engagementRate: null,
-            engagementRateFormatted: null,
-          };
-        })
-      );
+            return {
+              id: m.id,
+              caption: m.caption || null,
+              mediaType: m.media_type || 'IMAGE',
+              mediaUrl: m.media_url || null,
+              thumbnailUrl: m.thumbnail_url || m.media_url || null,
+              permalink: m.permalink || `https://www.instagram.com/p/${m.id}/`,
+              // Item 6.7: Missing timestamps return null, never substitute current time
+              publishedAt: m.timestamp || null,
+              likes: typeof m.like_count === 'number' ? m.like_count : null,
+              comments: typeof m.comments_count === 'number' ? m.comments_count : null,
+              reach: mediaReach,
+              impressions: null,
+              saved: null,
+              shares: null,
+              engagementRate: null,
+              engagementRateFormatted: null,
+            };
+          })
+        );
+        posts.push(...batchResults);
+      }
 
       // Sort newest first
       posts.sort((a, b) => {
@@ -269,15 +340,16 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         return timeB - timeA;
       });
 
-      InstagramAnalyticsAdapter.postsCache = {
-        data: posts,
-        cachedAt: now,
-      };
+      if (posts.length > 0) {
+        InstagramAnalyticsAdapter.postsCache = {
+          data: posts,
+          cachedAt: now,
+        };
+        // Persist snapshots in background
+        this.persistMediaSnapshots(posts).catch(() => {});
+      }
 
-      // Persist snapshots in background
-      this.persistMediaSnapshots(posts).catch(() => {});
-
-      return posts;
+      return posts.length > 0 ? posts : (InstagramAnalyticsAdapter.postsCache?.data || []);
     } catch (err: any) {
       console.warn('[InstagramAnalyticsAdapter] Failed to fetch media:', err?.message);
       return InstagramAnalyticsAdapter.postsCache?.data || [];
@@ -308,6 +380,8 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
       followerGrowth: null,
       followerGrowthFormatted: null,
       reach: null,
+      reachDays: null,
+      reachLabel: null,
       impressions: null,
       profileViews: null,
       engagementRate: null,

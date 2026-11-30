@@ -23,7 +23,7 @@ export interface CreatePostDto {
 }
 
 export interface PostFilterDto {
-  workspace?: string;
+  workspace?: string | string[];
   platform?: string;
   status?: string;
   search?: string;
@@ -45,6 +45,10 @@ export class ContentService {
   private tiktok = new TikTokAdapter();
   private instagramPublishing = new InstagramPublishingService();
   private static legacyPurged = false;
+
+  public static resetLegacyPurgeState(): void {
+    ContentService.legacyPurged = false;
+  }
 
   constructor() {
     this.purgeLegacySeedData().catch(() => {
@@ -88,6 +92,17 @@ export class ContentService {
           }
         }
       }
+
+      // Migrate existing TikTok posts previously saved under leaders_performance to lionel_eersteling
+      await contentPrisma.socialPost.updateMany({
+        where: {
+          platform: 'TIKTOK',
+          workspace: 'leaders_performance',
+        },
+        data: {
+          workspace: 'lionel_eersteling',
+        },
+      });
     } catch {
       // Ignore if DB is unreachable
     }
@@ -101,7 +116,11 @@ export class ContentService {
 
     const where: any = {};
     if (filter.workspace) {
-      where.workspace = filter.workspace;
+      if (Array.isArray(filter.workspace)) {
+        where.workspace = { in: filter.workspace };
+      } else {
+        where.workspace = filter.workspace;
+      }
     }
     if (filter.platform && filter.platform !== 'ALL') {
       where.platform = filter.platform.toUpperCase();
@@ -119,10 +138,27 @@ export class ContentService {
     }
 
     const page = Math.max(1, filter.page || 1);
-    const limit = Math.min(100, Math.max(1, filter.limit || 50));
+    const limit = Math.min(1000, Math.max(1, filter.limit || 50));
     const skip = (page - 1) * limit;
 
-    const [total, posts] = await Promise.all([
+    // countsWhere preserves workspace, platform and search filters, but computes counts across all statuses
+    const countsWhere: any = {};
+    if (where.workspace) countsWhere.workspace = where.workspace;
+    if (where.platform) countsWhere.platform = where.platform;
+    if (where.OR) countsWhere.OR = where.OR;
+
+    const [
+      total,
+      posts,
+      totalAllStatuses,
+      draftCount,
+      pendingCount,
+      approvedCount,
+      scheduledCount,
+      publishedCount,
+      rejectedCount,
+      failedCount,
+    ] = await Promise.all([
       contentPrisma.socialPost.count({ where }),
       contentPrisma.socialPost.findMany({
         where,
@@ -130,10 +166,45 @@ export class ContentService {
         skip,
         take: limit,
       }),
+      contentPrisma.socialPost.count({ where: countsWhere }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'DRAFT' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'PENDING_REVIEW' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'APPROVED' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'SCHEDULED' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'PUBLISHED' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'REJECTED' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'FAILED' } }),
     ]);
+
+    const counts = {
+      all: totalAllStatuses,
+      total: totalAllStatuses,
+      draft: draftCount,
+      drafts: draftCount + rejectedCount,
+      pendingReview: pendingCount,
+      review: pendingCount,
+      approved: approvedCount,
+      scheduled: scheduledCount,
+      published: publishedCount,
+      rejected: rejectedCount,
+      failed: failedCount,
+      attention: failedCount,
+      byStatus: {
+        DRAFT: draftCount,
+        PENDING_REVIEW: pendingCount,
+        APPROVED: approvedCount,
+        SCHEDULED: scheduledCount,
+        PUBLISHED: publishedCount,
+        REJECTED: rejectedCount,
+        FAILED: failedCount,
+      },
+    };
 
     return {
       posts,
+      total,
+      counts,
+      statusCounts: counts,
       pagination: {
         total,
         page,
@@ -292,8 +363,52 @@ export class ContentService {
   /**
    * Deletes a post from CRM
    */
-  public async deletePost(id: string, ipAddress?: string, actor?: string): Promise<{ success: boolean }> {
+  public async deletePost(
+    id: string,
+    ipAddress?: string,
+    actor?: string,
+    userRole?: string,
+    user?: any
+  ): Promise<{ success: boolean }> {
     const post = await this.getPostById(id);
+
+    // 1. Role is mandatory; deny when role is missing or invalid
+    if (!userRole) {
+      throw createHttpError('Forbidden: User role is required to delete posts.', 403);
+    }
+
+    // 2. User role: may only delete their own drafts
+    if (userRole === 'user') {
+      if (post.status !== 'DRAFT') {
+        throw createHttpError('Forbidden: Users may only delete draft posts.', 403);
+      }
+
+      const postAuthor = (post.author || '').trim().toLowerCase();
+      const userEmail = (user?.email || '').trim().toLowerCase();
+      const userName = (user?.name || '').trim().toLowerCase();
+      const userId = (user?.id || '').trim().toLowerCase();
+      const actorName = (actor || '').trim().toLowerCase();
+
+      const isAuthor = Boolean(
+        postAuthor &&
+          ((userEmail && postAuthor === userEmail) ||
+            (userName && postAuthor === userName) ||
+            (userId && postAuthor === userId) ||
+            (actorName && postAuthor === actorName && actorName !== 'unknown user' && actorName !== 'api key'))
+      );
+
+      if (!isAuthor) {
+        throw createHttpError('Forbidden: Users may only delete their own drafts.', 403);
+      }
+    } else if (['super_admin', 'admin', 'manager'].includes(userRole)) {
+      // 3. Managers and above may delete any post, except published posts
+      if (post.status === 'PUBLISHED') {
+        throw createHttpError('Cannot delete an already published post.', 400);
+      }
+    } else {
+      throw createHttpError('Forbidden: Insufficient permissions to delete posts.', 403);
+    }
+
     await contentPrisma.socialPost.delete({ where: { id } });
 
     await this.logAudit({
@@ -522,6 +637,10 @@ export class ContentService {
       throw createHttpError('Post has already been published.', 400);
     }
 
+    if (post.status === 'PUBLISHING') {
+      throw createHttpError('Post is currently being published by another process. Please wait.', 409);
+    }
+
     // Item 6b: Never self-sign when a post has no approval
     if (
       !post.approvalSignature ||
@@ -534,51 +653,81 @@ export class ContentService {
       );
     }
 
-    let dispatch: { postUrn?: string | null; postUrl?: string | null } = {};
-
-    if (post.platform === 'LINKEDIN') {
-      if (!isLinkedInPublishingEnabled()) {
-        throw createHttpError(
-          'LinkedIn publishing is currently disabled (LINKEDIN_PUBLISHING_ENABLED=false). No posts may be sent until the owner enables publishing.',
-          403
-        );
-      }
-      dispatch = await this.dispatchToLinkedIn(post);
-    } else if (post.platform === 'TIKTOK') {
-      if (!isTikTokPublishingEnabled()) {
-        throw createHttpError(
-          'TikTok publishing is currently disabled (TIKTOK_PUBLISHING_ENABLED=false). No posts may be sent until the owner enables publishing.',
-          403
-        );
-      }
-      dispatch = await this.dispatchToTikTok(post);
-    } else {
-      throw createHttpError(
-        `Live publishing is not supported for platform "${post.platform}". Only approved LINKEDIN and TIKTOK posts can be published via this endpoint.`,
-        400
-      );
-    }
-
-    const updated = await contentPrisma.socialPost.update({
-      where: { id },
+    // Issue 8 fix: Atomic lock to prevent race condition / double posting
+    const lockResult = await contentPrisma.socialPost.updateMany({
+      where: {
+        id,
+        status: { in: ['SCHEDULED', 'APPROVED'] },
+      },
       data: {
-        status: 'PUBLISHED',
-        publishedAt: new Date(),
-        platformPostId: dispatch.postUrn,
-        platformPostUrl: dispatch.postUrl,
+        status: 'PUBLISHING',
       },
     });
 
-    await this.logAudit({
-      actor: actor || post.approvedBy || 'System Publisher',
-      action: `${post.platform}_BROADCAST_DISPATCHED`,
-      entity: `ContentPost #${post.id}`,
-      details: `Live post broadcast to ${post.platform} feed. URN: ${dispatch.postUrn || 'none'}`,
-      ipAddress,
-      metadata: { postUrl: dispatch.postUrl },
-    });
+    if (lockResult.count === 0) {
+      throw createHttpError(
+        'Concurrent publishing detected. Post is already being published or status was updated.',
+        409
+      );
+    }
 
-    return updated;
+    let dispatch: { postUrn?: string | null; postUrl?: string | null } = {};
+
+    try {
+      if (post.platform === 'LINKEDIN') {
+        if (!isLinkedInPublishingEnabled()) {
+          throw createHttpError(
+            'LinkedIn publishing is currently disabled (LINKEDIN_PUBLISHING_ENABLED=false). No posts may be sent until the owner enables publishing.',
+            403
+          );
+        }
+        dispatch = await this.dispatchToLinkedIn(post);
+      } else if (post.platform === 'TIKTOK') {
+        if (!isTikTokPublishingEnabled()) {
+          throw createHttpError(
+            'TikTok publishing is currently disabled (TIKTOK_PUBLISHING_ENABLED=false). No posts may be sent until the owner enables publishing.',
+            403
+          );
+        }
+        dispatch = await this.dispatchToTikTok(post);
+      } else {
+        throw createHttpError(
+          `Live publishing is not supported for platform "${post.platform}". Only approved LINKEDIN and TIKTOK posts can be published via this endpoint.`,
+          400
+        );
+      }
+
+      const updated = await contentPrisma.socialPost.update({
+        where: { id },
+        data: {
+          status: 'PUBLISHED',
+          publishedAt: new Date(),
+          platformPostId: dispatch.postUrn,
+          platformPostUrl: dispatch.postUrl,
+        },
+      });
+
+      await this.logAudit({
+        actor: actor || post.approvedBy || 'System Publisher',
+        action: `${post.platform}_BROADCAST_DISPATCHED`,
+        entity: `ContentPost #${post.id}`,
+        details: `Live post broadcast to ${post.platform} feed. URN: ${dispatch.postUrn || 'none'}`,
+        ipAddress,
+        metadata: { postUrl: dispatch.postUrl },
+      });
+
+      return updated;
+    } catch (dispatchErr: any) {
+      // Revert lock on failure so post can be retried or inspected
+      await contentPrisma.socialPost.update({
+        where: { id },
+        data: {
+          status: 'SCHEDULED',
+          rejectionReason: `Dispatch failed: ${dispatchErr?.message || 'Upstream error'}`,
+        },
+      }).catch(() => {});
+      throw dispatchErr;
+    }
   }
 
   /**
@@ -606,10 +755,22 @@ export class ContentService {
       );
     }
 
-    const videoUrl = post.mediaUrl || 'https://commondatastorage.googleapis.com/gtv-videos-bucket/sample/ForBiggerBlazes.mp4';
+    // Issue 7 fix: Do NOT substitute Google's sample video; require valid video mediaUrl
+    if (!post.mediaUrl || !post.mediaUrl.trim()) {
+      throw createHttpError(
+        'TikTok publishing requires a valid video mediaUrl. Sample video fallback is forbidden.',
+        400
+      );
+    }
+
+    const videoUrl = post.mediaUrl.trim();
     const isDirect = (post.metadata as any)?.mode === 'DIRECT';
+    
+    // Issue 7 fix: Use complete text (body/title) as caption instead of only title
+    const caption = (post.body ? `${post.title ? post.title + '\n\n' : ''}${post.body}` : post.title || 'New Video').trim();
+
     const result = await this.tiktok.publishVideo(conn.accessToken, {
-      title: post.title || post.body || 'New Video',
+      title: caption,
       videoUrl,
       mode: isDirect ? 'DIRECT' : 'DRAFT',
     });
@@ -650,10 +811,12 @@ export class ContentService {
   /**
    * Retrieves pending posts for the Approval Desk
    */
-  public async getApprovalDeskPosts(workspace?: string) {
+  public async getApprovalDeskPosts(workspace?: string | string[]) {
     await this.purgeLegacySeedData();
     const where: any = { status: 'PENDING_REVIEW' };
-    if (workspace) {
+    if (Array.isArray(workspace)) {
+      where.workspace = { in: workspace };
+    } else if (workspace) {
       where.workspace = workspace;
     }
     return contentPrisma.socialPost.findMany({
@@ -665,23 +828,53 @@ export class ContentService {
   /**
    * Returns approval queue analytics
    */
-  public async getApprovalStats(workspace?: string) {
+  public async getApprovalStats(workspace?: string | string[]) {
     await this.purgeLegacySeedData();
-    const baseWhere: any = workspace ? { workspace } : {};
-    const [pending, scheduled, published, rejected, total] = await Promise.all([
+    const baseWhere: any = {};
+    if (Array.isArray(workspace)) {
+      baseWhere.workspace = { in: workspace };
+    } else if (workspace) {
+      baseWhere.workspace = workspace;
+    }
+    const [pending, scheduled, approved, published, rejected, draft, failed, total] = await Promise.all([
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'PENDING_REVIEW' } }),
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'SCHEDULED' } }),
+      contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'APPROVED' } }),
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'PUBLISHED' } }),
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'REJECTED' } }),
+      contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'DRAFT' } }),
+      contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'FAILED' } }),
       contentPrisma.socialPost.count({ where: baseWhere }),
     ]);
 
     return {
       pendingReview: pending,
       scheduled,
+      approved,
       published,
       rejected,
+      draft,
+      failed,
       total,
+      counts: {
+        pendingReview: pending,
+        scheduled,
+        approved,
+        published,
+        rejected,
+        draft,
+        failed,
+        total,
+        byStatus: {
+          PENDING_REVIEW: pending,
+          SCHEDULED: scheduled,
+          APPROVED: approved,
+          PUBLISHED: published,
+          REJECTED: rejected,
+          DRAFT: draft,
+          FAILED: failed,
+        },
+      },
     };
   }
 
@@ -690,7 +883,7 @@ export class ContentService {
    */
   public async getAuditLogs(limit = 50, page = 1, cursor?: string) {
     await this.purgeLegacySeedData();
-    const take = Math.min(100, Math.max(1, limit));
+    const take = Math.min(1000, Math.max(1, limit));
     const skip = cursor ? 1 : Math.max(0, (page - 1) * take);
     const query: any = {
       orderBy: { timestamp: 'desc' },
@@ -702,16 +895,17 @@ export class ContentService {
     } else if (page > 1) {
       query.skip = (page - 1) * take;
     }
-    const items = await contentPrisma.socialAuditLog.findMany(query);
-    let total = items.length;
-    try {
-      total = await contentPrisma.socialAuditLog.count();
-    } catch {}
+    const [items, totalCount] = await Promise.all([
+      contentPrisma.socialAuditLog.findMany(query),
+      contentPrisma.socialAuditLog.count().catch(() => 0),
+    ]);
+    const total = Math.max(totalCount, items.length);
     return {
       items,
       total,
       page,
       limit: take,
+      totalPages: Math.ceil(total / take),
       hasMore: (query.skip || 0) + items.length < total,
     };
   }

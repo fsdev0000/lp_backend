@@ -600,7 +600,7 @@ const swaggerOptions = {
                               conversionGrowth: { type: 'number', nullable: true, example: 2.1 },
                               pipelineValueEur: { type: 'number', example: 675000 },
                               pipelineGrowth: { type: 'number', nullable: true, example: 34.0 },
-                              realtimeActiveVisitors: { type: 'number', example: 128 },
+                              realtimeActiveVisitors: { type: 'number', nullable: true, example: 128 },
                               ingestionLatencyMs: { type: 'number', example: 24 },
                             },
                           },
