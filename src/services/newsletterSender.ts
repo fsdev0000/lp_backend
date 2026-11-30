@@ -66,7 +66,7 @@ export class GhlNewsletterEmailProvider implements INewsletterEmailProvider {
 
       if (fs.existsSync(templatePath)) {
         const rawTemplate = fs.readFileSync(templatePath, 'utf8');
-        const defaultBody = 'Before setting your ambitions for 2027, consider who you need to become to achieve them.';
+        const defaultBody = 'The latest executive edition of <strong>The Founder Performance Newsletter</strong> is now available for your review. This briefing examines high-stakes decision architecture, founder bandwidth under intense commercial pressure, and operational clarity.';
         html = renderTemplate(rawTemplate, {
           email: toEmail,
           first_name: firstName || 'Leader',
@@ -311,9 +311,7 @@ export async function processNewsletterCampaignSend(campaignId: string, options?
 
     const bodyText =
       options?.bodyText ||
-      (campaign.campaignKey === '2026-12'
-        ? 'Before setting your ambitions for 2027, consider who you need to become to achieve them.'
-        : undefined);
+      'The latest executive edition of <strong>The Founder Performance Newsletter</strong> is now available for your review. This briefing examines high-stakes decision architecture, founder bandwidth under intense commercial pressure, and operational clarity.';
 
     const sendResult = await provider.sendCampaignEmail({
       toEmail: recipient.email,

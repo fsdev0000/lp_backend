@@ -743,7 +743,7 @@ newsletterRouter.post('/send', authenticateInternalApiKey, async (req: Request, 
 
     const isDec = cleanCampaignKey === '2026-12' || defaultKey === '2026-12';
     const finalPreviewText = previewText || (isDec ? 'Before setting your ambitions for 2027, consider who you need to become to achieve them.' : undefined);
-    const finalBodyText = bodyText || (isDec ? 'Before setting your ambitions for 2027, consider who you need to become to achieve them.' : undefined);
+    const finalBodyText = bodyText || 'The latest executive edition of <strong>The Founder Performance Newsletter</strong> is now available for your review. This briefing examines high-stakes decision architecture, founder bandwidth under intense commercial pressure, and operational clarity.';
     const finalSubjectVariant = subjectVariant || (isDec ? 'Before You Set New Goals for 2027, Reset Yourself.' : undefined);
 
     const result = await processNewsletterCampaignSend(targetCampaignId, {
