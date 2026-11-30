@@ -15,6 +15,7 @@ export interface NewsletterEmailPayload {
   firstName?: string | null;
   subject: string;
   campaignTitle: string;
+  previewText?: string;
   pdfUrl?: string | null;
   unsubscribeUrl: string;
   subscriberId: string;
@@ -40,7 +41,7 @@ export interface INewsletterEmailProvider {
 export class GhlNewsletterEmailProvider implements INewsletterEmailProvider {
   async sendCampaignEmail(payload: NewsletterEmailPayload): Promise<NewsletterSendResult> {
     try {
-      const { toEmail, firstName, subject, campaignTitle, pdfUrl, unsubscribeUrl, campaignKey } = payload;
+      const { toEmail, firstName, subject, campaignTitle, previewText, pdfUrl, unsubscribeUrl, campaignKey } = payload;
 
       // 1. Resolve dynamic signed PDF attachment URL from Supabase Storage (bucket: news-letter)
       const pdfAttachmentUrl = await getNewsletterPdfAttachmentUrl(pdfUrl || campaignKey);
@@ -69,6 +70,7 @@ export class GhlNewsletterEmailProvider implements INewsletterEmailProvider {
           first_name: firstName || 'Leader',
           campaign_title: campaignTitle,
           subject: subject,
+          preview_text: previewText || '',
           pdf_url: pdfAttachmentUrl || 'https://leadersperformance.ae',
           unsubscribe_url: unsubscribeUrl,
         });
@@ -174,10 +176,16 @@ export async function getEligibleSubscribersForSend(cutoffDate: Date) {
   });
 }
 
+export interface CampaignSendOptions {
+  previewText?: string;
+  subjectVariant?: string;
+  enableAbTest?: boolean;
+}
+
 /**
  * Execute monthly newsletter campaign sending
  */
-export async function processNewsletterCampaignSend(campaignId: string) {
+export async function processNewsletterCampaignSend(campaignId: string, options?: CampaignSendOptions) {
   // 1. Fetch Campaign
   const campaign = await db.newsletterCampaign.findUnique({
     where: { id: campaignId },
@@ -283,11 +291,26 @@ export async function processNewsletterCampaignSend(campaignId: string) {
     const token = recipient.subscriber?.unsubscribeToken || crypto.randomBytes(32).toString('hex');
     const unsubscribeUrl = `${baseUrl}/unsubscribe?token=${encodeURIComponent(token)}`;
 
+    // A/B test subject split (50/50) if enabled
+    let recipientSubject = campaign.subject;
+    if (options?.enableAbTest && options?.subjectVariant) {
+      if ((sentCount + failedCount) % 2 === 1) {
+        recipientSubject = options.subjectVariant;
+      }
+    }
+
+    const previewText =
+      options?.previewText ||
+      (campaign.campaignKey === '2026-12'
+        ? 'Before setting your ambitions for 2027, consider who you need to become to achieve them.'
+        : undefined);
+
     const sendResult = await provider.sendCampaignEmail({
       toEmail: recipient.email,
       firstName: recipient.subscriber?.firstName,
-      subject: campaign.subject,
+      subject: recipientSubject,
       campaignTitle: campaign.title,
+      previewText,
       pdfUrl: campaign.pdfPath,
       unsubscribeUrl,
       subscriberId: recipient.subscriberId,

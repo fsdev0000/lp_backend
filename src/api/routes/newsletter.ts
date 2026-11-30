@@ -641,7 +641,7 @@ function isValidUuid(val: any): boolean {
 
 newsletterRouter.post('/send', authenticateInternalApiKey, async (req: Request, res: Response) => {
   try {
-    const { campaignId, campaignKey, title, subject, pdfPath } = req.body || {};
+    const { campaignId, campaignKey, title, subject, subjectVariant, previewText, enableAbTest, pdfPath } = req.body || {};
 
     const now = new Date();
     const year = now.getFullYear();
@@ -694,8 +694,10 @@ newsletterRouter.post('/send', authenticateInternalApiKey, async (req: Request, 
       });
 
       const isDecember = targetKey === '2026-12' || (mIdx === 11 && targetYearNum === '2026');
-      const resolvedTitle = title || (isDecember ? 'Before You Set New Goals, Reset Yourself.' : `The Founder Performance Newsletter — ${targetMonthName} ${targetYearNum}`);
-      const resolvedSubject = subject || (isDecember ? 'The Founder Performance Newsletter — December 2026: Before You Set New Goals, Reset Yourself.' : `The Founder Performance Newsletter — ${targetMonthName} ${targetYearNum}`);
+      const resolvedTitle = title || (isDecember ? 'Your Business Has a Growth Plan. Do You?' : `The Founder Performance Newsletter — ${targetMonthName} ${targetYearNum}`);
+      const resolvedSubject = subject || (isDecember ? 'Your Business Has a Growth Plan. Do You?' : `The Founder Performance Newsletter — ${targetMonthName} ${targetYearNum}`);
+      const resolvedSubjectVariant = subjectVariant || (isDecember ? 'Before You Set New Goals for 2027, Reset Yourself.' : undefined);
+      const resolvedPreviewText = previewText || (isDecember ? 'Before setting your ambitions for 2027, consider who you need to become to achieve them.' : undefined);
       const resolvedPdfPath = pdfPath || (isDecember ? '2026/12/NEWSLETTER DECEMBER.pdf' : `${targetYearNum}/${tMonthNum || monthNum}`);
 
       if (!currentCamp) {
@@ -739,7 +741,15 @@ newsletterRouter.post('/send', authenticateInternalApiKey, async (req: Request, 
       });
     }
 
-    const result = await processNewsletterCampaignSend(targetCampaignId);
+    const isDec = cleanCampaignKey === '2026-12' || defaultKey === '2026-12';
+    const finalPreviewText = previewText || (isDec ? 'Before setting your ambitions for 2027, consider who you need to become to achieve them.' : undefined);
+    const finalSubjectVariant = subjectVariant || (isDec ? 'Before You Set New Goals for 2027, Reset Yourself.' : undefined);
+
+    const result = await processNewsletterCampaignSend(targetCampaignId, {
+      previewText: finalPreviewText,
+      subjectVariant: finalSubjectVariant,
+      enableAbTest: Boolean(enableAbTest),
+    });
     return res.status(200).json({
       success: true,
       message: 'Monthly newsletter campaign processed successfully',
