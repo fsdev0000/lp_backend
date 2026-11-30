@@ -870,11 +870,11 @@ export class Ga4Adapter implements IGa4Adapter {
       }
     }
 
-    // 3. Merge real UTM campaign inquiries from application database (including today)
+    // 3. Merge real UTM campaign inquiries from application database for the same window (up to yesterday)
     // Item 2.1: Visits are taken strictly from GA4 sessions. AttributionVisit is used only for inquiries (rows with an email).
     try {
       const start = dubaiDateToStartOfDayUtc(win.startDate);
-      const end = dubaiDateToEndOfDayUtc(getDubaiTodayString());
+      const end = dubaiDateToEndOfDayUtc(win.endDate);
 
       const visits = await prisma.attributionVisit.findMany({
         where: {
