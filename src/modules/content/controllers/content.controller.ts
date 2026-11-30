@@ -467,10 +467,13 @@ export class ContentController {
       res.status(200).json({
         success: true,
         data: result.items,
+        items: result.items,
+        total: result.total,
         pagination: {
           page: result.page,
           limit: result.limit,
           total: result.total,
+          totalPages: result.totalPages || Math.ceil(result.total / (result.limit || 1)),
           hasMore: result.hasMore,
         },
       });

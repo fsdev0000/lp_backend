@@ -138,10 +138,27 @@ export class ContentService {
     }
 
     const page = Math.max(1, filter.page || 1);
-    const limit = Math.min(100, Math.max(1, filter.limit || 50));
+    const limit = Math.min(1000, Math.max(1, filter.limit || 50));
     const skip = (page - 1) * limit;
 
-    const [total, posts] = await Promise.all([
+    // countsWhere preserves workspace, platform and search filters, but computes counts across all statuses
+    const countsWhere: any = {};
+    if (where.workspace) countsWhere.workspace = where.workspace;
+    if (where.platform) countsWhere.platform = where.platform;
+    if (where.OR) countsWhere.OR = where.OR;
+
+    const [
+      total,
+      posts,
+      totalAllStatuses,
+      draftCount,
+      pendingCount,
+      approvedCount,
+      scheduledCount,
+      publishedCount,
+      rejectedCount,
+      failedCount,
+    ] = await Promise.all([
       contentPrisma.socialPost.count({ where }),
       contentPrisma.socialPost.findMany({
         where,
@@ -149,10 +166,45 @@ export class ContentService {
         skip,
         take: limit,
       }),
+      contentPrisma.socialPost.count({ where: countsWhere }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'DRAFT' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'PENDING_REVIEW' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'APPROVED' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'SCHEDULED' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'PUBLISHED' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'REJECTED' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'FAILED' } }),
     ]);
+
+    const counts = {
+      all: totalAllStatuses,
+      total: totalAllStatuses,
+      draft: draftCount,
+      drafts: draftCount + rejectedCount,
+      pendingReview: pendingCount,
+      review: pendingCount,
+      approved: approvedCount,
+      scheduled: scheduledCount,
+      published: publishedCount,
+      rejected: rejectedCount,
+      failed: failedCount,
+      attention: failedCount,
+      byStatus: {
+        DRAFT: draftCount,
+        PENDING_REVIEW: pendingCount,
+        APPROVED: approvedCount,
+        SCHEDULED: scheduledCount,
+        PUBLISHED: publishedCount,
+        REJECTED: rejectedCount,
+        FAILED: failedCount,
+      },
+    };
 
     return {
       posts,
+      total,
+      counts,
+      statusCounts: counts,
       pagination: {
         total,
         page,
@@ -738,20 +790,45 @@ export class ContentService {
     } else if (workspace) {
       baseWhere.workspace = workspace;
     }
-    const [pending, scheduled, published, rejected, total] = await Promise.all([
+    const [pending, scheduled, approved, published, rejected, draft, failed, total] = await Promise.all([
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'PENDING_REVIEW' } }),
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'SCHEDULED' } }),
+      contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'APPROVED' } }),
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'PUBLISHED' } }),
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'REJECTED' } }),
+      contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'DRAFT' } }),
+      contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'FAILED' } }),
       contentPrisma.socialPost.count({ where: baseWhere }),
     ]);
 
     return {
       pendingReview: pending,
       scheduled,
+      approved,
       published,
       rejected,
+      draft,
+      failed,
       total,
+      counts: {
+        pendingReview: pending,
+        scheduled,
+        approved,
+        published,
+        rejected,
+        draft,
+        failed,
+        total,
+        byStatus: {
+          PENDING_REVIEW: pending,
+          SCHEDULED: scheduled,
+          APPROVED: approved,
+          PUBLISHED: published,
+          REJECTED: rejected,
+          DRAFT: draft,
+          FAILED: failed,
+        },
+      },
     };
   }
 
@@ -760,7 +837,7 @@ export class ContentService {
    */
   public async getAuditLogs(limit = 50, page = 1, cursor?: string) {
     await this.purgeLegacySeedData();
-    const take = Math.min(100, Math.max(1, limit));
+    const take = Math.min(1000, Math.max(1, limit));
     const skip = cursor ? 1 : Math.max(0, (page - 1) * take);
     const query: any = {
       orderBy: { timestamp: 'desc' },
@@ -772,16 +849,17 @@ export class ContentService {
     } else if (page > 1) {
       query.skip = (page - 1) * take;
     }
-    const items = await contentPrisma.socialAuditLog.findMany(query);
-    let total = items.length;
-    try {
-      total = await contentPrisma.socialAuditLog.count();
-    } catch {}
+    const [items, totalCount] = await Promise.all([
+      contentPrisma.socialAuditLog.findMany(query),
+      contentPrisma.socialAuditLog.count().catch(() => 0),
+    ]);
+    const total = Math.max(totalCount, items.length);
     return {
       items,
       total,
       page,
       limit: take,
+      totalPages: Math.ceil(total / take),
       hasMore: (query.skip || 0) + items.length < total,
     };
   }
