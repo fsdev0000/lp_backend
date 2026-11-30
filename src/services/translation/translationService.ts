@@ -1,4 +1,15 @@
 import crypto from 'crypto';
+import {
+  CANONICAL_DUTCH_TITLES,
+  CANONICAL_DUTCH_META_TITLES,
+  CANONICAL_DUTCH_EXCERPTS,
+} from './canonicalDutch';
+
+export {
+  CANONICAL_DUTCH_TITLES,
+  CANONICAL_DUTCH_META_TITLES,
+  CANONICAL_DUTCH_EXCERPTS,
+};
 
 export interface TranslatableArticleFields {
   slug?: string;
@@ -23,33 +34,6 @@ export interface TranslatedArticleResult {
 }
 
 /**
- * Verified canonical Dutch titles for Lionel's core articles.
- * Prevents literal translation artifacts (e.g. "De ontmoeting eindigde", "Waarom is je winst niet?").
- */
-export const CANONICAL_DUTCH_TITLES: Record<string, string> = {
-  'the-meeting-ended-nothing-changed': 'De meeting eindigde. Er veranderde niets.',
-  'you-dont-need-more-people-better-execution': 'Je hebt geen extra mensen nodig. Je hebt betere uitvoering nodig.',
-  'the-company-you-built-cannot-run-the-company-youre-becoming': 'Het bedrijf dat je hebt gebouwd kan het bedrijf dat je aan het worden bent niet leiden',
-  'why-your-management-team-keeps-bringing-problems-back-to-you': 'Waarom je managementteam problemen steeds bij jou teruglegt',
-  'your-best-clients-may-be-costing-you-money': 'Je beste klanten kosten je wellicht geld',
-  'your-revenue-is-growing-why-isnt-your-profit': 'Je omzet groeit. Waarom groeit je winst niet?',
-  'i-built-the-company-but-now-i-am-trapped-inside-it': 'Ik bouwde het bedrijf, maar nu zit ik erin vast: Wat er werkelijk gebeurt',
-  'why-senior-hires-fail-founder-led-companies-structural-issues': 'Waarom je senior hire blijft falen: Het is niet de persoon, het is de structuur',
-  'founder-mode-vs-manager-mode-paul-graham-right-wrong': 'Founder Mode vs Manager Mode: Waarom Paul Graham half gelijk en half ongelijk heeft',
-  'scaling-without-chaos-the-structural-work-founders-skip-and-pay-for-later': 'Schalen zonder chaos: Het structurele werk dat founders overslaan en waar ze later voor betalen',
-  'what-is-a-founder-intervention-and-why-it-is-not-coaching': 'Wat is een founder-interventie en waarom het geen coaching is',
-  'why-success-never-feels-like-enough-for-long': 'Waarom succes nooit lang als genoeg voelt',
-  'my-company-growing-less-freedom': 'Mijn bedrijf groeit. Waarom heb ik dan minder vrijheid?',
-  'what-if-your-ambition-is-bigger-than-the-ambition-of-the-people-around-you': 'Wat als jouw ambitie groter is dan de ambitie van de mensen om je heen?',
-  'founder-ambition-team-alignment': 'Wat als jouw ambitie groter is dan de ambitie van de mensen om je heen?',
-  'why-do-i-still-have-to-chase-everything': 'Waarom moet ik nog steeds overal achteraan gaan?',
-  'revenue-growing-where-is-the-profit': 'De omzet groeit. Waar blijft de winst?',
-  'what-is-founder-dependency-why-not-delegation-problem': 'Wat is founder-afhankelijkheid en waarom het geen delegatieprobleem is',
-  'founder-burnout-not-lifestyle-problem-structural-warning-signal': 'Founder burnout is geen lifestyle-probleem, maar een structureel waarschuwingssignaal',
-  'founder-bottleneck-what-it-is-causes-fixes': 'De founder bottleneck: Wat het is, waardoor het ontstaat en wat het écht oplost',
-};
-
-/**
  * Calculates a deterministic SHA-256 hash of the translatable source fields.
  * Used to detect changes and avoid redundant re-translations.
  */
@@ -68,28 +52,35 @@ export function calculateSourceHash(fields: TranslatableArticleFields): string {
 
 /**
  * Protected terms that must never be translated.
- * Includes author, brand names, and individual RESET framework pillars.
+ * Includes brand names, author, and explicit RESET framework formations.
+ * Note: Individual words (Rhythm, Energy, Systems, Execution, Tracking) are NOT protected
+ * standalone so that normal sentences translate naturally into Dutch ("uitvoering", "systemen", etc.).
  */
-const PROTECTED_TERMS = [
+export const PROTECTED_TERMS = [
+  'Rhythm, Energy, Systems, Execution, Tracking',
+  'Rhythm, Energy, Systems, Tracking, Execution',
   'Rhythm, Energy, Systems, Execution',
+  'Rhythm, Energy, Systems en Execution',
   'RESET Blueprint®',
   'RESET Blueprint',
+  'RESET-methode',
+  'RESET Method',
+  'RESET Framework',
+  'RESET-framework',
   'RESET',
-  'Rhythm',
-  'Energy',
-  'Systems',
-  'Execution',
   'Lionel Eersteling',
   'Leaders Performance',
   'Founder Pressure Scan',
   'UNMASKED PRIVATE',
   'The Round Table',
+  'Founder Mode',
+  'Manager Mode',
 ];
 
 /**
  * Normalizes and protects specific non-translatable tokens (author names, URLs, code blocks).
  */
-function protectNonTranslatables(text: string): { protectedText: string; tokens: Map<string, string> } {
+export function protectNonTranslatables(text: string): { protectedText: string; tokens: Map<string, string> } {
   const tokens = new Map<string, string>();
   let counter = 0;
 
@@ -119,20 +110,83 @@ function protectNonTranslatables(text: string): { protectedText: string; tokens:
 
 /**
  * Post-processes Dutch translations to match the brand style guide:
- * - Direct tone: "je" / "jouw" instead of formal "u" / "uw"
- * - Domain terms: standardized on "founder" / "founders" everywhere (replaces both "stichter" and "oprichter")
- * - Executive phrasing: "uitvoering" instead of "executie"
- * - HR idioms: "senior hire" instead of "oudere huur"
+ * - Direct tone: "je" / "jouw" instead of formal "u" / "uw", with correct verb agreement ("kun je", "ben je")
+ * - Domain terms: standardized on "founder" / "founders" everywhere, including all compound words
+ * - Executive phrasing: "uitvoering" instead of "executie", including compounds like "uitvoeringsprobleem"
+ * - HR idioms: "senior hire" instead of "senior huurder" (tenant) or "oudere huur"
  * - Meetings: "meeting" / "vergadering" instead of literal "ontmoeting"
  */
-function applyDutchStyleRules(text: string): string {
+export function applyDutchStyleRules(text: string): string {
   let styled = text;
 
   // 1. Tone of voice: replace formal "u / uw" with informal "je / jouw"
   styled = styled.replace(/\buw\b/gi, (m) => (m[0] === 'U' ? 'Je' : 'je'));
   styled = styled.replace(/\b([Uu])\b/g, (m) => (m === 'U' ? 'Je' : 'je'));
 
-  // 2. Standardize on "founder" / "founders" everywhere (removes "stichter" & "oprichter")
+  // Fix inverted / replaced verb forms for 2nd person singular:
+  // "kunt je" -> "kun je", "bent je" -> "ben je", "wilt je" -> "wil je", "heeft je" -> "heb je"
+  styled = styled.replace(/\b(Kunt|kunt)\s+je\b/g, (m, v) => (v[0] === 'K' ? 'Kun je' : 'kun je'));
+  styled = styled.replace(/\b(Bent|bent)\s+je\b/g, (m, v) => (v[0] === 'B' ? 'Ben je' : 'ben je'));
+  styled = styled.replace(/\b(Wilt|wilt)\s+je\b/g, (m, v) => (v[0] === 'W' ? 'Wil je' : 'wil je'));
+  styled = styled.replace(/\b(Heeft|heeft)\s+je\b/g, (m, v) => (v[0] === 'H' ? 'Heb je' : 'heb je'));
+  styled = styled.replace(/\b(Hebt|hebt)\s+je\b/g, (m, v) => (v[0] === 'H' ? 'Heb je' : 'heb je'));
+  styled = styled.replace(/\b(Vindt|vindt)\s+je\b/g, (m, v) => (v[0] === 'V' ? 'Vind je' : 'vind je'));
+  styled = styled.replace(/\b(Wordt|wordt)\s+je\b/g, (m, v) => (v[0] === 'W' ? 'Word je' : 'word je'));
+  styled = styled.replace(/\bje\s+heeft\b/g, 'je hebt');
+  styled = styled.replace(/\bJe\s+heeft\b/g, 'Je hebt');
+
+  // 2. Standardize on "founder" / "founders" everywhere, including all compound words
+  // Founder mode compounds
+  styled = styled.replace(/\b(Oprichter|Stichter)s?modus\b/g, 'Founder Mode');
+  styled = styled.replace(/\b(oprichter|stichter)s?modus\b/g, 'founder-modus');
+
+  // Co-founder
+  styled = styled.replace(/\bMede[- ]?(oprichter|stichter)s?\b/g, (m) =>
+    m.toLowerCase().endsWith('s') ? 'Co-founders' : 'Co-founder'
+  );
+  styled = styled.replace(/\bmede[- ]?(oprichter|stichter)s?\b/g, (m) =>
+    m.toLowerCase().endsWith('s') ? 'co-founders' : 'co-founder'
+  );
+
+  // Specific high-frequency compound nouns
+  styled = styled.replace(/\b(Oprichter|Stichter)s?interventie(s)?\b/gi, (m, p, s) => {
+    const isCap = m[0] === m[0].toUpperCase();
+    return `${isCap ? 'Founder' : 'founder'}-interventie${s || ''}`;
+  });
+  styled = styled.replace(/\b(Oprichter|Stichter)s?ambitie(s)?\b/gi, (m, p, s) => {
+    const isCap = m[0] === m[0].toUpperCase();
+    return `${isCap ? 'Founder' : 'founder'}-ambitie${s || ''}`;
+  });
+  styled = styled.replace(/\b(Oprichter|Stichter)s?val\b/gi, (m) => {
+    const isCap = m[0] === m[0].toUpperCase();
+    return isCap ? 'Foundersval' : 'foundersval';
+  });
+  styled = styled.replace(/\b(Oprichter|Stichter)s?afhankelijkheid\b/gi, (m) => {
+    const isCap = m[0] === m[0].toUpperCase();
+    return `${isCap ? 'Founder' : 'founder'}-afhankelijkheid`;
+  });
+  styled = styled.replace(/\b(Oprichter|Stichter)s?knelpunt(en)?\b/gi, (m, p, s) => {
+    const isCap = m[0] === m[0].toUpperCase();
+    return `${isCap ? 'Founder' : 'founder'}-bottleneck${s ? 's' : ''}`;
+  });
+  styled = styled.replace(/\b(Oprichter|Stichter)s?druk\b/gi, (m) => {
+    const isCap = m[0] === m[0].toUpperCase();
+    return `${isCap ? 'Founder' : 'founder'}-druk`;
+  });
+  styled = styled.replace(/\b(Oprichter|Stichter)s?rol(len)?\b/gi, (m, p, s) => {
+    const isCap = m[0] === m[0].toUpperCase();
+    return `${isCap ? 'Founder' : 'founder'}-rol${s || ''}`;
+  });
+
+  // Any remaining compounds prefixed with Oprichter / Stichter
+  styled = styled.replace(/\b(Oprichter|Stichter)s?([a-zA-Z\u00C0-\u017F]+)/g, (m, p, rest) => {
+    return `Founder-${rest.toLowerCase()}`;
+  });
+  styled = styled.replace(/\b(oprichter|stichter)s?([a-zA-Z\u00C0-\u017F]+)/g, (m, p, rest) => {
+    return `founder-${rest.toLowerCase()}`;
+  });
+
+  // Standalone founder replacements
   styled = styled.replace(/\bStichters\b/g, 'Founders');
   styled = styled.replace(/\bstichters\b/g, 'founders');
   styled = styled.replace(/\bStichter\b/g, 'Founder');
@@ -143,27 +197,78 @@ function applyDutchStyleRules(text: string): string {
   styled = styled.replace(/\bOprichter\b/g, 'Founder');
   styled = styled.replace(/\boprichter\b/g, 'founder');
 
-  // 3. Executive operations terminology
+  // 3. Executive operations terminology: "uitvoering" instead of "executie"
+  styled = styled.replace(/\b(Executie|executie)proble(em|men)\b/g, (m, e, end) => {
+    const isCap = e[0] === 'E';
+    return `${isCap ? 'Uitvoerings' : 'uitvoerings'}proble${end}`;
+  });
+  styled = styled.replace(/\b(Executie|executie)kracht\b/g, (m, e) => {
+    const isCap = e[0] === 'E';
+    return `${isCap ? 'Uitvoerings' : 'uitvoerings'}kracht`;
+  });
+  styled = styled.replace(/\b(Executie|executie)capaciteit\b/g, (m, e) => {
+    const isCap = e[0] === 'E';
+    return `${isCap ? 'Uitvoerings' : 'uitvoerings'}capaciteit`;
+  });
+  styled = styled.replace(/\b(Executie|executie)vraagstuk(ken)?\b/g, (m, e, end) => {
+    const isCap = e[0] === 'E';
+    return `${isCap ? 'Uitvoerings' : 'uitvoerings'}vraagstuk${end || ''}`;
+  });
+  styled = styled.replace(/\b(Executie|executie)fout(en)?\b/g, (m, e, end) => {
+    const isCap = e[0] === 'E';
+    return `${isCap ? 'Uitvoerings' : 'uitvoerings'}fout${end || ''}`;
+  });
+  styled = styled.replace(/\b(Executie|executie)risico('s|s)?\b/g, (m, e, end) => {
+    const isCap = e[0] === 'E';
+    return `${isCap ? 'Uitvoerings' : 'uitvoerings'}risico${end || ''}`;
+  });
+  styled = styled.replace(/\b(Executie|executie)([a-zA-Z\u00C0-\u017F]+)/g, (m, e, rest) => {
+    const isCap = e[0] === 'E';
+    return `${isCap ? 'Uitvoerings' : 'uitvoerings'}${rest.toLowerCase()}`;
+  });
+
   styled = styled.replace(/\bExecutie\b/g, 'Uitvoering');
   styled = styled.replace(/\bexecutie\b/g, 'uitvoering');
   styled = styled.replace(/\bExecuties\b/g, 'Uitvoeringen');
   styled = styled.replace(/\bexecuties\b/g, 'uitvoeringen');
 
-  // 4. Fix literal idioms
-  styled = styled.replace(/\boudere huren\b/gi, 'senior hires');
-  styled = styled.replace(/\boude huren\b/gi, 'senior hires');
-  styled = styled.replace(/\boudere huur\b/gi, 'senior hire');
-  styled = styled.replace(/\boude huur\b/gi, 'senior hire');
+  // 4. HR idioms: "senior hire" instead of "senior huurder" (tenant) or "oudere huur"
+  styled = styled.replace(/\b(Senior|senior)\s+huurders\b/g, (m, p) => (p[0] === 'S' ? 'Senior' : 'senior') + ' hires');
+  styled = styled.replace(/\b(Senior|senior)\s+huurder\b/g, (m, p) => (p[0] === 'S' ? 'Senior' : 'senior') + ' hire');
+  styled = styled.replace(/\b(Oudere|oudere|Oude|oude)\s+huurders\b/gi, 'senior hires');
+  styled = styled.replace(/\b(Oudere|oudere|Oude|oude)\s+huurder\b/gi, 'senior hire');
+  styled = styled.replace(/\b(Oudere|oudere|Oude|oude)\s+huren\b/gi, 'senior hires');
+  styled = styled.replace(/\b(Oudere|oudere|Oude|oude)\s+huur\b/gi, 'senior hire');
+
+  // 5. Idioms & literal machine translation fixes
   styled = styled.replace(/\bhalf rechts en half fout\b/gi, 'half gelijk en half ongelijk');
   styled = styled.replace(/\bhalf goed en half fout\b/gi, 'half gelijk en half ongelijk');
+  styled = styled.replace(/\b(De|de)\s+ontmoeting\s+eindigde\b/g, (m, p) => (p[0] === 'D' ? 'De' : 'de') + ' meeting eindigde');
 
-  // 5. Fix meeting mistranslations
-  styled = styled.replace(/\bDe ontmoeting eindigde\b/gi, 'De meeting eindigde');
+  styled = styled.replace(/\bJe opstarten opschalen\b/gi, 'Het schalen van je startup');
+  styled = styled.replace(/\bje opstarten opschalen\b/gi, 'het schalen van je startup');
+  styled = styled.replace(/\bWaarom is je winst niet\?/gi, 'Waarom groeit je winst niet?');
+  styled = styled.replace(/\bReal Team Ownership\b/gi, 'Echt Teameigenaarschap');
 
   return styled;
 }
 
-function restoreNonTranslatables(text: string, tokens: Map<string, string>): string {
+export function enforceCanonicalMetaTitle(metaTitle: string, fallbackTitle: string): string {
+  const brand = 'Leaders Performance';
+  if (!metaTitle || !metaTitle.trim()) {
+    return `${fallbackTitle} | ${brand}`;
+  }
+  // Strip any existing brand / pipe so we avoid duplicate or broken endings
+  let clean = metaTitle
+    .replace(/\|\s*Leaders\s+Performance\b/gi, '')
+    .replace(/\bLeaders\s+Performance\b/gi, '')
+    .trim();
+  clean = clean.replace(/[-|:,]\s*$/, '').trim();
+  if (!clean) clean = fallbackTitle;
+  return `${clean} | ${brand}`;
+}
+
+export function restoreNonTranslatables(text: string, tokens: Map<string, string>): string {
   let restored = text;
 
   // Iterate over tokens and match flexible variations (Argos drops brackets/underscores, adds spaces)
@@ -192,16 +297,22 @@ export class TranslationService {
   private apiUrl: string;
   private apiKey?: string;
   private timeoutMs: number;
+  private openaiApiKey?: string;
+  private deeplApiKey?: string;
 
   constructor() {
-    // Port 5005 by default to avoid macOS AirPlay collision on port 5000 (which returns 403)
     this.apiUrl = (process.env.TRANSLATION_API_URL || 'http://127.0.0.1:5005').replace(/\/$/, '');
     this.apiKey = process.env.TRANSLATION_API_KEY;
     this.timeoutMs = Number(process.env.TRANSLATION_TIMEOUT_MS) || 60000;
+    this.openaiApiKey = process.env.OPENAI_API_KEY;
+    this.deeplApiKey = process.env.DEEPL_API_KEY;
   }
 
   /**
-   * Translates a single text or HTML snippet using LibreTranslate / Argos HTTP endpoint.
+   * Translates a single text or HTML snippet using the available provider:
+   * 1. DeepL API (if DEEPL_API_KEY is configured)
+   * 2. OpenAI API with System Style Guide (if OPENAI_API_KEY is configured)
+   * 3. Argos / LibreTranslate local engine (default fallback)
    */
   async translateSnippet(
     text: string,
@@ -215,6 +326,27 @@ export class TranslationService {
 
     const { protectedText, tokens } = protectNonTranslatables(text);
 
+    // DeepL translation provider
+    if (this.deeplApiKey) {
+      try {
+        const raw = await this.translateWithDeepL(protectedText, sourceLang, targetLang, isHtml);
+        return restoreNonTranslatables(raw, tokens);
+      } catch (err: any) {
+        console.warn('[TranslationService] DeepL call failed, falling back to local engine:', err.message);
+      }
+    }
+
+    // OpenAI translation provider
+    if (this.openaiApiKey) {
+      try {
+        const raw = await this.translateWithOpenAI(protectedText, sourceLang, targetLang, isHtml);
+        return restoreNonTranslatables(raw, tokens);
+      } catch (err: any) {
+        console.warn('[TranslationService] OpenAI call failed, falling back to local engine:', err.message);
+      }
+    }
+
+    // Default engine: Argos / LibreTranslate HTTP endpoint
     try {
       const response = await fetch(`${this.apiUrl}/translate`, {
         method: 'POST',
@@ -250,6 +382,94 @@ export class TranslationService {
   }
 
   /**
+   * DeepL Provider implementation with executive style parameters.
+   */
+  private async translateWithDeepL(
+    text: string,
+    sourceLang: string,
+    targetLang: string,
+    isHtml: boolean
+  ): Promise<string> {
+    const url = 'https://api.deepl.com/v2/translate';
+    const params = new URLSearchParams({
+      auth_key: this.deeplApiKey!,
+      text,
+      source_lang: sourceLang.toUpperCase(),
+      target_lang: targetLang.toUpperCase(),
+      formality: 'less', // "je" / "jouw" informal executive tone
+      tag_handling: isHtml ? 'html' : 'plain',
+    });
+
+    const res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: params.toString(),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+
+    if (!res.ok) {
+      throw new Error(`DeepL API error (HTTP ${res.status}): ${await res.text().catch(() => '')}`);
+    }
+
+    const json = (await res.json()) as { translations?: Array<{ text: string }> };
+    if (!json.translations || !json.translations[0]?.text) {
+      throw new Error('DeepL API returned empty translation');
+    }
+
+    return json.translations[0].text;
+  }
+
+  /**
+   * OpenAI translation provider with embedded style guide and terminology glossary.
+   */
+  private async translateWithOpenAI(
+    text: string,
+    sourceLang: string,
+    targetLang: string,
+    isHtml: boolean
+  ): Promise<string> {
+    const prompt = `You are a native Dutch executive business translator for Leaders Performance (CEO Lionel Eersteling).
+Translate the following ${isHtml ? 'HTML/rich text' : 'text'} from English to Dutch adhering strictly to these brand guidelines:
+1. Tone of voice: direct, authoritative, informal executive ("je" and "jouw", NEVER "u" or "uw"). Always use correct verb agreement (e.g. "kun je", "ben je", "wil je", "heb je").
+2. Domain terminology:
+   - Always use "founder" / "founders" (never "stichter", "stichters", "oprichter", or "oprichters"), including compounds like "founder-modus", "founder-interventie", "co-founder".
+   - Use "uitvoering" for execution (compounds: "uitvoeringsprobleem").
+   - Use "senior hire" / "senior hires" (never "huurder" or "oudere huur").
+   - Use "meeting" or "vergadering" for business meetings (never "ontmoeting").
+   - Protect placeholders like [[LPTOKEN0]] exactly without alterations.
+3. Preserve all formatting, markdown markers, and HTML tags unchanged.
+
+Text to translate:
+${text}`;
+
+    const res = await fetch('https://api.openai.com/v1/chat/completions', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Authorization: `Bearer ${this.openaiApiKey}`,
+      },
+      body: JSON.stringify({
+        model: 'gpt-4o-mini',
+        messages: [{ role: 'user', content: prompt }],
+        temperature: 0.1,
+      }),
+      signal: AbortSignal.timeout(this.timeoutMs),
+    });
+
+    if (!res.ok) {
+      throw new Error(`OpenAI API error (HTTP ${res.status}): ${await res.text().catch(() => '')}`);
+    }
+
+    const json = (await res.json()) as any;
+    const content = json.choices?.[0]?.message?.content;
+    if (!content) {
+      throw new Error('OpenAI API returned empty response');
+    }
+
+    return content.trim();
+  }
+
+  /**
    * Translates markdown content line by line and block by block, preserving:
    * - Markdown headings (#, ##, ###, etc.) even when followed by a single newline
    * - Bullet lists (- item, * item, • item)
@@ -257,8 +477,6 @@ export class TranslationService {
    * - Blockquotes (> quote)
    * - Fenced code blocks (``` ... ```)
    * - HTML formatting within paragraphs (<strong>, <em>, <a>)
-   *
-   * Verifies that heading count and list item count in Dutch match English.
    */
   async translateMarkdownContent(markdown: string): Promise<string> {
     if (!markdown || !markdown.trim()) return markdown;
@@ -389,6 +607,8 @@ export class TranslationService {
 
     console.log(`[TranslationService] Translating article "${fields.title}" to Dutch...`);
 
+    const slugKey = fields.slug ? fields.slug.toLowerCase().trim() : '';
+
     const [translatedTitle, translatedExcerpt, translatedContent, translatedMetaTitle, translatedMetaDesc] =
       await Promise.all([
         this.translateSnippet(fields.title, 'en', 'nl', false),
@@ -406,23 +626,34 @@ export class TranslationService {
       );
     }
 
+    // Apply canonical titles, canonical meta titles, and canonical excerpts
     const finalTitle =
-      fields.slug && CANONICAL_DUTCH_TITLES[fields.slug.toLowerCase()]
-        ? CANONICAL_DUTCH_TITLES[fields.slug.toLowerCase()]
+      slugKey && CANONICAL_DUTCH_TITLES[slugKey]
+        ? CANONICAL_DUTCH_TITLES[slugKey]
         : translatedTitle;
+
+    const finalMetaTitle =
+      slugKey && CANONICAL_DUTCH_META_TITLES[slugKey]
+        ? CANONICAL_DUTCH_META_TITLES[slugKey]
+        : enforceCanonicalMetaTitle(translatedMetaTitle, finalTitle);
+
+    const finalExcerpt =
+      slugKey && CANONICAL_DUTCH_EXCERPTS[slugKey]
+        ? CANONICAL_DUTCH_EXCERPTS[slugKey]
+        : translatedExcerpt;
 
     console.log(`[TranslationService] Successfully translated article to Dutch: "${finalTitle}"`);
 
     return {
       title: finalTitle,
-      excerpt: translatedExcerpt,
+      excerpt: finalExcerpt,
       content: translatedContent,
-      meta_title: translatedMetaTitle,
+      meta_title: finalMetaTitle,
       meta_description: translatedMetaDesc,
       keywords: translatedKeywords,
       source_hash: sourceHash,
       translated_at: new Date().toISOString(),
-      provider: 'libretranslate',
+      provider: this.deeplApiKey ? 'deepl' : this.openaiApiKey ? 'openai' : 'libretranslate',
     };
   }
 }
