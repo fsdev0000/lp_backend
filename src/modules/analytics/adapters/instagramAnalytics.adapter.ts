@@ -99,8 +99,11 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         }
       }
 
-      // 4. Query Insights metrics (strict null if permission not granted or range > 30 days)
+      // 4. Query Insights metrics (Meta Graph API limits a single query to 30 days).
+      // For long periods (e.g. 90d, all-time), fetch in 30-day chunks and sum them up.
       let reach: number | null = null;
+      let reachDays: number | null = null;
+      let reachLabel: string | null = null;
       let impressions: number | null = null;
       let profileViews: number | null = null;
       let followerGrowth: number | null = null;
@@ -110,27 +113,67 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         // Item 17: Dubai days, like every other range in the CRM (were UTC days).
         const rawStartUnix = Math.floor(dubaiDateToStartOfDayUtc(win.startDate).getTime() / 1000);
         const endUnix = Math.floor(dubaiDateToEndOfDayUtc(win.endDate).getTime() / 1000);
-        const maxWindowSeconds = 30 * 86400;
+        const CHUNK_SECONDS = 30 * 86400;
+        // Meta Graph API Instagram insights retention is up to 90 days. Cap lookback so range 'all' does not query 2015.
+        const MAX_RETENTION_SECONDS = 90 * 86400;
+        const startUnix = Math.max(rawStartUnix, endUnix - MAX_RETENTION_SECONDS);
 
-        // Item 6.1: Meta Graph API insights are strictly capped at 30 days.
-        // If range > 30 days, do NOT substitute capped 30-day data as the full range total.
-        if (endUnix - rawStartUnix <= maxWindowSeconds) {
-          const insightsUrl = `https://graph.facebook.com/v21.0/${accountId}/insights?metric=views,profile_views,reach&metric_type=total_value&period=day&since=${rawStartUnix}&until=${endUnix}&access_token=${token}`;
-          const insightsRes = await fetch(insightsUrl);
+        // Build 30-day non-overlapping chunks backwards from endUnix down to startUnix
+        const chunks: Array<{ since: number; until: number }> = [];
+        let currentUntil = endUnix;
+        while (currentUntil > startUnix) {
+          const currentSince = Math.max(startUnix, currentUntil - CHUNK_SECONDS);
+          chunks.push({ since: currentSince, until: currentUntil });
+          currentUntil = currentSince - 1;
+        }
 
-          if (insightsRes.ok) {
-            const insData = (await insightsRes.json()) as any;
-            const rows = insData.data || [];
-            for (const row of rows) {
-              const val = typeof row.total_value?.value === 'number'
-                ? row.total_value.value
-                : (row.values || []).reduce((acc: number, v: any) => acc + (v.value || 0), 0);
-              if (row.name === 'reach') reach = val;
-              if (row.name === 'views' || row.name === 'impressions') impressions = val;
-              if (row.name === 'profile_views') profileViews = val;
+        let totalReach = 0;
+        let totalImpressions = 0;
+        let totalProfileViews = 0;
+        let hasReach = false;
+        let hasImpressions = false;
+        let hasProfileViews = false;
+
+        for (const chunk of chunks) {
+          try {
+            const insightsUrl = `https://graph.facebook.com/v21.0/${accountId}/insights?metric=views,profile_views,reach&metric_type=total_value&period=day&since=${chunk.since}&until=${chunk.until}&access_token=${token}`;
+            const insightsRes = await fetch(insightsUrl);
+
+            if (insightsRes.ok) {
+              const insData = (await insightsRes.json()) as any;
+              const rows = insData.data || [];
+              for (const row of rows) {
+                const val = typeof row.total_value?.value === 'number'
+                  ? row.total_value.value
+                  : (row.values || []).reduce((acc: number, v: any) => acc + (v.value || 0), 0);
+                if (typeof val === 'number') {
+                  if (row.name === 'reach') {
+                    totalReach += val;
+                    hasReach = true;
+                  }
+                  if (row.name === 'views' || row.name === 'impressions') {
+                    totalImpressions += val;
+                    hasImpressions = true;
+                  }
+                  if (row.name === 'profile_views') {
+                    totalProfileViews += val;
+                    hasProfileViews = true;
+                  }
+                }
+              }
             }
+          } catch {
+            // Non-blocking per chunk
           }
         }
+
+        if (hasReach) {
+          reach = totalReach;
+          reachDays = Math.round((endUnix - startUnix) / 86400);
+          reachLabel = range === 'all' ? `last ${reachDays} days` : `${range}`;
+        }
+        if (hasImpressions) impressions = totalImpressions;
+        if (hasProfileViews) profileViews = totalProfileViews;
       } catch (e: any) {
         console.warn('[InstagramAnalyticsAdapter] Insights query notice:', e?.message);
       }
@@ -146,6 +189,8 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         followerGrowth,
         followerGrowthFormatted,
         reach,
+        reachDays,
+        reachLabel,
         impressions,
         profileViews,
         engagementRate,
@@ -308,6 +353,8 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
       followerGrowth: null,
       followerGrowthFormatted: null,
       reach: null,
+      reachDays: null,
+      reachLabel: null,
       impressions: null,
       profileViews: null,
       engagementRate: null,
