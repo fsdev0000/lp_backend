@@ -1,7 +1,7 @@
 import { Router } from 'express';
 import { LinkedInController } from './controllers/linkedin.controller';
 import { requireApiKey } from '../../middleware/apiKeyAuth';
-import { requireCrmRoles } from '../../middleware/crmRoleAuth';
+import { requireCrmAuth, requireCrmRoles } from '../../middleware/crmRoleAuth';
 
 const router = Router();
 const controller = new LinkedInController();
