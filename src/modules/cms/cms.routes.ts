@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import { cmsPublicController } from './controllers/cmsPublic.controller';
 import { cmsAdminController } from './controllers/cmsAdmin.controller';
+import { cmsArticlesAdminController } from './controllers/cmsArticlesAdmin.controller';
 import { createCmsCacheMiddleware } from './cache/cacheMiddleware';
 import { requireCmsAdmin } from '../../middleware/cmsAuth';
 
@@ -104,6 +105,13 @@ adminRouter.put('/texts', cmsAdminController.saveText);
 adminRouter.post('/texts/discard', cmsAdminController.discardTexts);
 adminRouter.post('/texts/publish', cmsAdminController.publishTexts);
 adminRouter.get('/texts/history', cmsAdminController.getTextHistory);
+
+// Knowledge Articles management (EN/NL editor & Dutch translation approval)
+adminRouter.get('/articles', cmsArticlesAdminController.listArticles);
+adminRouter.get('/articles/:slug', cmsArticlesAdminController.getArticle);
+adminRouter.put('/articles/:slug', cmsArticlesAdminController.updateArticle);
+adminRouter.post('/articles/:slug/approve', cmsArticlesAdminController.setDutchApproval);
+adminRouter.post('/articles/:slug/retranslate', cmsArticlesAdminController.retranslateArticle);
 
 // Testimonials
 adminRouter.post('/testimonials', cmsAdminController.saveTestimonial);

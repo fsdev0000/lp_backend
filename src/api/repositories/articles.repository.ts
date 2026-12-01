@@ -160,6 +160,86 @@ export class ArticlesRepository {
   }
 
   /**
+   * Retrieves all articles (published and draft/unpublished) for CRM Website CMS admin view.
+   */
+  async findAllArticlesAdmin(): Promise<any[]> {
+    return prisma.$queryRawUnsafe<any[]>(`
+      SELECT
+        id,
+        slug,
+        title,
+        excerpt,
+        pillar,
+        pillar_color,
+        keywords,
+        meta_title,
+        meta_description,
+        to_char(publish_date, 'YYYY-MM-DD') AS publish_date,
+        reading_time,
+        author,
+        published,
+        COALESCE(translations, '{}'::jsonb) AS translations,
+        created_at,
+        updated_at
+      FROM public.articles
+      ORDER BY created_at DESC;
+    `);
+  }
+
+  /**
+   * Updates English article fields from CRM Website CMS admin editor.
+   */
+  async updateArticleEnglishFields(
+    slug: string,
+    fields: {
+      title?: string;
+      excerpt?: string;
+      content?: string;
+      meta_title?: string;
+      meta_description?: string;
+      keywords?: string[];
+      pillar?: string;
+      author?: string;
+      reading_time?: number;
+      published?: boolean;
+    }
+  ): Promise<boolean> {
+    const setClauses: string[] = [];
+    const params: any[] = [];
+    let idx = 1;
+
+    const pushField = (column: string, value: any, cast?: string) => {
+      if (value !== undefined) {
+        setClauses.push(`${column} = $${idx}${cast || ''}`);
+        params.push(value);
+        idx++;
+      }
+    };
+
+    pushField('title', fields.title);
+    pushField('excerpt', fields.excerpt);
+    pushField('content', fields.content);
+    pushField('meta_title', fields.meta_title);
+    pushField('meta_description', fields.meta_description);
+    pushField('keywords', fields.keywords, '::text[]');
+    pushField('pillar', fields.pillar);
+    pushField('author', fields.author);
+    pushField('reading_time', fields.reading_time);
+    pushField('published', fields.published);
+
+    if (setClauses.length === 0) return true;
+
+    setClauses.push('updated_at = NOW()');
+    params.push(slug);
+
+    const result = await prisma.$executeRawUnsafe(
+      `UPDATE public.articles SET ${setClauses.join(', ')} WHERE LOWER(slug) = LOWER($${idx});`,
+      ...params
+    );
+    return result > 0;
+  }
+
+  /**
    * Retrieves all published articles with their raw fields and translations (for backfill).
    */
   async findAllPublishedForTranslation(): Promise<any[]> {
