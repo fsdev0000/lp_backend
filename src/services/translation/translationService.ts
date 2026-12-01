@@ -463,8 +463,9 @@ Translate the following ${isHtml ? 'HTML/rich text' : 'text'} from English to Du
    - Use "uitvoering" for execution (compounds: "uitvoeringsprobleem").
    - Use "senior hire" / "senior hires" / "nieuwe hire" (never "huurder" or "oudere huur").
    - Use "meeting" or "vergadering" for business meetings (never "ontmoeting").
-   - Protect placeholders like [[LPTOKEN0]] exactly without alterations.
-3. Preserve all formatting, markdown markers, and HTML tags unchanged.
+   - Protect placeholders like [[LPTOKEN0]] and __FENCED_CODE_0__ exactly without alterations.
+3. Preserve all formatting, markdown headings (#, ##, ###), bullet lists (* or -), blank lines, and HTML tags unchanged.
+4. Output ONLY the translated Dutch text — no introductory remarks, no explanations, no surrounding quotation marks, and no extra code fences.
 
 Text to translate:
 ${text}`;
@@ -519,6 +520,29 @@ ${text}`;
       codeBlockPlaceholders.push(match);
       return ph;
     });
+
+    // 1b. Fast full-document LLM translation when using OpenAI/Gemini (cohesive Dutch flow, 1 call instead of 50+)
+    if (!this.deeplApiKey && this.openaiApiKey && textWithoutCode.length <= 20000) {
+      try {
+        const { protectedText, tokens } = protectNonTranslatables(textWithoutCode);
+        const rawLlm = await this.translateWithOpenAI(protectedText, 'en', 'nl', false);
+        let restoredLlm = restoreNonTranslatables(rawLlm, tokens);
+        for (let c = 0; c < codeBlockPlaceholders.length; c++) {
+          restoredLlm = restoredLlm.replace(`__FENCED_CODE_${c}__`, codeBlockPlaceholders[c]);
+        }
+
+        const enHeadings = (markdown.match(/^\s*#{1,6}\s+/gm) || []).length;
+        const nlHeadings = (restoredLlm.match(/^\s*#{1,6}\s+/gm) || []).length;
+        if (enHeadings === nlHeadings && restoredLlm.trim().length > 0) {
+          return restoredLlm;
+        }
+        console.warn(
+          `[TranslationService] Full-document LLM heading mismatch (EN=${enHeadings}, NL=${nlHeadings}); falling back to line-by-line.`
+        );
+      } catch (err: any) {
+        console.warn('[TranslationService] Full-document LLM translation failed; falling back to line-by-line:', err.message);
+      }
+    }
 
     // 2. Parse line by line to keep headings and list items strictly separated
     const rawLines = textWithoutCode.split('\n');
