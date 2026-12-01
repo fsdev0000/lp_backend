@@ -17,8 +17,14 @@ import {
   normalizeInvestmentReadiness,
   getUnmaskedQuestionnaire,
   updateUnmaskedQuestionnaire,
+  saveUnmaskedApplicationRecord,
+  unmaskedGhlContact,
+  queueUnmaskedGhlRetry,
+  clearUnmaskedGhlRetry,
   UnmaskedPrivatePayload,
 } from '../../services/unmaskedPrivateService';
+import { getAppEnv } from '../../config/appEnv';
+import { requireCmsAdmin } from '../../middleware/cmsAuth';
 import { inboxService } from '../../modules/automation/notifications/inbox.service';
 import {
   generateUnmaskedVideoSignedUrl,
@@ -364,7 +370,7 @@ unmaskedPrivateRouter.get('/questions', async (_req: Request, res: Response) => 
  *       500:
  *         description: Database write error
  */
-unmaskedPrivateRouter.put('/questions', async (req: Request, res: Response) => {
+unmaskedPrivateRouter.put('/questions', unmaskedPrivateLimiter, requireCmsAdmin, async (req: Request, res: Response) => {
   try {
     if (!req.body || typeof req.body !== 'object') {
       return res.status(400).json({
@@ -427,7 +433,7 @@ unmaskedPrivateRouter.get('/video-url', async (_req: Request, res: Response) => 
     return res.status(status).json({
       success: false,
       error: errorCode,
-      message: error?.message || 'Failed to retrieve video access URL.',
+      message: 'Failed to retrieve video access URL.',
     });
   }
 });
@@ -692,19 +698,18 @@ async function handleApplicationSubmission(req: Request, res: Response) {
     const payload = parseResult.data as unknown as UnmaskedPrivatePayload;
     normalizedEmail = payload.step1.email.toLowerCase().trim();
 
-    // 2. In-Flight Concurrency Lock (Commented out for testing)
-    /*
+    // 2. In-Flight Concurrency Lock
     if (!acquireInFlightLock(normalizedEmail)) {
+      // Not ours to release: the request holding the lock does that.
+      normalizedEmail = '';
       return res.status(409).json({
         success: false,
         error: 'DUPLICATE_SUBMISSION',
         message: 'An application with this email has already been received and is currently under review.',
       });
     }
-    */
 
-    // 3. Duplicate Submission Detection (Commented out for testing)
-    /*
+    // 3. Duplicate Submission Detection
     const isDuplicate = checkRecentDuplicate(normalizedEmail) || (await checkGhlDuplicate(normalizedEmail));
     if (isDuplicate) {
       return res.status(409).json({
@@ -713,7 +718,6 @@ async function handleApplicationSubmission(req: Request, res: Response) {
         message: 'An application with this email has already been received and is currently under review.',
       });
     }
-    */
 
     // 4. Investment-Based Routing Logic
     const routing = evaluateInvestmentRouting(payload.step3.investmentReadiness);
@@ -724,10 +728,6 @@ async function handleApplicationSubmission(req: Request, res: Response) {
     recordRecentSubmission(normalizedEmail, referenceNumber, routing.outcome);
 
     // 6. Asynchronous GoHighLevel CRM Sync & Notification Dispatch with Retry Logic
-    const nameParts = payload.step1.fullName.trim().split(/\s+/);
-    const firstName = nameParts[0] || 'Applicant';
-    const lastName = nameParts.slice(1).join(' ') || '';
-
     const tags = ['unmasked-private'];
     if (routing.isQualified) {
       tags.push('unmasked-qualified-review');
@@ -735,65 +735,79 @@ async function handleApplicationSubmission(req: Request, res: Response) {
       tags.push('unmasked-below-threshold');
     }
 
+    // 6a. Keep the application in the database before GHL, so a GHL outage loses nothing.
+    const applicationRecord: Record<string, unknown> = {
+      applicationId,
+      referenceNumber,
+      outcome: routing.outcome,
+      submittedAt: new Date().toISOString(),
+      ghlSync: 'pending',
+      // Which backend took it: only the live backend's applications are retried in GHL.
+      appEnv: getAppEnv(),
+      tags,
+      application: payload,
+    };
+    await saveUnmaskedApplicationRecord(applicationId, applicationRecord);
+    // The email worker retries GHL later (live backend only) unless the sync below succeeds.
+    await queueUnmaskedGhlRetry(applicationId);
+
     // CRM synchronization with exponential backoff retries
+    let contactId: string | undefined;
     try {
-      const contactId = await withRetry(
-        () =>
-          upsertContact({
-            email: payload.step1.email,
-            firstName,
-            lastName,
-            phone: payload.step1.phone,
-            source: 'UNMASKED PRIVATE Application',
-            tags,
-            howDidYouHear: (payload.step1 as any).howDidYouHear,
-            attribution: payload.tracking,
-          }),
+      contactId = await withRetry(
+        () => upsertContact(unmaskedGhlContact(payload, tags)),
         { retries: 3, delayMs: 500, context: 'GHL Contact Upsert' }
       );
-
-      // Persist and link attribution record in PostgreSQL
-      syncLeadAttribution(
-        {
-          email: payload.step1.email,
-          leadName: payload.step1.fullName,
-          leadForm: 'unmasked_private',
-          howDidYouHear: (payload.step1 as any).howDidYouHear,
-          attribution: payload.tracking,
-          phone: payload.step1.phone,
-          ghlContactId: contactId,
-          tags,
-        },
-        req
-      ).catch((attrErr) => console.warn('[Unmasked Private] Attribution sync notice:', attrErr));
-
-      // Trigger immediate briefing email to Lionel & staff (strictly disabled during tests)
-      if (
-        process.env.NODE_ENV !== 'test' &&
-        process.env.SKIP_EMAIL !== 'true' &&
-        process.env.CI !== 'true'
-      ) {
-        sendUnmaskedPrivateNotification(payload, referenceNumber, contactId, routing.isQualified).catch((err) => {
-          console.error('[Unmasked Private] Background notification error:', err?.message || err);
-        });
-      }
-
-      // CRM in-app notification feed
-      inboxService.notify({
-        category: 'LEAD',
-        type: 'UNMASKED_APPLICATION_SUBMITTED',
-        title: 'New UNMASKED Private Application',
-        message: `${payload.step1.fullName} (${payload.step1.companyName || payload.step1.email}) applied · Readiness: ${routing.outcome}`,
-        link: '/analytics',
-        workspace: 'leaders_performance',
-        entityId: applicationId || referenceNumber,
-        dedupeKey: `UNMASKED_APPLICATION_SUBMITTED:${referenceNumber}`,
-        roles: ['Approver', 'Advisor'],
-      }).catch((err) => console.warn('[Unmasked Private] Inbox notify warning:', err?.message));
+      await saveUnmaskedApplicationRecord(applicationId, { ...applicationRecord, ghlSync: 'synced', ghlContactId: contactId || null });
+      await clearUnmaskedGhlRetry(applicationId);
     } catch (crmError: any) {
-      // Non-fatal for client: log failure with context without breaking the user experience
+      // Non-fatal for client: the application is stored; staff are still briefed and the bell still shows it.
       console.warn('[Unmasked Private] CRM sync non-fatal warning:', crmError?.message || crmError);
+      await saveUnmaskedApplicationRecord(applicationId, {
+        ...applicationRecord,
+        ghlSync: 'failed',
+        ghlError: String(crmError?.message || crmError).slice(0, 500),
+      });
     }
+
+    // Persist and link attribution record in PostgreSQL (also when GHL failed, so the lead is counted)
+    syncLeadAttribution(
+      {
+        email: payload.step1.email,
+        leadName: payload.step1.fullName,
+        leadForm: 'unmasked_private',
+        howDidYouHear: (payload.step1 as any).howDidYouHear,
+        attribution: payload.tracking,
+        phone: payload.step1.phone,
+        ghlContactId: contactId,
+        tags,
+      },
+      req
+    ).catch((attrErr) => console.warn('[Unmasked Private] Attribution sync notice:', attrErr));
+
+    // Trigger immediate briefing email to Lionel & staff (strictly disabled during tests)
+    if (
+      process.env.NODE_ENV !== 'test' &&
+      process.env.SKIP_EMAIL !== 'true' &&
+      process.env.CI !== 'true'
+    ) {
+      sendUnmaskedPrivateNotification(payload, referenceNumber, contactId, routing.isQualified).catch((err) => {
+        console.error('[Unmasked Private] Background notification error:', err?.message || err);
+      });
+    }
+
+    // CRM in-app notification feed
+    inboxService.notify({
+      category: 'LEAD',
+      type: 'UNMASKED_APPLICATION_SUBMITTED',
+      title: 'New UNMASKED Private Application',
+      message: `${payload.step1.fullName} (${payload.step1.companyName || payload.step1.email}) applied · Readiness: ${routing.outcome}${contactId ? '' : ' · not in GHL yet'}`,
+      link: '/analytics',
+      workspace: 'leaders_performance',
+      entityId: applicationId || referenceNumber,
+      dedupeKey: `UNMASKED_APPLICATION_SUBMITTED:${referenceNumber}`,
+      roles: ['Approver', 'Advisor'],
+    }).catch((err) => console.warn('[Unmasked Private] Inbox notify warning:', err?.message));
 
     // 7. Return deterministic response with outcome and redirectUrl
     return res.status(200).json({
@@ -822,6 +836,6 @@ async function handleApplicationSubmission(req: Request, res: Response) {
   }
 }
 
-// Mount handler on /apply as well as root / of router (rate limiter bypassed for testing)
-unmaskedPrivateRouter.post('/apply', handleApplicationSubmission);
-unmaskedPrivateRouter.post('/', handleApplicationSubmission);
+// Mount handler on /apply as well as root / of router
+unmaskedPrivateRouter.post('/apply', unmaskedPrivateLimiter, handleApplicationSubmission);
+unmaskedPrivateRouter.post('/', unmaskedPrivateLimiter, handleApplicationSubmission);

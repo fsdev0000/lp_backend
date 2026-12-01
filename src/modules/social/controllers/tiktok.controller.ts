@@ -8,8 +8,7 @@ export class TikTokController {
 
   public getAuthUrl = async (req: Request, res: Response): Promise<void> => {
     try {
-      const redirectUri = req.query.redirect_uri as string | undefined;
-      const state = req.query.state as string | undefined;
+      // redirect_uri, state and client_key are server values only; the caller can't choose them.
       const returnTo = req.query.return_to as string | undefined;
       const rawScopes = req.query.scopes || req.query.scope;
 
@@ -18,9 +17,7 @@ export class TikTokController {
         parsedScopes = rawScopes.split(/[\s,]+/).map((s) => s.trim()).filter(Boolean);
       }
 
-      const clientKey = (req.query.client_key || req.query.clientKey) as string | undefined;
-
-      const result = await this.service.getAuthUrl(redirectUri, state, parsedScopes, returnTo, clientKey);
+      const result = await this.service.getAuthUrl(undefined, undefined, parsedScopes, returnTo);
       if (req.query.redirect === 'true' || req.query.auto === 'true' || req.accepts('html')) {
         res.redirect(302, result.url);
         return;

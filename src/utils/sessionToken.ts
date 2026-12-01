@@ -1,11 +1,27 @@
 import { createHmac, createHash, timingSafeEqual, randomUUID } from 'crypto';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from './prisma';
 
-const prisma = new PrismaClient();
-const CONFIG_KEY = 'crm_revoked_users';
+/**
+ * Revocations are stored one SystemConfig row each, so two writers never overwrite each other and a reactivation
+ * removes its rows for every instance:
+ * - `crm_revoked_uid:<user id>` and `crm_revoked_email:<email>` for a deactivated user;
+ * - `crm_revoked_token:<sha256 of the token>` (value: expiry in ms) for a signed-out session.
+ * Each instance re-reads them every 30 seconds and replaces its in-memory copy with what it reads.
+ */
+const REVOKED_UID_PREFIX = 'crm_revoked_uid:';
+const REVOKED_EMAIL_PREFIX = 'crm_revoked_email:';
+const REVOKED_TOKEN_PREFIX = 'crm_revoked_token:';
+/** The single JSON row used before, imported into rows once. */
+const LEGACY_CONFIG_KEY = 'crm_revoked_users';
+const LEGACY_IMPORTED_KEY = 'crm_revoked_users_imported';
+const MAX_SESSION_MS = 24 * 60 * 60 * 1000;
 let hasLoadedFromDb = false;
 let lastDbSyncMs = 0;
+let syncInFlight = false;
 const DB_SYNC_INTERVAL_MS = 30_000; // 30-second multi-instance sync interval
+/** Bumped before and after every local change, so a sync that overlapped one doesn't replace the newer state. */
+let localChangeSeq = 0;
+let pendingWrites = 0;
 
 export interface CrmSessionPayload {
   id: string;
@@ -32,93 +48,137 @@ const revokedUserEmails = new Set<string>();
  */
 const revokedSessionTokens = new Map<string, number>();
 
-async function syncRevocationsFromDb(): Promise<void> {
-  if (process.env.NODE_ENV === 'test') return;
+/** Timing-safe check of a presented key against configured secrets (compares SHA-256 digests, so lengths don't leak). */
+export function matchesSecret(candidate: string | null | undefined, secrets: string[]): boolean {
+  if (!candidate) return false;
+  const digest = createHash('sha256').update(candidate).digest();
+  let match = false;
+  for (const secret of secrets) {
+    if (secret && timingSafeEqual(digest, createHash('sha256').update(secret).digest())) match = true;
+  }
+  return match;
+}
+
+async function importLegacyRevocations(): Promise<void> {
+  const legacy = await prisma.systemConfig.findUnique({ where: { key: LEGACY_CONFIG_KEY } });
+  if (!legacy?.value) return;
+  if (await prisma.systemConfig.findUnique({ where: { key: LEGACY_IMPORTED_KEY } })) return;
+
+  let data: { userIds?: unknown[]; emails?: unknown[]; revokedTokens?: Record<string, unknown> } = {};
   try {
-    const row = await prisma.systemConfig.findUnique({ where: { key: CONFIG_KEY } });
-    if (row?.value) {
-      const data = JSON.parse(row.value) as {
-        userIds?: string[];
-        emails?: string[];
-        revokedTokens?: Record<string, number>;
-      };
-      if (Array.isArray(data.userIds)) {
-        for (const id of data.userIds) revokedUserIds.add(id);
-      }
-      if (Array.isArray(data.emails)) {
-        for (const e of data.emails) revokedUserEmails.add(e.toLowerCase());
-      }
-      if (data.revokedTokens && typeof data.revokedTokens === 'object') {
-        const now = Date.now();
-        for (const [hash, expMs] of Object.entries(data.revokedTokens)) {
-          if (expMs > now) {
-            revokedSessionTokens.set(hash, expMs);
-          }
-        }
+    data = JSON.parse(legacy.value);
+  } catch {
+    console.warn('[SessionToken] The old revocation list is not valid JSON; nothing imported from it.');
+  }
+  const now = new Date();
+  const rows: { key: string; value: string; updatedAt: Date }[] = [];
+  for (const id of Array.isArray(data.userIds) ? data.userIds : []) {
+    if (typeof id === 'string' && id.trim()) rows.push({ key: REVOKED_UID_PREFIX + id.trim(), value: now.toISOString(), updatedAt: now });
+  }
+  for (const e of Array.isArray(data.emails) ? data.emails : []) {
+    if (typeof e === 'string' && e.trim()) {
+      rows.push({ key: REVOKED_EMAIL_PREFIX + e.trim().toLowerCase(), value: now.toISOString(), updatedAt: now });
+    }
+  }
+  // No session outlives 24 hours, whatever expiry an unverified entry claimed.
+  const maxExpMs = now.getTime() + MAX_SESSION_MS;
+  for (const [hash, expMs] of Object.entries(data.revokedTokens || {})) {
+    if (typeof expMs === 'number' && expMs > now.getTime()) {
+      rows.push({ key: REVOKED_TOKEN_PREFIX + hash, value: String(Math.min(expMs, maxExpMs)), updatedAt: now });
+    }
+  }
+  if (rows.length > 0) await prisma.systemConfig.createMany({ data: rows, skipDuplicates: true });
+  await prisma.systemConfig.upsert({
+    where: { key: LEGACY_IMPORTED_KEY },
+    update: { value: now.toISOString(), updatedAt: now },
+    create: { key: LEGACY_IMPORTED_KEY, value: now.toISOString(), updatedAt: now },
+  });
+}
+
+async function syncRevocationsFromDb(): Promise<void> {
+  if (process.env.NODE_ENV === 'test' || syncInFlight) return;
+  syncInFlight = true;
+  try {
+    if (!hasLoadedFromDb) await importLegacyRevocations();
+    const seqAtStart = localChangeSeq;
+    const rows = await prisma.systemConfig.findMany({
+      where: {
+        OR: [
+          { key: { startsWith: REVOKED_UID_PREFIX } },
+          { key: { startsWith: REVOKED_EMAIL_PREFIX } },
+          { key: { startsWith: REVOKED_TOKEN_PREFIX } },
+        ],
+      },
+      select: { key: true, value: true },
+    });
+    // A local change raced this read: keep the local state; the next sync picks it up.
+    if (pendingWrites > 0 || localChangeSeq !== seqAtStart) return;
+
+    const now = Date.now();
+    const expiredKeys: string[] = [];
+    revokedUserIds.clear();
+    revokedUserEmails.clear();
+    revokedSessionTokens.clear();
+    for (const { key, value } of rows) {
+      if (key.startsWith(REVOKED_UID_PREFIX)) {
+        revokedUserIds.add(key.slice(REVOKED_UID_PREFIX.length));
+      } else if (key.startsWith(REVOKED_EMAIL_PREFIX)) {
+        revokedUserEmails.add(key.slice(REVOKED_EMAIL_PREFIX.length));
+      } else {
+        const expMs = Number(value);
+        if (expMs > now) revokedSessionTokens.set(key.slice(REVOKED_TOKEN_PREFIX.length), expMs);
+        else expiredKeys.push(key);
       }
     }
     hasLoadedFromDb = true;
-    lastDbSyncMs = Date.now();
-  } catch { }
+    lastDbSyncMs = now;
+    if (expiredKeys.length > 0) {
+      await prisma.systemConfig.deleteMany({ where: { key: { in: expiredKeys } } }).catch(() => { });
+    }
+  } catch {
+  } finally {
+    syncInFlight = false;
+  }
 }
 
-async function persistRevocationsToDb(): Promise<void> {
+/** Applies a revocation change to the database; the in-memory sets were already updated by the caller. */
+async function writeRevocations(write: () => Promise<unknown>): Promise<void> {
+  localChangeSeq++;
   if (process.env.NODE_ENV === 'test') return;
+  pendingWrites++;
   try {
-    const now = Date.now();
-    const tokenObj: Record<string, number> = {};
-    for (const [hash, exp] of revokedSessionTokens.entries()) {
-      if (exp > now) {
-        tokenObj[hash] = exp;
-      }
-    }
-    const data = {
-      userIds: Array.from(revokedUserIds),
-      emails: Array.from(revokedUserEmails),
-      revokedTokens: tokenObj,
-    };
-    await prisma.systemConfig.upsert({
-      where: { key: CONFIG_KEY },
-      update: { value: JSON.stringify(data), updatedAt: new Date() },
-      create: { key: CONFIG_KEY, value: JSON.stringify(data), updatedAt: new Date() },
-    });
+    await write();
   } catch (err: any) {
-    console.warn('[SessionToken] Failed to persist revoked users to DB:', err?.message);
+    console.warn('[SessionToken] Failed to persist session revocations to DB:', err?.message);
+  } finally {
+    pendingWrites--;
+    localChangeSeq++;
   }
 }
 
 // Initial hydration from DB on load
 syncRevocationsFromDb().catch(() => { });
 
-export function revokeSessionToken(token?: string | null): void {
-  if (!token) return;
-  const clean = token.replace(/^Bearer\s+/i, '').trim();
-  if (!clean) return;
+/**
+ * Ends one session. Only a CRM session this server signed (and that hasn't expired) is recorded, so a forged
+ * token can't add entries. Returns whether the token was such a session.
+ */
+export async function revokeSessionToken(token?: string | null): Promise<boolean> {
+  const clean = (token || '').replace(/^Bearer\s+/i, '').trim();
+  const payload = clean ? readSignedSession(clean) : null;
+  if (!payload) return false;
 
   const hash = createHash('sha256').update(clean).digest('hex');
-  let expMs = Date.now() + 24 * 60 * 60 * 1000;
-
-  if (clean.startsWith('lp_sess.')) {
-    const parts = clean.split('.');
-    if (parts.length === 3) {
-      try {
-        const payload = JSON.parse(Buffer.from(parts[1], 'base64url').toString('utf8'));
-        if (payload?.exp && typeof payload.exp === 'number') {
-          expMs = payload.exp * 1000;
-        }
-      } catch {}
-    }
-  } else if (clean.split('.').length === 3) {
-    try {
-      const payload = JSON.parse(Buffer.from(clean.split('.')[1], 'base64url').toString('utf8'));
-      if (payload?.exp && typeof payload.exp === 'number') {
-        expMs = payload.exp * 1000;
-      }
-    } catch {}
-  }
-
+  const expMs = payload.exp * 1000;
   revokedSessionTokens.set(hash, expMs);
-  persistRevocationsToDb().catch(() => {});
+  const now = new Date();
+  await writeRevocations(() =>
+    prisma.systemConfig.createMany({
+      data: [{ key: REVOKED_TOKEN_PREFIX + hash, value: String(expMs), updatedAt: now }],
+      skipDuplicates: true,
+    })
+  );
+  return true;
 }
 
 export function isTokenRevoked(token?: string | null): boolean {
@@ -140,16 +200,44 @@ export function clearRevokedTokens(): void {
   revokedSessionTokens.clear();
 }
 
-export function revokeUserSessions(userId?: string | null, email?: string | null): void {
-  if (userId) revokedUserIds.add(userId.trim());
-  if (email) revokedUserEmails.add(email.trim().toLowerCase());
-  persistRevocationsToDb().catch(() => { });
+/** Ends every session of a deactivated user (one row per id and per email, so no other write can undo it). */
+export async function revokeUserSessions(userId?: string | null, email?: string | null): Promise<void> {
+  const keys: string[] = [];
+  const id = userId?.trim();
+  const cleanEmail = email?.trim().toLowerCase();
+  if (id) {
+    revokedUserIds.add(id);
+    keys.push(REVOKED_UID_PREFIX + id);
+  }
+  if (cleanEmail) {
+    revokedUserEmails.add(cleanEmail);
+    keys.push(REVOKED_EMAIL_PREFIX + cleanEmail);
+  }
+  if (keys.length === 0) return;
+  const now = new Date();
+  await writeRevocations(() =>
+    prisma.systemConfig.createMany({
+      data: keys.map((key) => ({ key, value: now.toISOString(), updatedAt: now })),
+      skipDuplicates: true,
+    })
+  );
 }
 
-export function restoreUserSessions(userId?: string | null, email?: string | null): void {
-  if (userId) revokedUserIds.delete(userId.trim());
-  if (email) revokedUserEmails.delete(email.trim().toLowerCase());
-  persistRevocationsToDb().catch(() => { });
+/** Lifts a deactivation: deletes its rows, so every instance drops it at its next sync. */
+export async function restoreUserSessions(userId?: string | null, email?: string | null): Promise<void> {
+  const keys: string[] = [];
+  const id = userId?.trim();
+  const cleanEmail = email?.trim().toLowerCase();
+  if (id) {
+    revokedUserIds.delete(id);
+    keys.push(REVOKED_UID_PREFIX + id);
+  }
+  if (cleanEmail) {
+    revokedUserEmails.delete(cleanEmail);
+    keys.push(REVOKED_EMAIL_PREFIX + cleanEmail);
+  }
+  if (keys.length === 0) return;
+  await writeRevocations(() => prisma.systemConfig.deleteMany({ where: { key: { in: keys } } }));
 }
 
 export function isUserSessionRevoked(userId?: string | null, email?: string | null): boolean {
@@ -212,15 +300,9 @@ export function generateCrmSessionToken(
   return `lp_sess.${payloadB64}.${signature}`;
 }
 
-/**
- * Verifies a CRM session token, checking signature, expiration, and immediate deactivation revocation.
- */
-export function verifyCrmSessionToken(token: string): CrmSessionPayload | null {
+/** A CRM session token's payload when this server signed it and it hasn't expired; revocation isn't checked. */
+function readSignedSession(token: string): CrmSessionPayload | null {
   if (!token || !token.startsWith('lp_sess.')) {
-    return null;
-  }
-
-  if (isTokenRevoked(token)) {
     return null;
   }
 
@@ -254,11 +336,30 @@ export function verifyCrmSessionToken(token: string): CrmSessionPayload | null {
     if (!payload.exp || payload.exp < now) {
       return null; // Expired
     }
-    if (isUserSessionRevoked(payload.id, payload.email)) {
-      return null; // Deactivated
-    }
     return payload;
   } catch {
     return null;
   }
+}
+
+/**
+ * Verifies a CRM session token, checking signature, expiration, and immediate deactivation revocation.
+ */
+export function verifyCrmSessionToken(token: string): CrmSessionPayload | null {
+  if (!token || !token.startsWith('lp_sess.')) {
+    return null;
+  }
+
+  if (isTokenRevoked(token)) {
+    return null;
+  }
+
+  const payload = readSignedSession(token);
+  if (!payload) {
+    return null;
+  }
+  if (isUserSessionRevoked(payload.id, payload.email)) {
+    return null; // Deactivated
+  }
+  return payload;
 }

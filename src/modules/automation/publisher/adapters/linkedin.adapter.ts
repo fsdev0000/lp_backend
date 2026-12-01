@@ -9,10 +9,22 @@ import {
   TokenExpiredError,
   HttpFetchFn,
   buildFullPostCaption,
+  publishResultUnknownError,
+  StoredMediaReader,
 } from './base.adapter';
 import { safeDecryptToken } from '../../crypto/tokenCrypto';
 
 export const DEFAULT_LINKEDIN_VERSION = '202504';
+
+/**
+ * LinkedIn's "little" text format (Posts API commentary) reserves | { } @ [ ] ( ) < > # \ * _ ~; unescaped, the text
+ * can be cut at that character or refused. Escapes each of them, but keeps #word as a hashtag.
+ */
+export function escapeLittleText(text: string): string {
+  return text.replace(/(#[\p{L}\p{N}]+)|([|{}@[\]()<>#\\*_~])/gu, (_m, hashtag, reserved) =>
+    hashtag ? hashtag : `\\${reserved}`
+  );
+}
 
 export class LinkedInPublishAdapter implements IPublishAdapter {
   public readonly platform = 'LINKEDIN';
@@ -158,8 +170,20 @@ export class LinkedInPublishAdapter implements IPublishAdapter {
     authorUrn: string,
     mediaItem: PublishablePostContext['media'][number]
   ): Promise<{ videoUrn: string; isAvailable: boolean }> {
-    const videoBuffer = await post.storage.get(mediaItem.objectKey, mediaItem.bucket);
+    // The video is read from storage one part at a time, not held in memory whole (B89)
+    const video = await StoredMediaReader.open(post.storage, mediaItem);
+    try {
+      return await this.uploadVideoParts(post, authorUrn, video);
+    } finally {
+      video.close();
+    }
+  }
 
+  private async uploadVideoParts(
+    post: PublishablePostContext,
+    authorUrn: string,
+    video: StoredMediaReader
+  ): Promise<{ videoUrn: string; isAvailable: boolean }> {
     const initRes = await this.fetchWithTimeout(
       'https://api.linkedin.com/rest/videos?action=initializeUpload',
       {
@@ -170,7 +194,7 @@ export class LinkedInPublishAdapter implements IPublishAdapter {
         body: JSON.stringify({
           initializeUploadRequest: {
             owner: authorUrn,
-            fileSizeBytes: videoBuffer.length,
+            fileSizeBytes: video.totalBytes,
             uploadCaptions: false,
             uploadThumbnail: false,
           },
@@ -198,10 +222,16 @@ export class LinkedInPublishAdapter implements IPublishAdapter {
 
     const uploadedPartIds: string[] = [];
 
+    // Parts in byte order are read one at a time; any other order needs the whole file in memory, as before
+    const inByteOrder = instructions.every(
+      (part, i) => (part.firstByte ?? 0) === (i === 0 ? 0 : (instructions[i - 1].lastByte ?? -1) + 1)
+    );
+    const wholeVideo = inByteOrder ? null : await video.read(video.totalBytes);
+
     for (const part of instructions) {
       const start = part.firstByte ?? 0;
-      const end = part.lastByte !== undefined ? part.lastByte + 1 : videoBuffer.length;
-      const chunk = videoBuffer.subarray(start, end);
+      const end = part.lastByte !== undefined ? part.lastByte + 1 : video.totalBytes;
+      const chunk = wholeVideo ? wholeVideo.subarray(start, end) : await video.read(end - start);
 
       const partRes = await this.fetchWithTimeout(
         part.uploadUrl,
@@ -278,7 +308,7 @@ export class LinkedInPublishAdapter implements IPublishAdapter {
     authorUrn: string,
     mediaUrns: string[]
   ): Promise<PublishAdapterResult> {
-    const commentary = buildFullPostCaption(post.caption, post.hashtags).slice(0, 3000);
+    const commentary = escapeLittleText(buildFullPostCaption(post.caption, post.hashtags).slice(0, 3000));
     const body: Record<string, any> = {
       author: authorUrn,
       commentary,
@@ -310,16 +340,25 @@ export class LinkedInPublishAdapter implements IPublishAdapter {
       };
     }
 
-    const postRes = await this.fetchWithTimeout('https://api.linkedin.com/rest/posts', {
-      method: 'POST',
-      headers: this.getLinkedInHeaders(post.account.accessToken, {
-        'Content-Type': 'application/json',
-      }),
-      body: JSON.stringify(body),
-    });
+    let postRes: Response;
+    try {
+      postRes = await this.fetchWithTimeout('https://api.linkedin.com/rest/posts', {
+        method: 'POST',
+        headers: this.getLinkedInHeaders(post.account.accessToken, {
+          'Content-Type': 'application/json',
+        }),
+        body: JSON.stringify(body),
+      });
 
-    if (!postRes.ok) {
-      await this.handleErrorResponse(postRes, 'rest.posts.create', post.id);
+      if (!postRes.ok) {
+        await this.handleErrorResponse(postRes, 'rest.posts.create', post.id);
+      }
+    } catch (err: any) {
+      // A timeout, network error or 5xx may come after LinkedIn created the post; a 429 means it was refused.
+      if (err instanceof RetryableError && err.httpStatus !== 429) {
+        throw publishResultUnknownError('LinkedIn', 'rest.posts.create', err);
+      }
+      throw err;
     }
 
     let respBody: any = null;
@@ -329,14 +368,17 @@ export class LinkedInPublishAdapter implements IPublishAdapter {
       respBody = null;
     }
 
-    const headerUrn =
+    const returnedUrn =
       postRes.headers.get('x-restli-id') ||
       postRes.headers.get('X-RestLi-Id') ||
-      respBody?.id ||
-      `urn:li:share:${Date.now()}`;
+      respBody?.id;
+    const headerUrn = returnedUrn || `urn:li:share:${Date.now()}`;
 
     const postUrn = String(headerUrn).trim();
     const url = `https://www.linkedin.com/feed/update/${encodeURIComponent(postUrn)}/`;
+    if (returnedUrn) {
+      await post.onPlatformPostId?.(postUrn, url);
+    }
 
     return {
       state: 'PUBLISHED',
@@ -392,6 +434,17 @@ export class LinkedInPublishAdapter implements IPublishAdapter {
   }
 
   public async poll(post: PublishablePostContext): Promise<PollAdapterResult> {
+    // The post was already created (its id was saved): never create it a second time.
+    if (post.platformPostId) {
+      return {
+        state: 'PUBLISHED',
+        platformPostId: post.platformPostId,
+        url: `https://www.linkedin.com/feed/update/${encodeURIComponent(post.platformPostId)}/`,
+        httpStatus: 200,
+        rawResponse: { alreadyCreated: true, platformPostId: post.platformPostId },
+      };
+    }
+
     const videoUrn = String(post.processingRef || '').trim();
     if (!videoUrn) {
       throw new FatalError('Cannot poll LinkedIn video without processingRef', {

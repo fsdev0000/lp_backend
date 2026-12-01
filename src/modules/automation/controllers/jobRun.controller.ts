@@ -42,15 +42,17 @@ export class JobRunController {
 
   /**
    * POST /internal/job-runs/finish
-   * Body: { id?: string, jobRunId?: string, stats?: object, error?: string }
+   * Body: { id?: string, jobRunId?: string, workflow?: string, stats?: object, error?: string }
+   * Without an id, the latest open run of `workflow` is closed; without either, nothing is (B133: it used
+   * to close whichever workflow's run was open).
    */
   public finishJobRun = async (req: Request, res: Response): Promise<void> => {
     try {
       let id = String(req.body?.id || req.body?.jobRunId || '').trim();
-      if (!id) {
-        const workflow = String(req.body?.workflow || '').trim();
+      const workflow = String(req.body?.workflow || '').trim();
+      if (!id && workflow) {
         const latest = await automationPrisma.jobRun.findFirst({
-          where: workflow ? { workflow, finishedAt: null } : { finishedAt: null },
+          where: { workflow, finishedAt: null },
           orderBy: { startedAt: 'desc' },
         });
         if (latest) {
@@ -62,7 +64,7 @@ export class JobRunController {
         res.status(400).json({
           success: false,
           code: 'VALIDATION_ERROR',
-          error: 'Field "id" (or "jobRunId") is required to finish a job run.',
+          error: 'Field "id" (or "jobRunId"), or the "workflow" of an open run, is required to finish a job run.',
         });
         return;
       }

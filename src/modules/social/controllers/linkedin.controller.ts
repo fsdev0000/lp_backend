@@ -21,7 +21,6 @@ export class LinkedInController {
   public getAuthUrl = async (req: Request, res: Response): Promise<void> => {
     try {
       const redirectUri = req.query.redirect_uri as string | undefined;
-      const state = req.query.state as string | undefined;
       const returnTo = req.query.return_to as string | undefined;
       const rawTarget = ((req.query.target as string) || '').toLowerCase().trim();
       const isPageRoute = req.path.includes('/page/');
@@ -38,7 +37,8 @@ export class LinkedInController {
         parsedScopes = target === 'member' ? getLinkedInMemberScopes() : getLinkedInPageScopes();
       }
 
-      const result = this.service.getAuthUrl(redirectUri, state, parsedScopes, target, returnTo);
+      // The OAuth state is always generated here, never taken from the caller.
+      const result = this.service.getAuthUrl(redirectUri, undefined, parsedScopes, target, returnTo);
       res.status(200).json({ success: true, ...result });
     } catch (error: any) {
       console.error('[LinkedInController] getAuthUrl error:', error);
@@ -103,7 +103,7 @@ export class LinkedInController {
         return;
       }
 
-      // Auto-detect redirect URI from incoming request if not explicitly provided
+      // The token exchange uses the redirect URI saved with the OAuth state; this is only a fallback for older states.
       const autoRedirectUri = redirectUri || `${req.protocol}://${req.get('host')}${req.baseUrl}${req.path}`;
       const connection = await this.service.handleCallback(code, state, autoRedirectUri, returnTo);
 
@@ -244,7 +244,9 @@ export class LinkedInController {
    */
   public getPosts = async (req: Request, res: Response): Promise<void> => {
     try {
-      const sync = req.query.sync !== 'false';
+      // Read-only by default: syncing calls LinkedIn once per post and writes to the DB, so only Admins may ask for it.
+      const role = req.crmUser?.role;
+      const sync = req.query.sync === 'true' && (role === 'super_admin' || role === 'admin');
       const limit = Number(req.query.limit) || 25;
       const result = await this.service.getPosts({ sync, limit });
       res.status(200).json({ success: true, ...result });

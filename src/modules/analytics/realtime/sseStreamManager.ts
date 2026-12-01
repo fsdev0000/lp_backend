@@ -1,9 +1,12 @@
 import { Request, Response } from 'express';
 
+/** A new client gets the last count only if it is this recent (the poll runs every 20 s); older counts are dropped. */
+const LAST_COUNT_MAX_AGE_MS = 60 * 1000;
+
 export class SseStreamManager {
   private static instance: SseStreamManager;
   private clientsByDomain: Map<string, Set<Response>> = new Map();
-  private lastActiveVisitorCountByDomain: Map<string, number | null> = new Map();
+  private lastActiveVisitorCountByDomain: Map<string, { count: number | null; at: number }> = new Map();
   private heartbeatInterval: NodeJS.Timeout | null = null;
 
   // Rate limiting & connection controls (Finding 14)
@@ -66,16 +69,17 @@ export class SseStreamManager {
     const domainClients = this.clientsByDomain.get(canonicalDomain)!;
     domainClients.add(res);
 
-    const hasInitialCount = this.lastActiveVisitorCountByDomain.has(canonicalDomain);
-    const lastCount = hasInitialCount ? this.lastActiveVisitorCountByDomain.get(canonicalDomain) : null;
+    const last = this.lastActiveVisitorCountByDomain.get(canonicalDomain);
+    const fresh = last && Date.now() - last.at <= LAST_COUNT_MAX_AGE_MS ? last : null;
 
-    // Send initial connection acknowledgment and domain-specific active visitor state (null if not yet fetched or if failed)
+    // Send initial connection acknowledgment and domain-specific active visitor state (null if not yet fetched, failed,
+    // or too old), with the time the count was taken
     res.write(`:connected\n\n`);
     res.write(
       `event: initial_state\ndata: ${JSON.stringify({
-        activeVisitors: lastCount ?? null,
+        activeVisitors: fresh ? fresh.count : null,
         domain: canonicalDomain,
-        timestamp: new Date().toISOString(),
+        timestamp: new Date(fresh ? fresh.at : Date.now()).toISOString(),
         clientCount: domainClients.size,
       })}\n\n`
     );
@@ -94,6 +98,8 @@ export class SseStreamManager {
         set.delete(res);
         if (set.size === 0) {
           this.clientsByDomain.delete(canonicalDomain);
+          // Polling stops without clients, so this count would only get older
+          this.lastActiveVisitorCountByDomain.delete(canonicalDomain);
         }
       }
       res.end();
@@ -102,7 +108,7 @@ export class SseStreamManager {
 
   public broadcastActiveVisitors(count: number | null, metadata: Record<string, any> = {}, targetDomain = 'leadersperformance.ae'): void {
     const canonicalDomain = this.normalizeDomain(targetDomain);
-    this.lastActiveVisitorCountByDomain.set(canonicalDomain, count);
+    this.lastActiveVisitorCountByDomain.set(canonicalDomain, { count, at: Date.now() });
 
     this.broadcastEvent(
       'active_visitors',

@@ -1,8 +1,9 @@
 import { automationPrisma } from '../state/transition';
-import { getRecipientLists, NotificationService } from './notification.service';
+import { loadRecipientLists, NotificationService } from './notification.service';
 import { SseStreamManager } from '../../analytics/realtime/sseStreamManager';
 import { AuthenticatedCrmUser } from '../../../middleware/crmRoleAuth';
 import { crmUsersService } from '../../users/services/crmUsers.service';
+import { isLiveProduction } from '../../../config/appEnv';
 
 export type InboxCategory = 'LEAD' | 'APPROVAL' | 'SYSTEM';
 export type InboxRole = 'Approver' | 'Marketing' | 'Advisor';
@@ -47,6 +48,8 @@ export class InboxService {
   /**
    * Resolves list of recipient identifier strings (emails / user IDs)
    * based on the event's target roles and any explicit named recipients.
+   * Roles come from Users & roles (active users with the event's brand); the fixed lists in the
+   * notification settings are used only when that lookup fails or finds nobody.
    */
   public async resolveRecipients(input: NotifyEventInput): Promise<string[]> {
     const set = new Set<string>();
@@ -58,7 +61,16 @@ export class InboxService {
     }
 
     if (input.roles && input.roles.length > 0) {
-      // 1. Dynamic recipients from Users & Roles in Supabase Auth
+      // Only Super Admins and Managers can approve (checkCanApprovePostWorkspace); Admins still get system and lead items
+      const approverRoles = input.category === 'APPROVAL' ? ['super_admin', 'manager'] : ['super_admin', 'admin', 'manager'];
+      const roleMap: Record<InboxRole, string[]> = {
+        Approver: approverRoles,
+        Marketing: ['user', 'manager', 'admin', 'super_admin'],
+        Advisor: ['admin', 'super_admin'],
+      };
+
+      // 1. Recipients from Users & Roles in Supabase Auth
+      let matchedUsers = 0;
       try {
         const users = await crmUsersService.listUsers();
         for (const u of users) {
@@ -73,38 +85,34 @@ export class InboxService {
             if (!hasWs) continue;
           }
 
-          for (const role of input.roles) {
-            if (role === 'Approver' && ['super_admin', 'admin', 'approver', 'manager'].includes(u.role)) {
-              set.add(u.email.toLowerCase());
-            } else if (
-              role === 'Marketing' &&
-              ['editor', 'marketing', 'staff', 'manager', 'admin', 'super_admin'].includes(u.role)
-            ) {
-              set.add(u.email.toLowerCase());
-            } else if (role === 'Advisor' && ['advisor', 'admin', 'super_admin'].includes(u.role)) {
-              set.add(u.email.toLowerCase());
-            }
+          if (input.roles.some((role) => roleMap[role]?.includes(u.role))) {
+            set.add(u.email.toLowerCase());
+            matchedUsers++;
           }
         }
       } catch (err: any) {
         console.warn('[InboxService] Failed to load dynamic CRM users for notifications:', err?.message);
       }
 
-      // 2. Fixed list fallback
-      const lists = getRecipientLists();
-      for (const role of input.roles) {
-        if (role === 'Approver') {
-          for (const email of lists.approver) set.add(email.toLowerCase());
-          for (const email of lists.admin) set.add(email.toLowerCase());
-          if (process.env.NODE_ENV !== 'production') set.add('developer');
-        } else if (role === 'Marketing') {
-          for (const email of lists.editors) set.add(email.toLowerCase());
-        } else if (role === 'Advisor') {
-          for (const email of lists.approver) set.add(email.toLowerCase());
-          for (const email of lists.info) set.add(email.toLowerCase());
-          set.add('danielle@eersteling.nl');
+      // 2. Fixed list fallback, only when Users & roles gave nobody
+      if (matchedUsers === 0) {
+        const lists = await loadRecipientLists();
+        for (const role of input.roles) {
+          if (role === 'Approver') {
+            for (const email of lists.approver) set.add(email.toLowerCase());
+            if (input.category !== 'APPROVAL') {
+              for (const email of lists.admin) set.add(email.toLowerCase());
+            }
+          } else if (role === 'Marketing') {
+            for (const email of lists.editors) set.add(email.toLowerCase());
+          } else if (role === 'Advisor') {
+            for (const email of lists.approver) set.add(email.toLowerCase());
+            for (const email of lists.info) set.add(email.toLowerCase());
+          }
         }
       }
+
+      if (input.roles.includes('Approver') && !isLiveProduction()) set.add('developer');
     }
 
     return Array.from(set);
@@ -127,13 +135,17 @@ export class InboxService {
 
     for (const recipient of recipients) {
       try {
-        const existing = await automationPrisma.crmInboxNotification.findUnique({
+        // Same dedupeKey, or the same event (type + entity) still unread: some callers' keys contain
+        // Date.now(), so a repeated call would otherwise add a new row every time
+        const existing = await automationPrisma.crmInboxNotification.findFirst({
           where: {
-            recipient_dedupeKey: {
-              recipient,
-              dedupeKey: input.dedupeKey,
-            },
+            recipient,
+            OR: [
+              { dedupeKey: input.dedupeKey },
+              ...(input.entityId ? [{ type: input.type, entityId: input.entityId, readAt: null }] : []),
+            ],
           },
+          select: { id: true },
         });
 
         if (!existing) {
@@ -161,7 +173,7 @@ export class InboxService {
     let emailQueued = false;
     if (input.email) {
       try {
-        const lists = getRecipientLists();
+        const lists = await loadRecipientLists();
         const emailRecipients = input.email.recipients && input.email.recipients.length > 0
           ? input.email.recipients
           : lists.approver;
@@ -323,4 +335,38 @@ export class InboxService {
 }
 
 export const inboxService = InboxService.getInstance();
+
+export interface NotificationRetentionResult {
+  skipped: boolean;
+  inbox: number;
+  outbox: number;
+  usedPasswordTokens: number;
+}
+
+/**
+ * Daily retention for notification data that otherwise only grows: CRM bell rows, sent/failed outbox
+ * emails (crm_notifications; PENDING rows are kept) and used password-link markers (crm_used_pw_* in
+ * SystemConfig; those Supabase links expire within a week, so old markers can't be replayed).
+ * Runs only on the live backend, because every environment shares the database.
+ */
+export async function runNotificationRetention(retentionDays = 90): Promise<NotificationRetentionResult> {
+  if (!isLiveProduction()) {
+    return { skipped: true, inbox: 0, outbox: 0, usedPasswordTokens: 0 };
+  }
+
+  const cutoff = new Date(Date.now() - retentionDays * 24 * 60 * 60 * 1000);
+
+  const inbox = await inboxService.deleteOldNotifications(retentionDays);
+  const outbox = await automationPrisma.notification.deleteMany({
+    where: { createdAt: { lt: cutoff }, status: { not: 'PENDING' } },
+  });
+  const usedPasswordTokens = await automationPrisma.systemConfig.deleteMany({
+    where: { key: { startsWith: 'crm_used_pw_' }, updatedAt: { lt: cutoff } },
+  });
+
+  console.log(
+    `[NotificationRetention] Deleted ${outbox.count} outbox emails and ${usedPasswordTokens.count} used password-link markers older than ${retentionDays} days.`
+  );
+  return { skipped: false, inbox, outbox: outbox.count, usedPasswordTokens: usedPasswordTokens.count };
+}
 

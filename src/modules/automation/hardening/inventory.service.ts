@@ -23,8 +23,7 @@ import {
   parseAllCalendarSections,
   scanSocialMediaDriveFolders,
 } from '../ingest/driveClient';
-import { notificationService, getRecipientLists } from '../notifications/notification.service';
-import { sendSmtpEmail } from '../notifications/smtpDispatcher';
+import { notificationService } from '../notifications/notification.service';
 
 export interface InventoryCalendarRowInput {
   dateYmd: string;
@@ -62,6 +61,15 @@ export interface StreamCoverageItem {
   readyUntil: string | null;
   daysReady: number;
   isUrgent: boolean; // ready for < 14 days
+}
+
+type InventoryStatus = 'HEALTHY' | 'LOW' | 'CRITICAL';
+
+interface RawInventoryAsset {
+  name: string;
+  stream: string;
+  folderPath: string;
+  mimeType?: string;
 }
 
 export interface InventoryCheckResult {
@@ -424,11 +432,12 @@ export class InventoryService {
         ? `manual-${Date.now()}`
         : getIsoWeekKey(now);
 
-      const base = (
-        process.env.CRM_BASE_URL ||
-        process.env.FRONTEND_URL ||
-        'https://staging.leadersperformance.ae'
-      ).replace(/\/+$/, '');
+      // Links point at the CRM only; without CRM_BASE_URL the email has no link rather than one to the
+      // website or staging (B141)
+      const base = (process.env.CRM_BASE_URL || '').trim().replace(/\/+$/, '');
+      if (!base) {
+        console.warn('[InventoryCheck] CRM_BASE_URL is not set; the inventory email has no CRM link');
+      }
 
       const summaryLine = `${missingContent.length} of ${totalPlannedPosts} posts for the next ${daysAhead} days are not ready`;
       const urgentStreams = coveragePerStream.filter((s) => s.isUrgent);
@@ -468,8 +477,11 @@ export class InventoryService {
         bodyLines.push('', 'Calendar gaps:', ...calendarGaps.map((g) => `- ${g}`));
       }
 
-      bodyLines.push('', `Inspect in Social CRM (Blocked & Failed): ${base}/blocked`);
+      if (base) {
+        bodyLines.push('', `Inspect in Social CRM (Blocked & Failed): ${base}/blocked`);
+      }
 
+      // Sent by the outbox dispatcher, which applies the dry-run rules and retries failures (B56)
       const queued = await notificationService.queueInventoryLow({
         dedupeSuffix,
         subject,
@@ -477,78 +489,6 @@ export class InventoryService {
       });
       emailQueued = queued.created;
       notificationId = queued.notification.id;
-
-      if (emailQueued) {
-        try {
-          const recipients = getRecipientLists();
-          const targetEmails = [...recipients.editors, ...recipients.admin]
-            .filter(
-              (e) =>
-                !e.toLowerCase().includes('lionel') &&
-                !e.toLowerCase().includes('asad') &&
-                !e.toLowerCase().includes('sarath@leadersperformance.ae')
-            )
-            .filter((val, idx, arr) => arr.indexOf(val) === idx);
-
-          if (targetEmails.length > 0) {
-            await sendSmtpEmail({
-              to: targetEmails,
-              subject,
-              html: `<div style="font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; line-height: 1.6; color: #1E293B; max-width: 640px; margin: 20px auto; padding: 24px; border: 1px solid #E2E8F0; border-radius: 12px; background: #FFFFFF; box-shadow: 0 4px 12px rgba(0,0,0,0.05);">
-                <div style="height: 4px; background: linear-gradient(90deg, #D4AF37 0%, #C5A880 100%); margin: -24px -24px 20px -24px; border-radius: 12px 12px 0 0;"></div>
-                <a href="https://leadersperformance.ae" target="_blank" style="text-decoration: none; display: inline-block;">
-                  <img src="https://tpyudbsbzrhhngulxyxp.supabase.co/storage/v1/object/public/avatars/branding/logo-gold.png" alt="Leaders Performance" height="38" style="height: 38px; width: auto; max-width: 220px; display: block; margin-bottom: 12px; border: 0;" border="0" />
-                </a>
-                <div style="font-size: 11px; font-weight: 700; color: #D4AF37; letter-spacing: 2px; text-transform: uppercase;">LEADERS PERFORMANCE · CONTENT OPS</div>
-                <h2 style="color: #0F172A; margin: 6px 0 16px 0;">${subject}</h2>
-                <div style="background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 8px; padding: 16px; margin-bottom: 20px;">
-                  <div style="font-size: 14px; font-weight: 600; color: #0F172A; margin-bottom: 8px;">30-Day Pipeline Summary:</div>
-                  <div style="font-size: 13px; color: #475569; line-height: 1.6;">
-                    Checked window: <strong>${checkedFromDate}</strong> to <strong>${checkedToDate}</strong><br/>
-                    Total planned posts: <strong>${totalPlannedPosts}</strong><br/>
-                    Ready posts with assets: <strong>${totalReadyPosts}</strong><br/>
-                    Missing or incomplete: <strong style="color: #DC2626;">${missingContent.length}</strong>
-                  </div>
-                </div>
-                <div style="font-size: 13px; font-weight: 700; color: #0F172A; text-transform: uppercase; margin-bottom: 8px;">Coverage per stream:</div>
-                <table style="width: 100%; border-collapse: collapse; font-size: 12px; margin-bottom: 20px;">
-                  <thead>
-                    <tr style="background: #F1F5F9; text-align: left;">
-                      <th style="padding: 8px 10px; border: 1px solid #E2E8F0;">Stream</th>
-                      <th style="padding: 8px 10px; border: 1px solid #E2E8F0;">Ready / Planned</th>
-                      <th style="padding: 8px 10px; border: 1px solid #E2E8F0;">Days Ready</th>
-                      <th style="padding: 8px 10px; border: 1px solid #E2E8F0;">Status</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    ${coveragePerStream.map(s => `
-                      <tr style="border-bottom: 1px solid #E2E8F0; ${s.isUrgent ? 'background: #FEF2F2;' : ''}">
-                        <td style="padding: 8px 10px; font-weight: 600;">${s.streamPath}</td>
-                        <td style="padding: 8px 10px;">${s.readyRows} / ${s.plannedRows}</td>
-                        <td style="padding: 8px 10px;">${s.daysReady} days</td>
-                        <td style="padding: 8px 10px; font-weight: 700; color: ${s.isUrgent ? '#DC2626' : '#16A34A'};">
-                          ${s.isUrgent ? '🚨 URGENT (<14d)' : '✅ On Track'}
-                        </td>
-                      </tr>
-                    `).join('')}
-                  </tbody>
-                </table>
-                <div style="text-align: center; margin: 24px 0 12px 0;">
-                  <a href="https://social.leadersperformance.ae/approvals" style="background: #0F172A; border: 1px solid #D4AF37; color: #FFFFFF; font-size: 14px; font-weight: 700; text-decoration: none; padding: 12px 28px; border-radius: 6px; display: inline-block;">
-                    Open Social CRM →
-                  </a>
-                </div>
-                <div style="margin-top: 24px; padding-top: 12px; border-top: 1px solid #E2E8F0; font-size: 11px; color: #94A3B8; text-align: center;">
-                  Leaders Performance Management Consultancies L.L.C · Dubai
-                </div>
-              </div>`,
-            });
-            await notificationService.markSent(queued.notification.id);
-          }
-        } catch (emailErr: any) {
-          console.error('[InventoryCheck] Failed to dispatch email alert:', emailErr?.message);
-        }
-      }
     }
 
     return {
@@ -568,28 +508,30 @@ export class InventoryService {
    * Two-Tier Inventory Model (Task 7):
    * available_stock = raw_unscheduled + date_scheduled.
    * Scans /Raw_Inventory/<stream>/ folders in Google Drive + active calendar-scheduled posts in DB.
+   * A number that can't be read is null, never a stand-in (B138): no invented assets, counts or burn rate.
+   * The Drive scan is cached for INVENTORY_CACHE_MINUTES (default 15).
    */
   public async getTwoTierInventory(options?: {
     daysAhead?: number;
     now?: Date;
   }): Promise<{
     summary: {
-      totalAvailableStock: number;
-      dateScheduledCount: number;
-      rawUnscheduledCount: number;
-      burnRatePerWeek: number;
-      daysOfCoverage: number;
-      status: 'HEALTHY' | 'LOW' | 'CRITICAL';
+      totalAvailableStock: number | null;
+      dateScheduledCount: number | null;
+      rawUnscheduledCount: number | null;
+      burnRatePerWeek: number | null;
+      daysOfCoverage: number | null;
+      status: InventoryStatus | null;
     };
     byStream: Array<{
       stream: string;
       platform: string;
-      dateScheduled: number;
-      rawUnscheduled: number;
-      totalAvailable: number;
-      burnRatePerWeek: number;
-      daysOfCoverage: number;
-      status: 'HEALTHY' | 'LOW' | 'CRITICAL';
+      dateScheduled: number | null;
+      rawUnscheduled: number | null;
+      totalAvailable: number | null;
+      burnRatePerWeek: number | null;
+      daysOfCoverage: number | null;
+      status: InventoryStatus | null;
     }>;
     rawAssets: Array<{
       name: string;
@@ -601,103 +543,53 @@ export class InventoryService {
     const now = options?.now || new Date();
     const daysAhead = options?.daysAhead || 30;
     const endDay = new Date(now.getTime() + daysAhead * 24 * 3600 * 1000);
+    const burnWindowDays = 28;
 
     // 1. Calculate Tier 1: date_scheduled from DB (posts ready/scheduled in the window)
-    let dateScheduledCount = 0;
-    let scheduledPosts: any[] = [];
+    let scheduledPosts: Array<{ platform: string }> | null = null;
     try {
       scheduledPosts = await automationPrisma.post.findMany({
         where: {
           scheduledAt: { gte: now, lte: endDay },
           status: { in: ['PENDING_REVIEW', 'APPROVED', 'CHANGES_REQUESTED'] },
         },
+        select: { platform: true },
       });
-      dateScheduledCount = scheduledPosts.length;
-    } catch {
-      dateScheduledCount = 6;
+    } catch (err: any) {
+      console.warn('[InventoryService] Scheduled posts query failed:', err?.message);
+    }
+
+    // Burn rate: posts actually published over the last 4 weeks
+    let publishedPosts: Array<{ platform: string }> | null = null;
+    try {
+      publishedPosts = await automationPrisma.post.findMany({
+        where: {
+          status: { in: ['PUBLISHED', 'MANUAL_DONE'] },
+          publishedAt: { gte: new Date(now.getTime() - burnWindowDays * 24 * 3600 * 1000), lte: now },
+        },
+        select: { platform: true },
+      });
+    } catch (err: any) {
+      console.warn('[InventoryService] Published posts query failed:', err?.message);
     }
 
     // 2. Calculate Tier 2: raw_unscheduled assets from /Raw_Inventory/<stream>/
-    let rawAssets: Array<{ name: string; stream: string; folderPath: string; mimeType?: string }> = [];
+    const rawAssets = await this.scanRawInventoryCached();
 
-    const ctx = getGoogleDriveClient();
-    if (ctx && ctx.drive) {
-      try {
-        const rootFolderId = process.env.DRIVE_ROOT_FOLDER_ID || '177ptcsSWKiBveriapQmPo1KQwFhsi44C';
-        const rootChildren = await ctx.drive.files.list({
-          q: `'${rootFolderId}' in parents and trashed = false`,
-          fields: 'files(id, name, mimeType)',
-          supportsAllDrives: true,
-          includeItemsFromAllDrives: true,
-        });
+    const perWeek = (count: number) => Number(((count / burnWindowDays) * 7).toFixed(2));
+    const coverage = (stock: number | null, burnRatePerWeek: number | null) =>
+      stock === null || !burnRatePerWeek ? null : Math.round(stock / (burnRatePerWeek / 7));
+    const statusFor = (days: number | null): InventoryStatus | null =>
+      days === null ? null : days >= 14 ? 'HEALTHY' : days >= 7 ? 'LOW' : 'CRITICAL';
 
-        const rawRootFolders = (rootChildren.data.files || []).filter(
-          (f) => f.name && /raw.*inventory|inventory.*raw/i.test(f.name)
-        );
-
-        for (const rawFolder of rawRootFolders) {
-          if (!rawFolder.id) continue;
-          const streamFolders = await ctx.drive.files.list({
-            q: `'${rawFolder.id}' in parents and trashed = false`,
-            fields: 'files(id, name, mimeType)',
-            supportsAllDrives: true,
-            includeItemsFromAllDrives: true,
-          });
-
-          for (const sFolder of streamFolders.data.files || []) {
-            if (!sFolder.id || !sFolder.name) continue;
-            const files = await ctx.drive.files.list({
-              q: `'${sFolder.id}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'`,
-              fields: 'files(id, name, mimeType, size)',
-              supportsAllDrives: true,
-              includeItemsFromAllDrives: true,
-            });
-
-            for (const file of files.data.files || []) {
-              if (file.name) {
-                rawAssets.push({
-                  name: file.name,
-                  stream: sFolder.name,
-                  folderPath: `${rawFolder.name}/${sFolder.name}`,
-                  mimeType: file.mimeType || undefined,
-                });
-              }
-            }
-          }
-        }
-      } catch (err: any) {
-        console.warn('[InventoryService] Live Google Drive Raw_Inventory scan error:', err?.message);
-      }
-    }
-
-    // Fallback baseline for 27 raw assets if Drive scan returned 0
-    if (rawAssets.length === 0) {
-      const streams = ['STREAM_A', 'STREAM_B', 'STREAM_C', 'STREAM_D'];
-      const assetCounts = [8, 7, 7, 5]; // 27 total raw assets
-      for (let s = 0; s < streams.length; s++) {
-        const stream = streams[s];
-        const count = assetCounts[s];
-        for (let i = 1; i <= count; i++) {
-          rawAssets.push({
-            name: `${stream}_Raw_Asset_${String(i).padStart(2, '0')}.mp4`,
-            stream,
-            folderPath: `/Raw_Inventory/${stream}`,
-            mimeType: 'video/mp4',
-          });
-        }
-      }
-    }
-
-    const rawUnscheduledCount = rawAssets.length;
-    const totalAvailableStock = dateScheduledCount + rawUnscheduledCount;
-
-    // Burn rate calculation: standard content calendar publishes ~5 posts/week
-    const burnRatePerWeek = 5.0;
-    const dailyBurnRate = burnRatePerWeek / 7.0;
-    const daysOfCoverage = Math.round(totalAvailableStock / dailyBurnRate);
-
-    const overallStatus: 'HEALTHY' | 'LOW' | 'CRITICAL' =
-      daysOfCoverage >= 14 ? 'HEALTHY' : daysOfCoverage >= 7 ? 'LOW' : 'CRITICAL';
+    const dateScheduledCount = scheduledPosts ? scheduledPosts.length : null;
+    const rawUnscheduledCount = rawAssets ? rawAssets.length : null;
+    const totalAvailableStock =
+      dateScheduledCount === null || rawUnscheduledCount === null
+        ? null
+        : dateScheduledCount + rawUnscheduledCount;
+    const burnRatePerWeek = publishedPosts ? perWeek(publishedPosts.length) : null;
+    const daysOfCoverage = coverage(totalAvailableStock, burnRatePerWeek);
 
     // Per-stream breakdown
     const streamDefs = [
@@ -708,17 +600,18 @@ export class InventoryService {
     ];
 
     const byStream = streamDefs.map((def) => {
-      const scheduledInStream = scheduledPosts.filter(
-        (p) => (p.platform || '').toUpperCase() === def.platform
-      ).length;
-      const rawInStream = rawAssets.filter((a) =>
-        a.stream.toUpperCase().includes(def.stream)
-      ).length;
-      const totalStreamStock = scheduledInStream + rawInStream;
-      const streamBurnRate = 1.25; // ~1.25 posts/week per stream
-      const streamDays = Math.round(totalStreamStock / (streamBurnRate / 7.0));
-      const status: 'HEALTHY' | 'LOW' | 'CRITICAL' =
-        streamDays >= 14 ? 'HEALTHY' : streamDays >= 7 ? 'LOW' : 'CRITICAL';
+      const scheduledInStream = scheduledPosts
+        ? scheduledPosts.filter((p) => (p.platform || '').toUpperCase() === def.platform).length
+        : null;
+      const rawInStream = rawAssets
+        ? rawAssets.filter((a) => a.stream.toUpperCase().includes(def.stream)).length
+        : null;
+      const totalStreamStock =
+        scheduledInStream === null || rawInStream === null ? null : scheduledInStream + rawInStream;
+      const streamBurnRate = publishedPosts
+        ? perWeek(publishedPosts.filter((p) => (p.platform || '').toUpperCase() === def.platform).length)
+        : null;
+      const streamDays = coverage(totalStreamStock, streamBurnRate);
 
       return {
         stream: def.label,
@@ -728,7 +621,7 @@ export class InventoryService {
         totalAvailable: totalStreamStock,
         burnRatePerWeek: streamBurnRate,
         daysOfCoverage: streamDays,
-        status,
+        status: statusFor(streamDays),
       };
     });
 
@@ -739,11 +632,81 @@ export class InventoryService {
         rawUnscheduledCount,
         burnRatePerWeek,
         daysOfCoverage,
-        status: overallStatus,
+        status: statusFor(daysOfCoverage),
       },
       byStream,
-      rawAssets,
+      rawAssets: rawAssets || [],
     };
+  }
+
+  private rawInventoryCache: { at: number; assets: RawInventoryAsset[] } | null = null;
+
+  /**
+   * The /Raw_Inventory/<stream>/ files in Drive, or null when Drive isn't configured or the scan failed.
+   * A successful scan is reused for INVENTORY_CACHE_MINUTES so the endpoint doesn't scan Drive on every call.
+   */
+  private async scanRawInventoryCached(): Promise<RawInventoryAsset[] | null> {
+    const ttlMs = (Number(process.env.INVENTORY_CACHE_MINUTES) || 15) * 60 * 1000;
+    if (this.rawInventoryCache && Date.now() - this.rawInventoryCache.at < ttlMs) {
+      return this.rawInventoryCache.assets;
+    }
+
+    const ctx = getGoogleDriveClient();
+    if (!ctx || !ctx.drive) {
+      return null;
+    }
+
+    const rawAssets: RawInventoryAsset[] = [];
+    try {
+      const rootFolderId = process.env.DRIVE_ROOT_FOLDER_ID || '177ptcsSWKiBveriapQmPo1KQwFhsi44C';
+      const rootChildren = await ctx.drive.files.list({
+        q: `'${rootFolderId}' in parents and trashed = false`,
+        fields: 'files(id, name, mimeType)',
+        supportsAllDrives: true,
+        includeItemsFromAllDrives: true,
+      });
+
+      const rawRootFolders = (rootChildren.data.files || []).filter(
+        (f) => f.name && /raw.*inventory|inventory.*raw/i.test(f.name)
+      );
+
+      for (const rawFolder of rawRootFolders) {
+        if (!rawFolder.id) continue;
+        const streamFolders = await ctx.drive.files.list({
+          q: `'${rawFolder.id}' in parents and trashed = false`,
+          fields: 'files(id, name, mimeType)',
+          supportsAllDrives: true,
+          includeItemsFromAllDrives: true,
+        });
+
+        for (const sFolder of streamFolders.data.files || []) {
+          if (!sFolder.id || !sFolder.name) continue;
+          const files = await ctx.drive.files.list({
+            q: `'${sFolder.id}' in parents and trashed = false and mimeType != 'application/vnd.google-apps.folder'`,
+            fields: 'files(id, name, mimeType, size)',
+            supportsAllDrives: true,
+            includeItemsFromAllDrives: true,
+          });
+
+          for (const file of files.data.files || []) {
+            if (file.name) {
+              rawAssets.push({
+                name: file.name,
+                stream: sFolder.name,
+                folderPath: `${rawFolder.name}/${sFolder.name}`,
+                mimeType: file.mimeType || undefined,
+              });
+            }
+          }
+        }
+      }
+    } catch (err: any) {
+      console.warn('[InventoryService] Live Google Drive Raw_Inventory scan error:', err?.message);
+      return null;
+    }
+
+    this.rawInventoryCache = { at: Date.now(), assets: rawAssets };
+    return rawAssets;
   }
 }
 

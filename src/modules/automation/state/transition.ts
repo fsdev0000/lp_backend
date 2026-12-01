@@ -1,4 +1,4 @@
-import { PrismaClient } from '@prisma/client';
+import { Prisma, PrismaClient } from '@prisma/client';
 
 export type PostStatusType =
   | 'BLOCKED'
@@ -34,10 +34,10 @@ export type TransitionEventType =
   | 'REQUEST_CHANGES'        // PENDING_REVIEW -> CHANGES_REQUESTED (comment required)
   | 'REJECT'                 // PENDING_REVIEW -> REJECTED (comment required)
   | 'RESUBMIT'               // CHANGES_REQUESTED -> PENDING_REVIEW (revision + 1)
-  | 'EDIT_CONTENT'           // APPROVED -> PENDING_REVIEW (revision + 1, approval cleared)
+  | 'EDIT_CONTENT'           // APPROVED | PENDING_REVIEW | FAILED -> PENDING_REVIEW, MISSED -> MISSED (revision + 1, approval cleared)
   | 'LOCK_FOR_PUBLISH'       // APPROVED -> PUBLISHING (now >= scheduledAt && now <= scheduledAt + grace)
   | 'MARK_MISSED'            // APPROVED | PENDING_REVIEW -> MISSED (now > scheduledAt + grace)
-  | 'RESCHEDULE'             // MISSED -> PENDING_REVIEW (if contentChanged) else APPROVED
+  | 'RESCHEDULE'             // MISSED -> APPROVED (if approved before it was missed and content unchanged) else PENDING_REVIEW
   | 'ASYNC_ACCEPTED'         // PUBLISHING -> PROCESSING
   | 'PUBLISH_SUCCESS'        // PUBLISHING | PROCESSING -> PUBLISHED
   | 'RETRYABLE_ERROR'        // PUBLISHING | PROCESSING -> APPROVED (if attempt < 3) else FAILED
@@ -106,6 +106,10 @@ export interface TransitionContext {
   errorCode?: string;
   errorMessage?: string;
   rawResponse?: Record<string, any>;
+  /** Post columns (e.g. edited text) written in the same conditional update as the state change. */
+  postData?: Prisma.PostUpdateManyMutationInput;
+  /** Approve/edit only this revision: the one the person saw. */
+  expectedRevision?: number;
 }
 
 export interface TransitionComputation {
@@ -353,19 +357,37 @@ export function computeTransition(
     }
 
     case 'EDIT_CONTENT': {
-      if (fromStatus !== 'APPROVED') {
+      // Any content change after drafting goes back to review: a new revision, approval cleared. A MISSED post stays
+      // MISSED (its slot is gone) but loses its approval, so rescheduling it needs review.
+      if (
+        fromStatus !== 'APPROVED' &&
+        fromStatus !== 'PENDING_REVIEW' &&
+        fromStatus !== 'FAILED' &&
+        fromStatus !== 'MISSED'
+      ) {
         throw new InvalidTransitionError(
-          `[postId=${current.id}] EDIT_CONTENT transition is only for APPROVED posts, got ${fromStatus}`
+          `[postId=${current.id}] EDIT_CONTENT is only allowed from APPROVED, PENDING_REVIEW, FAILED or MISSED, got ${fromStatus}`
+        );
+      }
+      // A post the platform already has (its id was saved before it failed) can't be edited back into the queue: the
+      // due and missed queries skip posts with a platformPostId, so it would sit APPROVED forever. Check it on the platform.
+      if ((current as any).platformPostId) {
+        throw new InvalidTransitionError(
+          `[postId=${current.id}] This post already exists on the platform (${(current as any).platformPostId}); check it there instead of editing it`
         );
       }
       const nextRevision = current.revision + 1;
+      const nextStatus: PostStatusType = fromStatus === 'MISSED' ? 'MISSED' : 'PENDING_REVIEW';
       return {
-        nextStatus: 'PENDING_REVIEW',
+        nextStatus,
         postUpdates: {
-          status: 'PENDING_REVIEW',
+          status: nextStatus,
           revision: nextRevision,
           approvedById: null,
           approvedAt: null,
+          // A failed or missed post's container/upload carries the old text: start the next publish afresh.
+          ...(fromStatus === 'FAILED' || fromStatus === 'MISSED' ? { processingRef: null } : {}),
+          ...(fromStatus === 'FAILED' ? { attemptCount: 0, nextAttemptAt: null } : {}),
         },
         reviewEvent: {
           postId: current.id,
@@ -433,6 +455,8 @@ export function computeTransition(
           status: 'MISSED',
           lockedAt: null,
           lockedBy: null,
+          // A post missed while still in review was never approved (RESCHEDULE relies on this).
+          ...(fromStatus === 'PENDING_REVIEW' ? { approvedById: null, approvedAt: null } : {}),
         },
         reviewEvent: {
           postId: current.id,
@@ -456,7 +480,10 @@ export function computeTransition(
         );
       }
       const contentChanged = Boolean(ctx.contentChanged);
-      const nextStatus: PostStatusType = contentChanged ? 'PENDING_REVIEW' : 'APPROVED';
+      // Only a post that was approved before it was missed goes back to APPROVED.
+      const wasApproved = Boolean(current.approvedAt && current.approvedById);
+      const needsReview = contentChanged || !wasApproved;
+      const nextStatus: PostStatusType = needsReview ? 'PENDING_REVIEW' : 'APPROVED';
       const nextRevision = contentChanged ? current.revision + 1 : current.revision;
       return {
         nextStatus,
@@ -464,7 +491,7 @@ export function computeTransition(
           status: nextStatus,
           scheduledAt: ctx.newScheduledAt,
           revision: nextRevision,
-          ...(contentChanged ? { approvedById: null, approvedAt: null } : {}),
+          ...(needsReview ? { approvedById: null, approvedAt: null } : {}),
         },
         reviewEvent: {
           postId: current.id,
@@ -473,7 +500,11 @@ export function computeTransition(
           comment:
             ctx.comment ||
             `Rescheduled to ${ctx.newScheduledAt.toISOString()}${
-              contentChanged ? ' (content updated, awaiting review)' : ''
+              contentChanged
+                ? ' (content updated, awaiting review)'
+                : needsReview
+                  ? ' (not approved before it was missed, awaiting review)'
+                  : ''
             }`,
           actorId,
         },
@@ -647,6 +678,11 @@ export function computeTransition(
           `[postId=${current.id}] ADMIN_RETRY is only allowed from FAILED, got ${fromStatus}`
         );
       }
+      if (current.platformPostId) {
+        throw new InvalidTransitionError(
+          `[postId=${current.id}] The platform already has this post (${current.platformPostId}); a retry would post it twice`
+        );
+      }
       return {
         nextStatus: 'APPROVED',
         postUpdates: {
@@ -796,6 +832,12 @@ export async function transition(
     lastError: existing.lastError,
   };
 
+  if (ctx.expectedRevision !== undefined && ctx.expectedRevision !== existing.revision) {
+    throw new InvalidTransitionError(
+      `[postId=${postId}] The post changed since it was opened (now revision ${existing.revision}, not ${ctx.expectedRevision}); reload it and review again`
+    );
+  }
+
   const result = computeTransition(snapshot, event, ctx);
 
   console.log(
@@ -804,9 +846,12 @@ export async function transition(
     } actor=${ctx.actorId || 'system'}`
   );
 
-  const updatedPost = await prismaClient.post.update({
-    where: { id: postId },
+  // Compare-and-set: applies only if nobody changed the status or revision since the read above, so two publishers
+  // (or a publisher and an edit) can't both act on the same post.
+  const claimed = await prismaClient.post.updateMany({
+    where: { id: postId, status: existing.status, revision: existing.revision },
     data: {
+      ...(ctx.postData || {}),
       status: result.nextStatus,
       ...(result.postUpdates.scheduledAt !== undefined ? { scheduledAt: result.postUpdates.scheduledAt } : {}),
       ...(result.postUpdates.revision !== undefined ? { revision: result.postUpdates.revision } : {}),
@@ -824,6 +869,14 @@ export async function transition(
       ...(result.postUpdates.lastError !== undefined ? { lastError: result.postUpdates.lastError } : {}),
     },
   });
+
+  if (claimed.count === 0) {
+    throw new InvalidTransitionError(
+      `[postId=${postId}] ${event} not applied: the post changed meanwhile (was ${snapshot.status}, revision ${snapshot.revision})`
+    );
+  }
+
+  const updatedPost = await prismaClient.post.findUniqueOrThrow({ where: { id: postId } });
 
   if (result.reviewEvent) {
     await prismaClient.reviewEvent.create({

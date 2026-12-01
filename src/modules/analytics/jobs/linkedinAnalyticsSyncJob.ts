@@ -1,4 +1,5 @@
 import { LinkedInAnalyticsAdapter } from '../adapters/linkedinAnalytics.adapter';
+import { isLiveProduction } from '../../../config/appEnv';
 
 export class LinkedInAnalyticsSyncJob {
   private static interval: NodeJS.Timeout | null = null;
@@ -8,6 +9,8 @@ export class LinkedInAnalyticsSyncJob {
 
   public static start(): void {
     if (this.interval) return;
+    // Every backend shares LinkedIn's rate limits and the DB, so only the live backend warms the caches.
+    if (!isLiveProduction()) return;
 
     // Run initial sync 10 seconds after server startup
     setTimeout(() => {
@@ -30,6 +33,7 @@ export class LinkedInAnalyticsSyncJob {
 
   /**
    * Item 14: Warms all supported analytics ranges (7d, 30d, 90d, all) and recent page posts.
+   * The page posts are fetched once: the ranges share the running request.
    */
   public static async runSync(): Promise<void> {
     console.log('[LinkedInAnalyticsSyncJob] Syncing LinkedIn company analytics (7d, 30d, 90d, all)...');
@@ -39,7 +43,7 @@ export class LinkedInAnalyticsSyncJob {
         this.adapter.getCompanyAnalytics('30d', true),
         this.adapter.getCompanyAnalytics('90d', true),
         this.adapter.getCompanyAnalytics('all', true),
-        this.adapter.getPosts(true),
+        this.adapter.getPosts(true).catch(() => []),
       ]);
 
       if (!analytics30d.connected) {

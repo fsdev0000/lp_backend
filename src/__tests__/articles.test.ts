@@ -10,7 +10,7 @@ app.use(express.text({ type: ['text/*', 'application/x-yaml', 'text/markdown'] }
 app.use('/api/articles', articlesRoutes);
 
 const prisma = new PrismaClient();
-const API_KEY = process.env.ARTICLES_API_KEY || 'b8f9c1a2d4e7465b90a3f8c2e1d5b';
+const API_KEY = process.env.ARTICLES_API_KEY || '';
 const TEST_SLUG = 'jest-founder-scale-test';
 
 describe('Articles API Endpoints', () => {

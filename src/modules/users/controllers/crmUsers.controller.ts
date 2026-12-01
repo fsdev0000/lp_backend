@@ -13,7 +13,7 @@ function handleUsersError(res: Response, err: any, fallbackMessage: string): voi
 export class CrmUsersController {
   public listUsers = async (_req: Request, res: Response): Promise<void> => {
     try {
-      const users = await crmUsersService.listUsers();
+      const users = await crmUsersService.listUsers(true);
       res.status(200).json({
         success: true,
         data: users,

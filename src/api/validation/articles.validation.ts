@@ -62,6 +62,19 @@ export interface ValidationResult {
 }
 
 /**
+ * Strict boolean: true/false, "true"/"false" or 1/0. Undefined when absent, null when invalid
+ * (a plain Boolean() would turn the string "false" into true).
+ */
+function parseStrictBoolean(value: any): boolean | undefined | null {
+  if (value === undefined || value === null || value === '') return undefined;
+  if (typeof value === 'boolean') return value;
+  const text = String(value).trim().toLowerCase();
+  if (text === 'true' || text === '1') return true;
+  if (text === 'false' || text === '0') return false;
+  return null;
+}
+
+/**
  * Extracts metadata and content from raw request body (JSON or text with YAML frontmatter/headers)
  */
 export function parseAndValidateArticleInput(
@@ -103,7 +116,7 @@ export function parseAndValidateArticleInput(
         publish_date: getHeader('x-publish-date'),
         reading_time: getHeader('x-reading-time') ? Number(getHeader('x-reading-time')) : undefined,
         author: getHeader('x-author'),
-        published: getHeader('x-published') ? getHeader('x-published') === 'true' : undefined,
+        published: getHeader('x-published'),
       };
     }
   }
@@ -148,7 +161,7 @@ export function parseAndValidateArticleInput(
       author = author || fm.author;
       if (reading_time === undefined && fm.reading_time) reading_time = Number(fm.reading_time);
       if (keywords === undefined && fm.keywords) keywords = fm.keywords.split(',').map((k: string) => k.trim()).filter(Boolean);
-      if (published === undefined && fm.published !== undefined) published = fm.published === 'true';
+      if (published === undefined && fm.published !== undefined) published = fm.published;
       if (publish_date === undefined && fm.publish_date) publish_date = fm.publish_date;
       if (pillar_color === undefined && fm.pillar_color) pillar_color = fm.pillar_color;
 
@@ -198,20 +211,20 @@ export function parseAndValidateArticleInput(
       };
     }
   } else if (!publish_date) {
-    // Default to current date YYYY-MM-DD
-    publish_date = new Date().toISOString().split('T')[0];
+    // Left out: a new article gets today's date, an existing one keeps its date
+    publish_date = undefined;
   }
 
-  // 5. Normalize keywords
-  let normalizedKeywords: string[] = [];
+  // 5. Normalize keywords (left out: undefined, so an existing article keeps its keywords)
+  let normalizedKeywords: string[] | undefined;
   if (Array.isArray(keywords)) {
     normalizedKeywords = keywords.map(k => String(k).trim()).filter(Boolean);
   } else if (typeof keywords === 'string') {
     normalizedKeywords = keywords.split(',').map(k => k.trim()).filter(Boolean);
   }
 
-  // 6. Normalize reading_time
-  let normalizedReadingTime = 5;
+  // 6. Normalize reading_time (left out or invalid: undefined, so the saved or default value is used)
+  let normalizedReadingTime: number | undefined;
   if (reading_time !== undefined && reading_time !== null) {
     const parsed = Number(reading_time);
     if (!isNaN(parsed) && parsed > 0) {
@@ -219,8 +232,14 @@ export function parseAndValidateArticleInput(
     }
   }
 
-  // 7. Normalize published
-  const isPublished = published !== undefined ? Boolean(published) : true;
+  // 7. Normalize published (left out: undefined, so a draft stays a draft; new articles are published)
+  const isPublished = parseStrictBoolean(published);
+  if (isPublished === null) {
+    return {
+      valid: false,
+      error: 'Invalid published value. Use true or false.',
+    };
+  }
 
   return {
     valid: true,
@@ -229,13 +248,13 @@ export function parseAndValidateArticleInput(
       title: String(title).trim(),
       excerpt: String(excerpt).trim(),
       pillar: String(pillar).trim(),
-      pillar_color: pillar_color ? String(pillar_color).trim() : 'hsl(122,31%,42%)',
+      pillar_color: pillar_color ? String(pillar_color).trim() : undefined,
       keywords: normalizedKeywords,
       meta_title: String(meta_title).trim(),
       meta_description: String(meta_description).trim(),
       publish_date,
       reading_time: normalizedReadingTime,
-      author: author ? String(author).trim() : 'Lionel Eersteling',
+      author: author ? String(author).trim() : undefined,
       content: String(content),
       published: isPublished,
     },

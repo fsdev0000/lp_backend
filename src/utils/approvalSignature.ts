@@ -9,15 +9,23 @@ export interface PostContentPayload {
   mediaUrl?: string | null;
 }
 
-const APPROVAL_SECRET =
-  process.env.APPROVAL_SECRET ||
-  process.env.META_APP_SECRET ||
-  'lp_executive_signoff_2026_lionel_key';
+/**
+ * APPROVAL_SECRET signs approvals. It is required and dedicated (no fallback to another secret or a literal), and must
+ * be the same in every environment, because they share the database and check each other's signatures.
+ */
+function getApprovalSecret(): string {
+  const secret = process.env.APPROVAL_SECRET || '';
+  if (!secret.trim()) {
+    throw new Error('APPROVAL_SECRET environment variable is required to sign or verify post approvals');
+  }
+  return secret;
+}
 
 /**
  * Computes canonical content hash for a post
  */
 export function computePostContentHash(post: PostContentPayload): string {
+  const approvalSecret = getApprovalSecret();
   const canonical = [
     post.id,
     post.title.trim(),
@@ -27,7 +35,7 @@ export function computePostContentHash(post: PostContentPayload): string {
     (post.mediaUrl || '').trim(),
   ].join(':::');
 
-  return crypto.createHmac('sha256', APPROVAL_SECRET).update(canonical).digest('hex');
+  return crypto.createHmac('sha256', approvalSecret).update(canonical).digest('hex');
 }
 
 /**

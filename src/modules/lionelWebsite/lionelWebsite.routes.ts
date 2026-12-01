@@ -1,10 +1,27 @@
 import { Router, Request, Response, NextFunction } from 'express';
 import { LionelWebsiteController } from './controllers/lionelWebsite.controller';
-import { requireCrmAuth } from '../../middleware/crmRoleAuth';
-import { contactRateLimiter } from '../../middleware/rateLimiter';
+import { requireCrmAuth, requireWorkspaceAuth, checkCanAccessPostWorkspace } from '../../middleware/crmRoleAuth';
+import { createRateLimiter } from '../../middleware/rateLimiter';
 
 export const lionelWebsiteRoutes = Router();
 const controller = new LionelWebsiteController();
+
+// Its own 5-per-hour limiter: a visitor of leadersperformance.ae's contact form isn't blocked here.
+const leContactRateLimiter = createRateLimiter();
+
+/** Lionel Eersteling inquiries hold personal data: only users with that brand (or Admin / Super Admin). */
+function requireLionelEerstelingBrand(req: Request, res: Response, next: NextFunction): void {
+  const check = checkCanAccessPostWorkspace(req.crmUser, 'lionel_eersteling');
+  if (!check.allowed) {
+    res.status(check.statusCode).json({
+      success: false,
+      code: check.code,
+      error: 'Access denied to workspace "lionel_eersteling".',
+    });
+    return;
+  }
+  next();
+}
 
 const LE_ALLOWED_ORIGINS = [
   'https://lioneleersteling.com',
@@ -67,7 +84,7 @@ function protectPublicContactSubmission(req: Request, res: Response, next: NextF
     return;
   }
 
-  contactRateLimiter(req, res, next);
+  leContactRateLimiter(req, res, next);
 }
 
 lionelWebsiteRoutes.use(allowLionelWebsiteCors);
@@ -87,11 +104,11 @@ lionelWebsiteRoutes.post('/inquiries', protectPublicContactSubmission, controlle
  * @desc List stored lioneleersteling.com contact form inquiries for Social CRM (strictly read-only)
  * @access Protected CRM
  */
-lionelWebsiteRoutes.get('/inquiries', requireCrmAuth, controller.listInquiries);
+lionelWebsiteRoutes.get('/inquiries', requireCrmAuth, requireWorkspaceAuth, requireLionelEerstelingBrand, controller.listInquiries);
 
 /**
  * @route POST /api/v1/le/sync
  * @desc Sync contact inquiries from lioneleersteling.com Supabase DB & GHL location (write operation)
  * @access Protected CRM
  */
-lionelWebsiteRoutes.post('/sync', requireCrmAuth, controller.syncInquiries);
+lionelWebsiteRoutes.post('/sync', requireCrmAuth, requireWorkspaceAuth, requireLionelEerstelingBrand, controller.syncInquiries);

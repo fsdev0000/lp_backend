@@ -1,16 +1,15 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../utils/prisma';
 import OpenAI from 'openai';
 import { getSecret } from '../secrets';
 import { buildDaisySystemPrompt } from './daisy/PromptBuilder';
 import { DaisyContext } from './daisy/RuntimeState';
 import { runtimeManager } from './daisy/RuntimeManager';
 
-const prisma = new PrismaClient();
-
 let openaiClient: OpenAI | null = null;
 async function getOpenAI() {
   if (openaiClient) return openaiClient;
-  const key = await getSecret('OPENAI_API_KEY') || await getSecret('GEMINI_API_KEY') || process.env.GEMINI_API_KEY;
+  // The client points at Google's endpoint: only the Gemini key may be sent there.
+  const key = await getSecret('GEMINI_API_KEY') || process.env.GEMINI_API_KEY;
   if (key) {
     openaiClient = new OpenAI({
       apiKey: key,
@@ -89,7 +88,7 @@ export async function handleVoiceConversationTurn(
 
   // Noise filter
   if (runtimeManager.shouldDropTurn(userMessage)) {
-    console.log(`[VOICE MEMORY] Dropping noise/silence: "${userMessage}"`);
+    console.log('[VOICE MEMORY] Dropping noise/silence turn');
     return { reply: "", cta: false };
   }
 

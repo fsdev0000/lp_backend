@@ -190,13 +190,20 @@ jest.mock('../modules/automation/notifications/smtpDispatcher', () => ({
   sendSmtpEmail: jest.fn(async () => true),
 }));
 
-jest.mock('../modules/automation/notifications/notification.service', () => ({
-  notificationService: {
-    queueApproved: jest.fn(async () => {}),
-    queueChangesRequestedOrRejected: jest.fn(async () => {}),
-  },
-  formatDualTimezone: () => ({ amsterdam: '2026-11-18 10:00', dubai: '2026-11-18 13:00' }),
-}));
+jest.mock('../modules/automation/notifications/notification.service', () => {
+  const recipientLists = () => ({ approver: [], editors: [], admin: [], info: [], reportCc: [] });
+  return {
+    notificationService: {
+      queueApproved: jest.fn(async () => {}),
+      queueChangesRequestedOrRejected: jest.fn(async () => {}),
+    },
+    // inboxService (loaded through crmHealth → YouTube adapter → liveErrorBoundary) builds one at import time
+    NotificationService: jest.fn().mockImplementation(() => ({})),
+    getRecipientLists: recipientLists,
+    loadRecipientLists: async () => recipientLists(),
+    formatDualTimezone: () => ({ amsterdam: '2026-11-18 10:00', dubai: '2026-11-18 13:00' }),
+  };
+});
 
 describe('Social CRM User Management & Role V2 Backend', () => {
   const app = express();
@@ -614,17 +621,30 @@ describe('Social CRM User Management & Role V2 Backend', () => {
       expect(res.body.error).toBe('Invalid email or password.');
     });
 
-    it('strictly validates origins and blocks subdomain attacks on reset/invite redirects', () => {
-      const safeOrigin = resolveCrmOrigin('https://social.leadersperformance.ae');
-      expect(safeOrigin).toBe('https://social.leadersperformance.ae');
+    it('builds reset/invite redirects from CRM_BASE_URL only, never from the request Origin', () => {
+      const savedBaseUrl = process.env.CRM_BASE_URL;
+      try {
+        process.env.CRM_BASE_URL = 'https://social.leadersperformance.ae/';
+        expect(resolveCrmOrigin('https://social.leadersperformance.ae')).toBe('https://social.leadersperformance.ae');
 
-      const localhostOrigin = resolveCrmOrigin('http://localhost:5173');
-      expect(localhostOrigin).toBe('http://localhost:5173');
+        // Even localhost is ignored: links no longer follow the Origin header
+        expect(resolveCrmOrigin('http://localhost:5173')).toBe('https://social.leadersperformance.ae');
 
-      // Attacker attempting subdomain match
-      const attackerOrigin = resolveCrmOrigin('https://leadersperformance.ae.attacker.com');
-      expect(attackerOrigin).not.toBe('https://leadersperformance.ae.attacker.com');
-      expect(attackerOrigin).toBe('https://social.leadersperformance.ae');
+        // Attacker attempting subdomain match
+        const attackerOrigin = resolveCrmOrigin('https://leadersperformance.ae.attacker.com');
+        expect(attackerOrigin).not.toBe('https://leadersperformance.ae.attacker.com');
+        expect(attackerOrigin).toBe('https://social.leadersperformance.ae');
+
+        // Each environment sets its own CRM address
+        process.env.CRM_BASE_URL = 'http://localhost:5173';
+        expect(resolveCrmOrigin('https://social.leadersperformance.ae')).toBe('http://localhost:5173');
+
+        delete process.env.CRM_BASE_URL;
+        expect(resolveCrmOrigin()).toBe('https://social.leadersperformance.ae');
+      } finally {
+        if (savedBaseUrl === undefined) delete process.env.CRM_BASE_URL;
+        else process.env.CRM_BASE_URL = savedBaseUrl;
+      }
     });
   });
 });

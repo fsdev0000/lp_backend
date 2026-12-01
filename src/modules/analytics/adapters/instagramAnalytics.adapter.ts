@@ -1,4 +1,4 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import {
   IInstagramAnalyticsAdapter,
   InstagramAnalyticsData,
@@ -6,6 +6,8 @@ import {
 } from './interfaces';
 import { InstagramAdapter } from '../../social/adapters/instagram.adapter';
 import { resolveWindow, dubaiDateToStartOfDayUtc, dubaiDateToEndOfDayUtc, formatDubaiDateString } from '../utils/dateRange';
+import { fetchWithTimeout } from './fetchWithTimeout';
+import { isLiveProduction } from '../../../config/appEnv';
 
 function addDubaiDays(dateStr: string, days: number): string {
   const d = new Date(`${dateStr}T12:00:00+04:00`);
@@ -13,12 +15,17 @@ function addDubaiDays(dateStr: string, days: number): string {
   return formatDubaiDateString(d);
 }
 
-const prisma = new PrismaClient();
-
 interface CacheEntry<T> {
   data: T;
   cachedAt: number;
+  /** Shorter lifetime for a partial result (media failed); defaults to the cache TTL. */
+  ttlMs?: number;
 }
+
+/** Posts fetched at most (4 pages of 25). */
+const MAX_POSTS = 100;
+/** A forced refresh still reuses posts fetched this recently, so one sync or CRM refresh fetches them once. */
+const POSTS_REUSE_MS = 60 * 1000;
 
 export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
   private readonly adapter = new InstagramAdapter();
@@ -27,6 +34,7 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
 
   private static accountCache: Record<string, CacheEntry<InstagramAnalyticsData>> = {};
   private static postsCache: CacheEntry<InstagramPostDetailRow[]> | null = null;
+  private static postsInFlight: Promise<InstagramPostDetailRow[]> | null = null;
   private static readonly CACHE_TTL_MS = 60 * 60 * 1000; // 1-hour cache TTL
 
   constructor() {
@@ -46,9 +54,9 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
   ): Promise<InstagramAnalyticsData> {
     const win = resolveWindow(range, 1);
     const now = Date.now();
-    const cached = InstagramAnalyticsAdapter.accountCache[range];
+    const cached = InstagramAnalyticsAdapter.accountCache[win.range];
 
-    if (!forceRefresh && cached && now - cached.cachedAt < InstagramAnalyticsAdapter.CACHE_TTL_MS) {
+    if (!forceRefresh && cached && now - cached.cachedAt < (cached.ttlMs ?? InstagramAnalyticsAdapter.CACHE_TTL_MS)) {
       return {
         ...cached.data,
         isCached: true,
@@ -61,13 +69,13 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
     const accountId = (conn?.metadata as any)?.accountId || this.accountId;
 
     if (!conn || !token) {
-      return this.buildDisconnectedResponse(range, win.startDate, win.endDate);
+      return this.buildDisconnectedResponse(win.range, win.startDate, win.endDate);
     }
 
     try {
       // 1. Fetch live account vitals
       const profileUrl = `https://graph.facebook.com/v21.0/${accountId}?fields=id,username,name,biography,profile_picture_url,followers_count,follows_count,media_count&access_token=${token}`;
-      const profileRes = await fetch(profileUrl);
+      const profileRes = await fetchWithTimeout(profileUrl);
 
       if (!profileRes.ok) {
         throw new Error(`Meta Graph API returned HTTP ${profileRes.status}`);
@@ -77,11 +85,24 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
       const followers = typeof profile.followers_count === 'number' ? profile.followers_count : null;
       const postsCount = typeof profile.media_count === 'number' ? profile.media_count : null;
 
-      // 2. Fetch recent media in range
-      const posts = await this.getPosts(forceRefresh);
+      // 2. Fetch recent media in range (Dubai days). Unknown when the media fetch failed, or when the fetched posts
+      // may not reach back to the start of the range.
+      let posts: InstagramPostDetailRow[] = [];
+      let mediaFailed = false;
+      try {
+        posts = await this.getPosts(forceRefresh);
+      } catch (mediaErr: any) {
+        mediaFailed = true;
+        console.warn('[InstagramAnalyticsAdapter] Media fetch notice:', mediaErr?.message);
+      }
+      const oldestPublishedAt = [...posts].reverse().find((p) => p.publishedAt)?.publishedAt;
+      const coversRange =
+        !mediaFailed &&
+        (posts.length < MAX_POSTS ||
+          Boolean(oldestPublishedAt && formatDubaiDateString(oldestPublishedAt) < win.startDate));
       const postsInRange = posts.filter((p) => {
         if (!p.publishedAt) return false;
-        const pubDate = p.publishedAt.slice(0, 10);
+        const pubDate = formatDubaiDateString(p.publishedAt);
         return pubDate >= win.startDate && pubDate <= win.endDate;
       });
 
@@ -109,6 +130,7 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
       // For long periods (e.g. 90d, all-time), fetch in whole Dubai day 30-day chunks and sum them up.
       let reach: number | null = null;
       let reachDays: number | null = null;
+      // Views and profile views come from the same 90-day-capped calls as reach, so they carry the same label.
       let reachLabel: string | null = null;
       let impressions: number | null = null;
       let profileViews: number | null = null;
@@ -146,7 +168,7 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         for (const chunk of chunks) {
           try {
             const insightsUrl = `https://graph.facebook.com/v21.0/${accountId}/insights?metric=views,profile_views,reach&metric_type=total_value&period=day&since=${chunk.since}&until=${chunk.until}&access_token=${token}`;
-            const insightsRes = await fetch(insightsUrl);
+            const insightsRes = await fetchWithTimeout(insightsUrl);
 
             if (!insightsRes.ok) {
               break;
@@ -192,7 +214,7 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
             (dubaiDateToEndOfDayUtc(win.endDate).getTime() - dubaiDateToStartOfDayUtc(effectiveStartDate).getTime()) /
               86400000
           );
-          reachLabel = range === 'all' ? `last ${reachDays} days` : `${range}`;
+          reachLabel = effectiveStartDate > win.startDate ? `last ${reachDays} days` : win.range;
         }
       } catch (e: any) {
         console.warn('[InstagramAnalyticsAdapter] Insights query notice:', e?.message);
@@ -212,13 +234,15 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         reachDays,
         reachLabel,
         impressions,
+        impressionsLabel: reachLabel,
         profileViews,
+        profileViewsLabel: reachLabel,
         engagementRate,
         engagementRateFormatted,
         postsCount,
-        postsInRange: postsInRange.length,
+        postsInRange: coversRange ? postsInRange.length : null,
         recentPosts: posts.slice(0, 10),
-        range,
+        range: win.range,
         startDate: win.startDate,
         endDate: win.endDate,
         cachedAt: new Date(now).toISOString(),
@@ -226,13 +250,23 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         isFallback: false,
       };
 
-      // Persist in memory cache and snapshot ONLY if all chunks succeeded
-      if (allChunksSucceeded) {
-        InstagramAnalyticsAdapter.accountCache[range] = {
+      // Persist in memory cache and snapshot ONLY if all chunks and the whole media fetch succeeded
+      if (allChunksSucceeded && !mediaFailed) {
+        InstagramAnalyticsAdapter.accountCache[win.range] = {
           data: result,
           cachedAt: now,
         };
-        this.persistSnapshot(result).catch(() => {});
+        if (isLiveProduction()) {
+          this.persistSnapshot(result).catch(() => {});
+        }
+      } else if (allChunksSucceeded) {
+        // Media failed (post counts are null): cache for 5 minutes only, so each CRM load doesn't repeat every Meta
+        // call and use up the token's rate limit. Never saved as a snapshot.
+        InstagramAnalyticsAdapter.accountCache[win.range] = {
+          data: result,
+          cachedAt: now,
+          ttlMs: 5 * 60 * 1000,
+        };
       }
 
       return result;
@@ -250,19 +284,32 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
         };
       }
 
-      return this.buildDisconnectedResponse(range, win.startDate, win.endDate, true);
+      return this.buildDisconnectedResponse(win.range, win.startDate, win.endDate, true);
     }
   }
 
   /**
-   * Retrieves recent Instagram media posts and Reels
+   * Retrieves recent Instagram media posts and Reels: cached, or one media fetch shared by every caller at the same
+   * moment (the sync job and the CRM ask for the account and the posts together). Throws when Meta fails, so a
+   * failure never reads as "0 posts".
    */
   public async getPosts(forceRefresh = false): Promise<InstagramPostDetailRow[]> {
     const now = Date.now();
-    if (!forceRefresh && InstagramAnalyticsAdapter.postsCache && now - InstagramAnalyticsAdapter.postsCache.cachedAt < InstagramAnalyticsAdapter.CACHE_TTL_MS) {
-      return InstagramAnalyticsAdapter.postsCache.data;
+    const cache = InstagramAnalyticsAdapter.postsCache;
+    const maxAgeMs = forceRefresh ? POSTS_REUSE_MS : InstagramAnalyticsAdapter.CACHE_TTL_MS;
+    if (cache && now - cache.cachedAt < maxAgeMs) {
+      return cache.data;
     }
 
+    if (!InstagramAnalyticsAdapter.postsInFlight) {
+      InstagramAnalyticsAdapter.postsInFlight = this.fetchPosts(now).finally(() => {
+        InstagramAnalyticsAdapter.postsInFlight = null;
+      });
+    }
+    return InstagramAnalyticsAdapter.postsInFlight;
+  }
+
+  private async fetchPosts(now: number): Promise<InstagramPostDetailRow[]> {
     const conn = await this.adapter.getActiveConnection();
     const token = conn?.accessToken || this.defaultToken;
     const accountId = (conn?.metadata as any)?.accountId || this.accountId;
@@ -276,10 +323,13 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
       let nextUrl: string | null = `https://graph.facebook.com/v21.0/${accountId}/media?fields=id,caption,media_type,media_url,thumbnail_url,permalink,timestamp,like_count,comments_count&limit=25&access_token=${token}`;
       let pageCount = 0;
 
-      // Item 6.2: Cursor-based pagination up to 100 posts (4 pages)
-      while (nextUrl && pageCount < 4) {
-        const res = await fetch(nextUrl);
-        if (!res.ok) break;
+      // Item 6.2: Cursor-based pagination up to 100 posts (4 pages). Any failed page fails the fetch: a partial
+      // list would be cached and counted as if it were complete.
+      while (nextUrl && pageCount < MAX_POSTS / 25) {
+        const res = await fetchWithTimeout(nextUrl);
+        if (!res.ok) {
+          throw new Error(`Meta Graph API media (page ${pageCount + 1}) returned HTTP ${res.status}`);
+        }
         const json = (await res.json()) as any;
         const data = json.data || [];
         allRawPosts.push(...data);
@@ -296,7 +346,7 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
           batch.map(async (m: any) => {
             let mediaReach: number | null = null;
             try {
-              const insRes = await fetch(
+              const insRes = await fetchWithTimeout(
                 `https://graph.facebook.com/v21.0/${m.id}/insights?metric=reach&access_token=${token}`
               );
               if (insRes.ok) {
@@ -345,14 +395,16 @@ export class InstagramAnalyticsAdapter implements IInstagramAnalyticsAdapter {
           data: posts,
           cachedAt: now,
         };
-        // Persist snapshots in background
-        this.persistMediaSnapshots(posts).catch(() => {});
+        // Persist snapshots in background (shared DB: the live backend only)
+        if (isLiveProduction()) {
+          this.persistMediaSnapshots(posts).catch(() => {});
+        }
       }
 
-      return posts.length > 0 ? posts : (InstagramAnalyticsAdapter.postsCache?.data || []);
+      return posts;
     } catch (err: any) {
       console.warn('[InstagramAnalyticsAdapter] Failed to fetch media:', err?.message);
-      return InstagramAnalyticsAdapter.postsCache?.data || [];
+      throw err;
     }
   }
 

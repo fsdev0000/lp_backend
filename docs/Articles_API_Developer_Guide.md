@@ -79,9 +79,9 @@ CREATE TRIGGER articles_updated_at
 ### Required `.env` Variables (Backend & VPS)
 ```env
 # Articles CMS & Supabase Configuration
-ARTICLES_API_KEY="b8f9c1a2d4e7465b90a3f8c2e1d5b"
+ARTICLES_API_KEY="<ARTICLES_API_KEY>"
 SUPABASE_URL="https://tpyudbsbzrhhngulxyxp.supabase.co"
-DATABASE_URL="postgresql://postgres.tpyudbsbzrhhngulxyxp:wR9!Xq7%23Lm2%24Pv8%40Ka4%25Nz1%26Hu6*Tc3Y@aws-1-eu-north-1.pooler.supabase.com:6543/postgres?pgbouncer=true"
+DATABASE_URL="<DATABASE_URL>"
 ```
 
 ### Authentication Logic
@@ -163,7 +163,7 @@ DATABASE_URL="postgresql://postgres.tpyudbsbzrhhngulxyxp:wR9!Xq7%23Lm2%24Pv8%40K
 - **Behavior:** Atomic upsert on `slug`. If the slug exists, it updates all fields; if not, it creates a new record.
 - **Headers:**
   - `Content-Type: application/json`
-  - `x-api-key: b8f9c1a2d4e7465b90a3f8c2e1d5b`
+  - `x-api-key: <ARTICLES_API_KEY>`
 - **Request Body (JSON):**
 ```json
 {
@@ -224,7 +224,7 @@ Body text goes here...
 ### 4.4. Delete Article
 - **Endpoint:** `DELETE /api/articles/:slug` (or `DELETE /api/articles` with `{ "slug": "..." }` in body)
 - **Access:** Protected (`x-api-key: <ARTICLES_API_KEY>`)
-- **Headers:** `x-api-key: b8f9c1a2d4e7465b90a3f8c2e1d5b`
+- **Headers:** `x-api-key: <ARTICLES_API_KEY>`
 - **Response `200 OK`:**
 ```json
 {
@@ -248,7 +248,7 @@ To automate publishing from **n8n**:
      | Key | Value |
      | :--- | :--- |
      | `Content-Type` | `application/json` |
-     | `x-api-key` | `b8f9c1a2d4e7465b90a3f8c2e1d5b` |
+     | `x-api-key` | `<ARTICLES_API_KEY>` |
    - **Body Content Type:** `JSON`
    - **Specify Body:** Using fields / expressions mapping to the required JSON schema.
 3. If an article with the same `slug` is sent multiple times, n8n will update the existing article cleanly without throwing a duplicate key error.

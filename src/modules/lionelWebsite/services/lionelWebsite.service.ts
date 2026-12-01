@@ -1,10 +1,10 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import { Request } from 'express';
+import { createHash } from 'crypto';
 import { getLionelWebsiteConfig } from '../config/lionelWebsite.config';
-import { TEST_LEAD_EMAILS } from '../../analytics/utils/inquiries';
+import { isTestLeadEmail, testEmailConditions } from '../../analytics/utils/inquiries';
 import { inboxService } from '../../automation/notifications/inbox.service';
-
-const prisma = new PrismaClient();
+import { pseudonymizeIp, siteHostFromRequest } from '../../../services/attributionService';
 
 export interface LionelContactInquiryInput {
   first_name?: string;
@@ -107,17 +107,28 @@ function escapeHtml(str?: string | null): string {
     .replace(/'/g, '&#039;');
 }
 
-const INTERNAL_OR_QA_EMAILS = new Set([
-  ...TEST_LEAD_EMAILS.map((e) => e.toLowerCase()),
-  'asif@leadersperformance.ae',
-  'mirza@leadersperformance.ae',
-  'lionel@leadersperformance.ae',
-  'info@leadersperformance.ae',
-  'john.doe@example.com',
-  'ahmed.test@example.com',
-  'francois.test@example.com',
-  'masif2024@gmail.com',
-]);
+// Supabase and GHL calls give up after 15 s instead of holding the request.
+const LE_FETCH_TIMEOUT_MS = 15 * 1000;
+const SUPABASE_PAGE_SIZE = 500;
+const GHL_PAGE_SIZE = 100;
+const SYNC_MAX_PAGES = 20;
+// A synced row is the same submission as a stored inquiry with its email within this window.
+const SUBMISSION_MATCH_WINDOW_MS = 10 * 60 * 1000;
+
+function parseDate(raw: unknown): Date | null {
+  if (!raw) return null;
+  const d = new Date(String(raw));
+  return isNaN(d.getTime()) ? null : d;
+}
+
+/**
+ * Same person, same message: a second post of one submission (the website's own post and a forward), not a second
+ * message. Name, email and message only, so a forward that formats the phone or company differently still matches.
+ */
+function inquiryContentHash(x: { name?: string | null; email?: string | null; message?: string | null }): string {
+  const parts = [x.name, x.email, x.message].map((v) => String(v || '').trim().replace(/\s+/g, ' ').toLowerCase());
+  return createHash('sha256').update(JSON.stringify(parts)).digest('hex');
+}
 
 export class LionelWebsiteService {
   private static lastExternalSyncAt = 0;
@@ -220,7 +231,8 @@ export class LionelWebsiteService {
    */
   public async submitContactInquiry(
     rawBody: LionelContactInquiryInput,
-    req?: Request
+    req?: Request,
+    options: { trusted?: boolean } = {}
   ): Promise<{
     success: boolean;
     inquiryId: string;
@@ -228,6 +240,21 @@ export class LionelWebsiteService {
     inquiry: StoredLionelInquiry;
   }> {
     const inquiry = this.normalizeInput(rawBody);
+
+    // Trusted: the sync secret (Edge Function), the server's own sync, or tests. Public posts can't set the date,
+    // the sync/notification flags or a GHL contact id.
+    const isInternal = Boolean(
+      options.trusted ||
+      (req as any)?.isInternal ||
+      (req as any)?.user ||
+      process.env.NODE_ENV === 'test'
+    );
+    if (!isInternal) {
+      inquiry.createdAt = new Date();
+      inquiry.isSync = false;
+      inquiry.skipInboxNotification = false;
+      inquiry.ghlContactId = null;
+    }
 
     if (inquiry.honeypot) {
       return {
@@ -264,12 +291,6 @@ export class LionelWebsiteService {
       throw err;
     }
 
-    const isInternal = Boolean(
-      (req as any)?.isInternal ||
-      (req as any)?.user ||
-      process.env.NODE_ENV === 'test'
-    );
-
     // Item 1.3: The server decides about GHL and email (ignore client flags from public unauthenticated requests)
     if (!isInternal) {
       inquiry.skipGhlUpsert = true;
@@ -296,39 +317,64 @@ export class LionelWebsiteService {
     }
 
     const ipAddress = req
-      ? ((req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() ||
-          req.socket?.remoteAddress ||
-          null)
+      ? pseudonymizeIp(
+          (req.headers['x-forwarded-for'] as string)?.split(',')[0]?.trim() || req.socket?.remoteAddress || null
+        )
       : null;
     const userAgent = req ? ((req.headers['user-agent'] as string) || null) : null;
 
-    // Deduplicate rapid double-posts (e.g., direct browser post + Edge Function webhook forward within 2 minutes)
+    // Deduplicate rapid double-posts (e.g., direct browser post + Edge Function webhook forward within 2 minutes):
+    // only an inquiry with exactly the same content counts as the same one. A different message is a new inquiry.
     const twoMinutesAgo = new Date(inquiry.createdAt.getTime() - 2 * 60 * 1000);
     const twoMinutesAhead = new Date(inquiry.createdAt.getTime() + 2 * 60 * 1000);
 
-    let visit = await prisma.attributionVisit.findFirst({
+    const nearby = await prisma.attributionVisit.findMany({
       where: {
         email: inquiry.email,
         leadForm: 'le_contact_form',
         createdAt: { gte: twoMinutesAgo, lte: twoMinutesAhead },
       },
       orderBy: { createdAt: 'desc' },
+      take: 10,
     });
 
-    if (visit) {
-      visit = await prisma.attributionVisit.update({
-        where: { id: visit.id },
-        data: {
-          leadName: inquiry.fullName,
-          howDidYouHear: inquiry.howDidYouHear || visit.howDidYouHear,
-          utmSource: inquiry.utmSource || visit.utmSource,
-          utmMedium: inquiry.utmMedium || visit.utmMedium,
-          utmCampaign: inquiry.utmCampaign || visit.utmCampaign,
-          utmTerm: inquiry.utmTerm || visit.utmTerm,
-          utmContent: inquiry.utmContent || visit.utmContent,
-          ghlContactId: ghlContactId || visit.ghlContactId,
-        },
+    let visit: (typeof nearby)[number] | null = null;
+    if (nearby.length > 0) {
+      const wanted = inquiryContentHash({ name: inquiry.fullName, email: inquiry.email, message: inquiry.message });
+      const metas = await prisma.systemConfig.findMany({
+        where: { key: { in: nearby.map((v) => `le_website_inquiry_${v.id}`) } },
       });
+      for (const candidate of nearby) {
+        const cfg = metas.find((m) => m.key === `le_website_inquiry_${candidate.id}`);
+        let meta: any = null;
+        try {
+          meta = cfg ? JSON.parse(cfg.value) : null;
+        } catch {
+          meta = null;
+        }
+        if (meta && inquiryContentHash(meta) === wanted) {
+          visit = candidate;
+          break;
+        }
+      }
+    }
+    const isDuplicate = Boolean(visit);
+
+    if (visit) {
+      // The same inquiry again: a trusted forward may only fill in what is missing.
+      if (isInternal) {
+        visit = await prisma.attributionVisit.update({
+          where: { id: visit.id },
+          data: {
+            utmSource: visit.utmSource || inquiry.utmSource,
+            utmMedium: visit.utmMedium || inquiry.utmMedium,
+            utmCampaign: visit.utmCampaign || inquiry.utmCampaign,
+            utmTerm: visit.utmTerm || inquiry.utmTerm,
+            utmContent: visit.utmContent || inquiry.utmContent,
+            ghlContactId: visit.ghlContactId || ghlContactId,
+          },
+        });
+      }
     } else {
       visit = await prisma.attributionVisit.create({
         data: {
@@ -348,6 +394,8 @@ export class LionelWebsiteService {
           howDidYouHear: inquiry.howDidYouHear,
           ghlContactId,
           createdAt: inquiry.createdAt,
+          // The site it was sent from (staging and laptop inquiries stay out of production numbers); null for syncs.
+          host: siteHostFromRequest(req),
         },
       });
     }
@@ -374,7 +422,8 @@ export class LionelWebsiteService {
     };
 
     try {
-      await prisma.systemConfig.upsert({
+      // A second post of the same inquiry changes nothing that is stored.
+      if (!isDuplicate) await prisma.systemConfig.upsert({
         where: { key: `le_website_inquiry_${visit.id}` },
         update: {
           value: JSON.stringify(storedRecord),
@@ -438,82 +487,94 @@ export class LionelWebsiteService {
 
     let synced = 0;
 
-    // 1. Check lioneleersteling.com Supabase project for contact/inquiry rows
+    // 1. Check lioneleersteling.com Supabase project for contact/inquiry rows (every page, not only the first 50)
     if (cfg.supabaseUrl && cfg.supabaseAnonKey) {
-      try {
-        const tables = ['contact_submissions', 'inquiries', 'contacts'];
-        for (const table of tables) {
-          const res = await fetch(`${cfg.supabaseUrl}/rest/v1/${table}?select=*&limit=50`, {
-            headers: {
-              apikey: cfg.supabaseAnonKey,
-              Authorization: `Bearer ${cfg.supabaseAnonKey}`,
-            },
-          });
-          if (res.ok) {
-            const rows = (await res.json()) as any[];
-            for (const row of rows || []) {
-              const email = String(row.email || '').trim().toLowerCase();
-              if (!email || INTERNAL_OR_QA_EMAILS.has(email) || email.endsWith('@example.com')) continue;
-
-              const externalId = `sb_${table}_${row.id || email}`;
-              const existing = await prisma.attributionVisit.findFirst({
-                where: {
-                  OR: [
-                    { ghlContactId: externalId },
-                    {
-                      email,
-                      leadForm: 'le_contact_form',
-                    },
-                  ],
+      const tables = ['contact_submissions', 'inquiries', 'contacts'];
+      for (const table of tables) {
+        try {
+          for (let page = 0; page < SYNC_MAX_PAGES; page++) {
+            const res = await fetch(
+              `${cfg.supabaseUrl}/rest/v1/${table}?select=*&limit=${SUPABASE_PAGE_SIZE}&offset=${page * SUPABASE_PAGE_SIZE}`,
+              {
+                headers: {
+                  apikey: cfg.supabaseAnonKey,
+                  Authorization: `Bearer ${cfg.supabaseAnonKey}`,
                 },
-              });
-              if (existing) continue;
+                signal: AbortSignal.timeout(LE_FETCH_TIMEOUT_MS),
+              }
+            );
+            if (!res.ok) break;
+            const rows = (await res.json()) as any[];
+            if (!Array.isArray(rows)) break;
 
-              await this.submitContactInquiry({
-                first_name: row.first_name || row.firstName,
-                last_name: row.last_name || row.lastName,
-                name: row.name || row.full_name,
-                email,
-                phone: row.phone,
-                company: row.company,
-                role: row.role,
-                message: (row.message || row.context || '').trim() || undefined,
-                how_did_you_hear: row.how_did_you_hear,
-                preferred_contact_method: row.preferred_contact_method,
-                utm_source: row.utm_source,
-                utm_medium: row.utm_medium,
-                utm_campaign: row.utm_campaign,
-                createdAt: row.created_at || row.createdAt || undefined,
-                ghlContactId: externalId,
-                isSync: true,
-                skipGhlUpsert: true,
-                skipEmailNotification: true,
-                skipInboxNotification: true,
-              });
+            for (const row of rows) {
+              const email = String(row.email || '').trim().toLowerCase();
+              if (!email || isTestLeadEmail(email)) continue;
+
+              // One stored inquiry per submission (row), dated by when it was submitted.
+              const submittedAt = parseDate(row.created_at || row.createdAt);
+              const externalId = row.id
+                ? `sb_${table}_${row.id}`
+                : submittedAt
+                  ? `sb_${table}_${email}_${submittedAt.getTime()}`
+                  : `sb_${table}_${email}`;
+              if (await this.isSubmissionStored(externalId, email, submittedAt)) continue;
+
+              await this.submitContactInquiry(
+                {
+                  first_name: row.first_name || row.firstName,
+                  last_name: row.last_name || row.lastName,
+                  name: row.name || row.full_name,
+                  email,
+                  phone: row.phone,
+                  company: row.company,
+                  role: row.role,
+                  message: (row.message || row.context || '').trim() || undefined,
+                  how_did_you_hear: row.how_did_you_hear,
+                  preferred_contact_method: row.preferred_contact_method,
+                  utm_source: row.utm_source,
+                  utm_medium: row.utm_medium,
+                  utm_campaign: row.utm_campaign,
+                  createdAt: submittedAt ? submittedAt.toISOString() : undefined,
+                  ghlContactId: externalId,
+                  isSync: true,
+                  skipGhlUpsert: true,
+                  skipEmailNotification: true,
+                  skipInboxNotification: true,
+                },
+                undefined,
+                { trusted: true }
+              );
               synced++;
             }
+
+            if (rows.length < SUPABASE_PAGE_SIZE) break;
           }
+        } catch {
+          // Non-blocking if table is not exposed via PostgREST (or the call timed out)
         }
-      } catch {
-        // Non-blocking if table is not exposed via PostgREST
       }
     }
 
     // 2. Sync from Lionel Eersteling's dedicated GHL location (where Supabase Edge Function `contact-us` writes)
     if (cfg.ghlApiKey && cfg.ghlLocationId) {
       try {
-        const res = await fetch(
-          `${cfg.ghlBaseUrl}/contacts/?locationId=${encodeURIComponent(cfg.ghlLocationId)}&limit=50`,
-          {
+        let startAfterId: string | undefined;
+        let startAfter: string | undefined;
+        for (let page = 0; page < SYNC_MAX_PAGES; page++) {
+          const params = new URLSearchParams({ locationId: cfg.ghlLocationId, limit: String(GHL_PAGE_SIZE) });
+          if (startAfterId) params.set('startAfterId', startAfterId);
+          if (startAfter) params.set('startAfter', startAfter);
+          const res = await fetch(`${cfg.ghlBaseUrl}/contacts/?${params.toString()}`, {
             headers: {
               Authorization: `Bearer ${cfg.ghlApiKey}`,
               Version: '2021-07-28',
               Accept: 'application/json',
             },
-          }
-        );
+            signal: AbortSignal.timeout(LE_FETCH_TIMEOUT_MS),
+          });
+          if (!res.ok) break;
 
-        if (res.ok) {
           const data = (await res.json()) as any;
           const contacts: any[] = data?.contacts || [];
           for (const c of contacts) {
@@ -522,55 +583,58 @@ export class LionelWebsiteService {
               ? c.tags.map((t: any) => String(t).toLowerCase())
               : [];
 
-            const isLeContactForm =
-              source === 'Lionel Eersteling Website Contact Form' ||
-              tags.includes('contact us form');
+            const createdByForm = source === 'Lionel Eersteling Website Contact Form';
+            const isLeContactForm = createdByForm || tags.includes('contact us form');
             if (!isLeContactForm) continue;
 
             // Skip internal notification recipient records and synthetic QA test rows
             if (tags.includes('internal-notification') || tags.includes('lp-staff')) continue;
 
             const email = String(c.email || '').trim().toLowerCase();
-            if (!email || INTERNAL_OR_QA_EMAILS.has(email) || email.endsWith('@example.com')) continue;
+            if (!email || isTestLeadEmail(email)) continue;
 
             const companyName = String(c.companyName || '').trim();
             if (companyName.toLowerCase().includes('testing')) continue;
 
-            const existing = await prisma.attributionVisit.findFirst({
-              where: {
-                OR: [
-                  { ghlContactId: c.id },
-                  {
-                    email,
-                    leadForm: 'le_contact_form',
-                  },
-                ],
-              },
-            });
-
-            if (existing) continue;
+            // A contact the form created was added when the first inquiry was sent: that is its submit time.
+            // (The contact list has no per-submission time: the form posts through the contact-us Edge Function,
+            // not a GHL form, so there are no GHL form submissions to date it by.)
+            // GHL keeps one contact per person, so later inquiries come from the website's own post. For a
+            // contact that only got the form tag later, dateAdded is not a submit time: any stored inquiry
+            // from that email counts.
+            const submittedAt = createdByForm ? parseDate(c.dateAdded) : null;
+            if (await this.isSubmissionStored(c.id, email, submittedAt, !createdByForm)) continue;
 
             const customMessage = c.customFields?.find(
               (f: any) => f.id === 'message' || f.key === 'message'
             )?.value;
 
-            await this.submitContactInquiry({
-              first_name: c.firstName || '',
-              last_name: c.lastName || '',
-              name: c.contactName || `${c.firstName || ''} ${c.lastName || ''}`.trim(),
-              email,
-              phone: c.phone || undefined,
-              company: companyName || undefined,
-              message: customMessage ? String(customMessage).trim() : undefined,
-              createdAt: c.dateAdded || undefined,
-              ghlContactId: c.id,
-              isSync: true,
-              skipGhlUpsert: true,
-              skipEmailNotification: true,
-              skipInboxNotification: true,
-            });
+            await this.submitContactInquiry(
+              {
+                first_name: c.firstName || '',
+                last_name: c.lastName || '',
+                name: c.contactName || `${c.firstName || ''} ${c.lastName || ''}`.trim(),
+                email,
+                phone: c.phone || undefined,
+                company: companyName || undefined,
+                message: customMessage ? String(customMessage).trim() : undefined,
+                createdAt: c.dateAdded || undefined,
+                ghlContactId: c.id,
+                isSync: true,
+                skipGhlUpsert: true,
+                skipEmailNotification: true,
+                skipInboxNotification: true,
+              },
+              undefined,
+              { trusted: true }
+            );
             synced++;
           }
+
+          const meta = data?.meta || {};
+          if (contacts.length < GHL_PAGE_SIZE || !meta.startAfterId || meta.startAfterId === startAfterId) break;
+          startAfterId = String(meta.startAfterId);
+          startAfter = meta.startAfter !== undefined && meta.startAfter !== null ? String(meta.startAfter) : undefined;
         }
       } catch (err: any) {
         console.warn('[LionelWebsiteService] External GHL sync notice:', err?.message);
@@ -578,6 +642,37 @@ export class LionelWebsiteService {
     }
 
     return { synced };
+  }
+
+  /**
+   * Whether a synced submission is stored already: by its external id, or by an inquiry from the same email sent
+   * around the same time (the website's own post of that submission). `anyTime` matches any inquiry from the email.
+   */
+  private async isSubmissionStored(
+    externalId: string,
+    email: string,
+    submittedAt: Date | null,
+    anyTime = false
+  ): Promise<boolean> {
+    const sameEmail = anyTime
+      ? [{ email, leadForm: 'le_contact_form' }]
+      : submittedAt
+        ? [
+            {
+              email,
+              leadForm: 'le_contact_form',
+              createdAt: {
+                gte: new Date(submittedAt.getTime() - SUBMISSION_MATCH_WINDOW_MS),
+                lte: new Date(submittedAt.getTime() + SUBMISSION_MATCH_WINDOW_MS),
+              },
+            },
+          ]
+        : [];
+    const existing = await prisma.attributionVisit.findFirst({
+      where: { OR: [{ ghlContactId: externalId }, ...sameEmail] },
+      select: { id: true },
+    });
+    return Boolean(existing);
   }
 
   /**
@@ -592,7 +687,9 @@ export class LionelWebsiteService {
     const limit = options.limit || 50;
     const visits = await prisma.attributionVisit.findMany({
       where: {
-        email: { not: null, notIn: TEST_LEAD_EMAILS },
+        email: { not: null },
+        // Test and team addresses, case-insensitive (the rules of isTestLeadEmail)
+        NOT: testEmailConditions(),
         ...(options.startDate && options.endDate
           ? { createdAt: { gte: options.startDate, lte: options.endDate } }
           : {}),
@@ -690,6 +787,7 @@ export class LionelWebsiteService {
         Version: '2021-07-28',
       },
       body: JSON.stringify(body),
+      signal: AbortSignal.timeout(LE_FETCH_TIMEOUT_MS),
     });
 
     if (!res.ok) return null;
@@ -739,6 +837,7 @@ export class LionelWebsiteService {
           email: r.email,
           tags: ['internal-notification', 'lp-staff'],
         }),
+        signal: AbortSignal.timeout(LE_FETCH_TIMEOUT_MS),
       });
       const uData = (await uRes.json()) as any;
       const contactId = uData?.contact?.id;
@@ -754,6 +853,7 @@ export class LionelWebsiteService {
           html,
           emailFrom: 'Lionel Eersteling <info@lioneleersteling.com>',
         }),
+        signal: AbortSignal.timeout(LE_FETCH_TIMEOUT_MS),
       });
     }
   }

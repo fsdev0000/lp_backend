@@ -2,6 +2,7 @@ import { describe, it, expect, beforeEach, afterEach, beforeAll, afterAll, jest 
 import request from 'supertest';
 import express from 'express';
 import { PrismaClient } from '@prisma/client';
+import { randomBytes } from 'crypto';
 import { masterclassRouter } from '../api/routes/masterclass';
 
 const prisma = new PrismaClient();
@@ -26,14 +27,43 @@ const RESCHEDULE_DATE = ymd(nextWeekday(BOOK_DAY));
 
 // Only the bookings these tests make. Deleting by date would also remove real bookings on those days.
 const TEST_BOOKING_EMAILS = ['founder_alpha@enterprise.com', 'founder_beta@enterprise.com'];
+// Paid participants these tests sign in as (C1: the email alone no longer signs anyone in; a session token does)
+const TEST_PARTICIPANT_EMAILS = [
+  ...TEST_BOOKING_EMAILS,
+  'past_tester@enterprise.com',
+  'video_viewer@enterprise.com',
+  'config_viewer@enterprise.com',
+];
+
+// Admin routes (config changes, worksheet review and PDFs) need an admin key or login (B100)
+const ADMIN_KEY = 'test-masterclass-admin-key';
+process.env.ADMIN_API_KEY = ADMIN_KEY;
+
+/** A paid enrollment with a session token, as verify-code or verify-payment would leave it; returns the token. */
+async function createPaidParticipant(email: string, fullName: string, company: string): Promise<string> {
+  const sessionToken = randomBytes(24).toString('hex');
+  await prisma.masterclassEnrollment.create({
+    data: {
+      email,
+      fullName,
+      company,
+      paymentStatus: 'paid',
+      accessGranted: true,
+      sessionToken,
+    },
+  });
+  return sessionToken;
+}
 
 describe('Masterclass API & Recognition Endpoints', () => {
   beforeAll(async () => {
     await prisma.masterclassBooking.deleteMany({ where: { email: { in: TEST_BOOKING_EMAILS } } });
+    await prisma.masterclassEnrollment.deleteMany({ where: { email: { in: TEST_PARTICIPANT_EMAILS } } });
   });
 
   afterAll(async () => {
     await prisma.masterclassBooking.deleteMany({ where: { email: { in: TEST_BOOKING_EMAILS } } });
+    await prisma.masterclassEnrollment.deleteMany({ where: { email: { in: TEST_PARTICIPANT_EMAILS } } });
     await prisma.$disconnect();
   });
 
@@ -264,10 +294,13 @@ describe('Masterclass API & Recognition Endpoints', () => {
     });
 
     it('should reject booking a slot whose scheduled time has already passed', async () => {
+      // Only a paid participant, with their session, may book
+      const token = await createPaidParticipant('past_tester@enterprise.com', 'Past Tester', 'Past Corp');
       const res = await request(app)
         .post('/api/v1/masterclass/book-slot')
+        .set('Authorization', `Bearer ${token}`)
         .send({
-          email: 'past_tester@example.com',
+          email: 'past_tester@enterprise.com',
           fullName: 'Past Tester',
           company: 'Past Corp',
           selectedSlot: '2026-01-05 at 1:30 PM – 2:15 PM',
@@ -296,10 +329,43 @@ describe('Masterclass API & Recognition Endpoints', () => {
       expect(res.body.details).toHaveProperty('selectedSlot');
     });
 
+    it('should refuse booking without the participant session (the email alone is not enough)', async () => {
+      const res = await request(app)
+        .post('/api/v1/masterclass/book-slot')
+        .send({
+          email: 'founder_alpha@enterprise.com',
+          fullName: 'Founder Alpha',
+          company: 'Alpha Corp',
+          selectedSlot: `${BOOK_DATE} at 1:30 PM – 2:15 PM`,
+          timezone: 'GST (UTC+4)',
+        });
+
+      // No enrollment for this email yet: not a paid participant
+      expect(res.status).toBe(403);
+      expect(res.body.error).toBe('PAYMENT_REQUIRED');
+    });
+
     it('should prevent overlapping or duplicate bookings with 409 Conflict', async () => {
+      const alphaToken = await createPaidParticipant('founder_alpha@enterprise.com', 'Founder Alpha', 'Alpha Corp');
+      const betaToken = await createPaidParticipant('founder_beta@enterprise.com', 'Founder Beta', 'Beta Corp');
+
+      // A known participant without their session token is refused
+      const noSession = await request(app)
+        .post('/api/v1/masterclass/book-slot')
+        .send({
+          email: 'founder_alpha@enterprise.com',
+          fullName: 'Founder Alpha',
+          company: 'Alpha Corp',
+          selectedSlot: `${BOOK_DATE} at 1:30 PM – 2:15 PM`,
+          timezone: 'GST (UTC+4)',
+        });
+      expect(noSession.status).toBe(401);
+      expect(noSession.body.error).toBe('SESSION_REQUIRED');
+
       // First booking
       const res1 = await request(app)
         .post('/api/v1/masterclass/book-slot')
+        .set('Authorization', `Bearer ${alphaToken}`)
         .send({
           email: 'founder_alpha@enterprise.com',
           fullName: 'Founder Alpha',
@@ -316,6 +382,7 @@ describe('Masterclass API & Recognition Endpoints', () => {
       // Attempt conflicting booking for same date and slot
       const res2 = await request(app)
         .post('/api/v1/masterclass/book-slot')
+        .set('Authorization', `Bearer ${betaToken}`)
         .send({
           email: 'founder_beta@enterprise.com',
           fullName: 'Founder Beta',
@@ -329,9 +396,24 @@ describe('Masterclass API & Recognition Endpoints', () => {
       expect(res2.body.success).toBe(false);
       expect(res2.body.message).toContain('no longer available');
 
+      // Rescheduling needs the booking's own participant, not just the booking reference
+      const reschedBody = {
+        bookingRef: res1.body.bookingRef,
+        newDate: RESCHEDULE_DATE,
+        newSlotTime: '2:30 PM – 3:15 PM',
+        timezone: 'GST (UTC+4)',
+        reason: 'Founder board meeting rescheduled',
+      };
+      const otherParticipant = await request(app)
+        .post('/api/v1/masterclass/reschedule')
+        .set('Authorization', `Bearer ${betaToken}`)
+        .send(reschedBody);
+      expect(otherParticipant.status).toBe(401);
+
       // Reschedule first booking to a different time
       const resResched = await request(app)
         .post('/api/v1/masterclass/reschedule')
+        .set('Authorization', `Bearer ${alphaToken}`)
         .send({
           bookingRef: res1.body.bookingRef,
           newDate: RESCHEDULE_DATE,
@@ -354,8 +436,9 @@ describe('Masterclass API & Recognition Endpoints', () => {
       expect(res.body.success).toBe(true);
       expect(Array.isArray(res.body.stages)).toBe(true);
       expect(res.body.stages.length).toBe(4);
+      // Without a paid participant's session there are no video links, only the thumbnails
       expect(Array.isArray(res.body.videos)).toBe(true);
-      expect(res.body.videos.length).toBe(6);
+      expect(res.body.videos).toHaveLength(0);
       expect(res.body.stages[0]).toHaveProperty('questions');
       expect(res.body).toHaveProperty('thumbnails');
       expect(res.body.thumbnails).toHaveProperty('welcome');
@@ -365,6 +448,11 @@ describe('Masterclass API & Recognition Endpoints', () => {
       expect(res.body.thumbnails).toHaveProperty('stage4');
       expect(res.body.thumbnails).toHaveProperty('closing');
       expect(res.body.thumbnails.welcome).toContain('supabase.co');
+
+      const token = await createPaidParticipant('config_viewer@enterprise.com', 'Config Viewer', 'Viewer Corp');
+      const paidRes = await request(app).get('/api/v1/masterclass/config').set('Authorization', `Bearer ${token}`);
+      expect(paidRes.status).toBe(200);
+      expect(paidRes.body.videos).toHaveLength(6);
     }, 15000);
 
     it('should allow POST /config with email', async () => {
@@ -381,7 +469,13 @@ describe('Masterclass API & Recognition Endpoints', () => {
     }, 15000);
 
     it('should return 6 video objects with private signed URLs and thumbnails from GET /videos', async () => {
-      const res = await request(app).get('/api/v1/masterclass/videos');
+      // Only a paid participant's session gets the video links
+      const noSession = await request(app).get('/api/v1/masterclass/videos');
+      expect(noSession.status).toBe(401);
+      expect(noSession.body.error).toBe('SESSION_REQUIRED');
+
+      const token = await createPaidParticipant('video_viewer@enterprise.com', 'Video Viewer', 'Viewer Corp');
+      const res = await request(app).get('/api/v1/masterclass/videos').set('Authorization', `Bearer ${token}`);
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
@@ -394,8 +488,15 @@ describe('Masterclass API & Recognition Endpoints', () => {
     }, 15000);
 
     it('should allow updating masterclass questions via PUT /config/questions', async () => {
+      // Admins only
+      const anonymous = await request(app)
+        .put('/api/v1/masterclass/config/questions')
+        .send({ reflectionPauseDurationSeconds: 45 });
+      expect(anonymous.status).toBe(401);
+
       const res = await request(app)
         .put('/api/v1/masterclass/config/questions')
+        .set('x-api-key', ADMIN_KEY)
         .send({ reflectionPauseDurationSeconds: 45 });
 
       expect(res.status).toBe(200);
@@ -475,9 +576,16 @@ describe('Masterclass API & Recognition Endpoints', () => {
     });
 
     it('should return user worksheet responses and progress via GET /masterclass/internal-review/:worksheetId', async () => {
-      const res = await request(app)
+      // B100: the review needs an admin (or the participant's own session)
+      const anonymous = await request(app)
         .get(`/masterclass/internal-review/${testSubmissionRef}`)
         .set('Accept', 'application/json');
+      expect(anonymous.status).toBe(401);
+
+      const res = await request(app)
+        .get(`/masterclass/internal-review/${testSubmissionRef}`)
+        .set('Accept', 'application/json')
+        .set('x-api-key', ADMIN_KEY);
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
@@ -497,7 +605,8 @@ describe('Masterclass API & Recognition Endpoints', () => {
     it('should also load user responses by UUID via GET /masterclass/internal-review/:worksheetId', async () => {
       const res = await request(app)
         .get(`/masterclass/internal-review/${testSubmissionId}`)
-        .set('Accept', 'application/json');
+        .set('Accept', 'application/json')
+        .set('x-api-key', ADMIN_KEY);
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
@@ -507,7 +616,7 @@ describe('Masterclass API & Recognition Endpoints', () => {
     }, 15000);
 
     it('should download worksheet PDF via GET /masterclass/worksheet/:worksheetId/pdf', async () => {
-      const res = await request(app).get(`/masterclass/worksheet/${testSubmissionRef}/pdf`);
+      const res = await request(app).get(`/masterclass/worksheet/${testSubmissionRef}/pdf`).set('x-api-key', ADMIN_KEY);
 
       expect(res.status).toBe(200);
       expect(res.header['content-type']).toBe('application/pdf');
@@ -519,7 +628,7 @@ describe('Masterclass API & Recognition Endpoints', () => {
     }, 15000);
 
     it('should download worksheet PDF via GET /masterclass/internal-review/:worksheetId/pdf', async () => {
-      const res = await request(app).get(`/masterclass/internal-review/${testSubmissionId}/pdf`);
+      const res = await request(app).get(`/masterclass/internal-review/${testSubmissionId}/pdf`).set('x-api-key', ADMIN_KEY);
 
       expect(res.status).toBe(200);
       expect(res.header['content-type']).toBe('application/pdf');
@@ -529,7 +638,7 @@ describe('Masterclass API & Recognition Endpoints', () => {
     }, 15000);
 
     it('should return 404 when worksheet is not found for PDF download', async () => {
-      const res = await request(app).get('/masterclass/worksheet/NON_EXISTENT_REF/pdf');
+      const res = await request(app).get('/masterclass/worksheet/NON_EXISTENT_REF/pdf').set('x-api-key', ADMIN_KEY);
       expect(res.status).toBe(404);
       expect(res.body.success).toBe(false);
       expect(res.body.error).toBe('NOT_FOUND');

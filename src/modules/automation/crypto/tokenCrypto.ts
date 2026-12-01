@@ -69,34 +69,36 @@ export function assertTokenEncryptionKeyConfigured(): void {
 
 /**
  * Encrypts a token if not already encrypted.
- * In production, TOKEN_ENCRYPTION_KEY is strictly required and failure throws rather than storing plaintext.
+ * TOKEN_ENCRYPTION_KEY is required: without it the token is not saved, never stored as plain text.
+ * Only unit tests (NODE_ENV=test) may run without a key.
  */
 export function safeEncryptToken(token: string | null | undefined, rawKey?: string): string | null | undefined {
   if (!token || typeof token !== 'string') return token;
   if (token.startsWith('v1:')) return token; // Already encrypted
   const key = (rawKey ?? process.env.TOKEN_ENCRYPTION_KEY ?? '').trim();
-  if (process.env.NODE_ENV === 'production') {
-    if (!key) {
+  if (!key) {
+    if (process.env.NODE_ENV === 'test') return token;
+    if (process.env.NODE_ENV === 'production') {
       throw new Error('TOKEN_ENCRYPTION_KEY environment variable is required in production');
     }
-    return encryptToken(token, rawKey);
+    throw new Error('TOKEN_ENCRYPTION_KEY is not set: refusing to save the OAuth token as plain text');
   }
-  if (!key && process.env.NODE_ENV === 'test') {
-    return token;
-  }
-  try {
-    return encryptToken(token, rawKey);
-  } catch (err: any) {
-    if (process.env.NODE_ENV === 'production') {
-      throw err;
-    }
-    console.warn('[tokenCrypto] safeEncryptToken fallback:', err?.message);
-    return token;
+  return encryptToken(token, rawKey);
+}
+
+/** Thrown when a stored token can't be decrypted, so it is never sent to a platform as its encrypted text. */
+export class TokenDecryptError extends Error {
+  constructor(reason?: string) {
+    super(
+      `OAuth token decrypt failed${reason ? ` (${reason})` : ''}: TOKEN_ENCRYPTION_KEY is missing or differs from the key the token was saved with. Use that key, or reconnect the account.`
+    );
+    this.name = 'TokenDecryptError';
   }
 }
 
 /**
  * Decrypts an encrypted token (v1:...) or returns plaintext for backward compatibility.
+ * Throws TokenDecryptError when a v1: token can't be decrypted.
  */
 export function safeDecryptToken(token: string | null | undefined, rawKey?: string): string | null | undefined {
   if (!token || typeof token !== 'string') return token;
@@ -104,8 +106,6 @@ export function safeDecryptToken(token: string | null | undefined, rawKey?: stri
   try {
     return decryptToken(token, rawKey);
   } catch (err: any) {
-    console.warn('[tokenCrypto] safeDecryptToken failed:', err?.message);
-    return token;
+    throw new TokenDecryptError(err?.message);
   }
 }
-

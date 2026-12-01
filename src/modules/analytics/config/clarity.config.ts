@@ -18,7 +18,8 @@ export const CLARITY_WEBSITES: Record<string, ClarityWebsiteConfig> = {
     key: 'lionel_eersteling',
     name: 'Lionel Eersteling',
     url: 'https://lioneleersteling.com',
-    projectId: process.env.CLARITY_LE_PROJECT_ID || '3508325430896273',
+    // The Clarity tag on lioneleersteling.com (Lionel_Eersteling_website/index.html)
+    projectId: process.env.CLARITY_LE_PROJECT_ID || 'yjligb9zf5',
     token: process.env.CLARITY_LE_TOKEN || null,
   },
 };

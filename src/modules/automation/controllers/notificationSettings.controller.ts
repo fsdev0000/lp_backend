@@ -22,7 +22,11 @@ export class NotificationSettingsController {
   public updateSettings = async (req: Request, res: Response): Promise<void> => {
     try {
       const patch = req.body || {};
-      const updated = await notificationSettingsService.updateSettings(patch);
+      const updated = await notificationSettingsService.updateSettings(patch, {
+        name: req.crmUser?.name,
+        email: req.crmUser?.email,
+        ipAddress: req.ip,
+      });
       res.status(200).json({
         success: true,
         message: 'Notification settings updated successfully',

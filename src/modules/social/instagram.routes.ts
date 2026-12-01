@@ -10,7 +10,8 @@ const controller = new InstagramController();
 router.get('/callback', controller.handleCallback);
 
 // Authenticated Instagram Integration Endpoints (Item 2a)
-router.get('/auth-url', requireApiKey, controller.getAuthUrl);
+// Connecting replaces the account, so Admins only
+router.get('/auth-url', requireApiKey, requireCrmRoles('super_admin', 'admin'), controller.getAuthUrl);
 router.get('/status', requireApiKey, controller.getStatus);
 router.get('/ping', requireApiKey, controller.ping);
 router.post('/disconnect', requireApiKey, requireCrmRoles('super_admin', 'admin'), controller.disconnect);

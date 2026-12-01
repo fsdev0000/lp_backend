@@ -1,7 +1,33 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../utils/prisma';
 import { Article, ArticleSummary, ParsedArticleInput } from '../validation/articles.validation';
+import { calculateSourceHash, articleSourceFields } from '../../services/translation/translationService';
 
-const prisma = new PrismaClient();
+/**
+ * Review gate: the Dutch translation of a row that may be served publicly, or null.
+ * Only an approved, complete translation made from the row's current English: after an English edit the old
+ * Dutch is no longer served, even while it is still marked approved.
+ */
+function servableDutch(row: any): any | null {
+  const translations = typeof row.translations === 'object' && row.translations !== null ? row.translations : {};
+  const nl = translations.nl;
+  if (!nl || nl.approved !== true || !nl.title || !nl.excerpt || !nl.content) {
+    return null;
+  }
+  return nl.source_hash === calculateSourceHash(articleSourceFields(row)) ? nl : null;
+}
+
+/**
+ * Staging preview only: a completed or pending_review Dutch translation with text, approved or not, so reviewers can
+ * read it on staging without approving it in the shared database.
+ */
+function previewableDutch(row: any): any | null {
+  const translations = typeof row.translations === 'object' && row.translations !== null ? row.translations : {};
+  const nl = translations.nl;
+  if (!nl || !(nl.status === 'completed' || nl.status === 'pending_review') || !(nl.title || nl.content)) {
+    return null;
+  }
+  return nl;
+}
 
 export class ArticlesRepository {
   /**
@@ -28,6 +54,7 @@ export class ArticlesRepository {
         reading_time, 
         author, 
         published, 
+        ${isDutch ? 'content,' : ''}
         COALESCE(translations, '{}'::jsonb) AS translations,
         created_at, 
         updated_at
@@ -37,16 +64,10 @@ export class ArticlesRepository {
     `);
 
     return rows.map((r) => {
-      const translations = typeof r.translations === 'object' && r.translations !== null ? r.translations : {};
-      const nl = translations.nl;
-      const hasReviewableDutch = Boolean(
-        nl &&
-          (nl.status === 'completed' || nl.status === 'pending_review') &&
-          Boolean(nl.title || nl.content)
-      );
-      // Production Review Gate: Dutch is served publicly ONLY when approved === true.
-      // Staging Preview (allowUnapproved=true): serves pending_review translations for review without changing shared DB.
-      const useDutch = isDutch && Boolean(nl) && (nl.approved === true || (allowUnapproved && hasReviewableDutch));
+      // Review gate: production serves only approved Dutch made from the current English (servableDutch). The staging
+      // preview (allowUnapproved) also serves completed or pending_review Dutch so it can be reviewed there.
+      const nl = isDutch ? servableDutch(r) || (allowUnapproved ? previewableDutch(r) : null) : null;
+      const useDutch = Boolean(nl);
 
       return {
         id: r.id,
@@ -116,16 +137,10 @@ export class ArticlesRepository {
     }
 
     const r = rows[0];
-    const translations = typeof r.translations === 'object' && r.translations !== null ? r.translations : {};
-    const nl = translations.nl;
-    const hasReviewableDutch = Boolean(
-      nl &&
-        (nl.status === 'completed' || nl.status === 'pending_review') &&
-        Boolean(nl.title || nl.content)
-    );
-    // Production Review Gate: Dutch is served publicly ONLY when approved === true.
-    // Staging Preview (allowUnapproved=true): serves pending_review translations for review without changing shared DB.
-    const useDutch = isDutch && Boolean(nl) && (nl.approved === true || (allowUnapproved && hasReviewableDutch));
+    // Review gate: production serves only approved Dutch made from the current English (servableDutch). The staging
+    // preview (allowUnapproved) also serves completed or pending_review Dutch so it can be reviewed there.
+    const nl = isDutch ? servableDutch(r) || (allowUnapproved ? previewableDutch(r) : null) : null;
+    const useDutch = Boolean(nl);
 
     return {
       id: r.id,
@@ -278,7 +293,43 @@ export class ArticlesRepository {
   }
 
   /**
+   * Marks a translation approved, only if it is still the one that was reviewed: same translation run
+   * (`translated_at`), same English (`source_hash`), and completed. Returns false when it changed meanwhile.
+   */
+  async approveTranslationIfUnchanged(
+    slug: string,
+    locale: string,
+    expectedTranslatedAt: string | null,
+    expectedSourceHash: string,
+    approvalData: Record<string, any>
+  ): Promise<boolean> {
+    const result = await prisma.$executeRawUnsafe(
+      `
+      UPDATE public.articles
+      SET translations = jsonb_set(
+        COALESCE(translations, '{}'::jsonb),
+        ARRAY[$1],
+        COALESCE(translations->$1, '{}'::jsonb) || $2::jsonb,
+        true
+      )
+      WHERE LOWER(slug) = LOWER($3)
+        AND (translations->$1->>'translated_at') IS NOT DISTINCT FROM $4::text
+        AND (translations->$1->>'source_hash') = $5::text
+        AND (translations->$1->>'background_status') = 'completed';
+      `,
+      locale,
+      JSON.stringify(approvalData),
+      slug,
+      expectedTranslatedAt,
+      expectedSourceHash
+    );
+    return result > 0;
+  }
+
+  /**
    * Upserts an article by slug.
+   * Optional fields left out of the request keep their saved values (new articles get the defaults).
+   * updated_at is left to the articles trigger, which changes it only when the content changes.
    */
   async upsertArticle(input: ParsedArticleInput): Promise<{ id: string; slug: string; title: string }> {
     const rows = await prisma.$queryRawUnsafe<any[]>(
@@ -296,40 +347,46 @@ export class ArticlesRepository {
         reading_time, 
         author, 
         content, 
-        published, 
-        updated_at
+        published
       ) VALUES (
-        $1, $2, $3, $4, $5, $6::text[], $7, $8, $9::date, $10, $11, $12, $13, NOW()
+        $1, $2, $3, $4,
+        COALESCE($5::text, 'hsl(122,31%,42%)'),
+        COALESCE($6::text[], '{}'::text[]),
+        $7, $8,
+        COALESCE($9::date, CURRENT_DATE),
+        COALESCE($10::int, 5),
+        COALESCE($11::text, 'Lionel Eersteling'),
+        $12,
+        COALESCE($13::boolean, true)
       )
       ON CONFLICT (slug) DO UPDATE SET
         title = EXCLUDED.title,
         excerpt = EXCLUDED.excerpt,
         pillar = EXCLUDED.pillar,
-        pillar_color = COALESCE(EXCLUDED.pillar_color, public.articles.pillar_color),
-        keywords = COALESCE(EXCLUDED.keywords, public.articles.keywords),
+        pillar_color = COALESCE($5::text, public.articles.pillar_color),
+        keywords = COALESCE($6::text[], public.articles.keywords),
         meta_title = EXCLUDED.meta_title,
         meta_description = EXCLUDED.meta_description,
-        publish_date = COALESCE(EXCLUDED.publish_date, public.articles.publish_date),
-        reading_time = COALESCE(EXCLUDED.reading_time, public.articles.reading_time),
-        author = COALESCE(EXCLUDED.author, public.articles.author),
+        publish_date = COALESCE($9::date, public.articles.publish_date),
+        reading_time = COALESCE($10::int, public.articles.reading_time),
+        author = COALESCE($11::text, public.articles.author),
         content = EXCLUDED.content,
-        published = COALESCE(EXCLUDED.published, public.articles.published),
-        updated_at = NOW()
+        published = COALESCE($13::boolean, public.articles.published)
       RETURNING id, slug, title;
     `,
       input.slug,
       input.title,
       input.excerpt,
       input.pillar,
-      input.pillar_color || 'hsl(122,31%,42%)',
-      input.keywords || [],
+      input.pillar_color ?? null,
+      input.keywords ?? null,
       input.meta_title,
       input.meta_description,
-      input.publish_date,
-      input.reading_time,
-      input.author || 'Lionel Eersteling',
+      input.publish_date ?? null,
+      input.reading_time ?? null,
+      input.author ?? null,
       input.content,
-      input.published !== undefined ? input.published : true
+      input.published ?? null
     );
 
     return {

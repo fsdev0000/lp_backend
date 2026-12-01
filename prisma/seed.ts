@@ -71,17 +71,20 @@ async function main() {
   }
 
   // System Config (Revenue, Stages, Scale Options, Unmasked Questionnaire)
-  await prisma.systemConfig.deleteMany({});
-  await prisma.systemConfig.create({
+  // SystemConfig also holds revoked sessions, password links, scheduler state and OAuth states, so the seed never
+  // deletes it: it only creates the seed keys that are missing.
+  const seedConfig = ({ data }: { data: { key: string; value: string } }) =>
+    prisma.systemConfig.upsert({ where: { key: data.key }, create: data, update: {} });
+  await seedConfig({
     data: { key: 'revenueBands', value: JSON.stringify(revenueBands) },
   });
-  await prisma.systemConfig.create({
+  await seedConfig({
     data: { key: 'stages', value: JSON.stringify(stages) },
   });
-  await prisma.systemConfig.create({
+  await seedConfig({
     data: { key: 'scaleOptions', value: JSON.stringify(scaleOptions) },
   });
-  await prisma.systemConfig.create({
+  await seedConfig({
     data: {
       key: 'unmasked_questionnaire',
       value: JSON.stringify({

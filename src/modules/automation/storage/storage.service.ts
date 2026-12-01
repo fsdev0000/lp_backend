@@ -1,3 +1,5 @@
+import { Readable } from 'stream';
+import type { ReadableStream as WebReadableStream } from 'stream/web';
 import { getSupabaseClient } from '../../../services/supabaseStorageService';
 
 export const DEFAULT_SOCIAL_MEDIA_BUCKET = 'social-media';
@@ -5,7 +7,8 @@ export const DEFAULT_SOCIAL_MEDIA_BUCKET = 'social-media';
 export interface StoragePutParams {
   bucket?: string;
   objectKey: string;
-  data: Buffer;
+  /** A stream is uploaded as it is read, so a large file is never held in memory whole. */
+  data: Buffer | Readable;
   contentType: string;
 }
 
@@ -20,6 +23,8 @@ export interface IStorageService {
   readonly defaultBucket: string;
   put(params: StoragePutParams): Promise<StorageLocation>;
   get(objectKey: string, bucket?: string): Promise<Buffer>;
+  /** Reads the object as a stream, so a large file is never held in memory whole. */
+  getStream?(objectKey: string, bucket?: string): Promise<Readable>;
   signedUrl(objectKey: string, expiresInSeconds?: number, bucket?: string): Promise<string>;
   signedUploadUrl(objectKey: string, bucket?: string): Promise<{ signedUrl: string; token?: string; path: string }>;
   delete(objectKey: string, bucket?: string): Promise<void>;
@@ -139,6 +144,20 @@ export class SupabaseStorageService implements IStorageService {
     return Buffer.from(arrayBuffer);
   }
 
+  public async getStream(objectKey: string, bucket: string = this.defaultBucket): Promise<Readable> {
+    assertNotFullUrl(objectKey);
+    const supabase = await getSupabaseClient();
+    const { data, error } = await supabase.storage.from(bucket).download(objectKey).asStream();
+
+    if (error || !data) {
+      throw new Error(
+        `[StorageService.getStream] Failed to download ${objectKey} from ${bucket}: ${error?.message || 'Empty response'}`
+      );
+    }
+
+    return Readable.fromWeb(data as unknown as WebReadableStream<Uint8Array>);
+  }
+
   public async signedUrl(
     objectKey: string,
     expiresInSeconds: number = 24 * 60 * 60, // 24h default (e.g. for Instagram containers)
@@ -193,4 +212,16 @@ export class SupabaseStorageService implements IStorageService {
 }
 
 export const storageService: IStorageService = new SupabaseStorageService();
+
+/** Opens a stored object as a stream; a storage service without `getStream` (a test double) is read whole. */
+export async function readStorageStream(
+  storage: IStorageService,
+  objectKey: string,
+  bucket?: string
+): Promise<Readable> {
+  if (storage.getStream) {
+    return storage.getStream(objectKey, bucket);
+  }
+  return Readable.from([await storage.get(objectKey, bucket)], { objectMode: false });
+}
 

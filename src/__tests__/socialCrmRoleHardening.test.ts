@@ -294,7 +294,9 @@ describe('Social CRM Role Hardening Suite', () => {
 
       const res = await request(appWithMissingRole).delete('/api/v1/content/posts/alice-draft');
       expect(res.status).toBe(403);
-      expect(res.body.error).toContain('Forbidden: User role is required to delete posts');
+      // The post's brand is checked first now (checkPostAccess): a user without a role has no workspaces either.
+      // The service's own role check is covered by the test above.
+      expect(res.body.error).toContain("You do not have access to posts in workspace 'leaders_performance'");
       expect(mockPosts.has('alice-draft')).toBe(true);
     });
   });

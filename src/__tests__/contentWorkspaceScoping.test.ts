@@ -47,7 +47,6 @@ describe('Content Studio Workspace & Brand Scoping Suite', () => {
   });
 
   beforeEach(() => {
-    ContentService.resetLegacyPurgeState();
     mockPosts.clear();
 
     // Populate mock posts:
@@ -279,21 +278,6 @@ describe('Content Studio Workspace & Brand Scoping Suite', () => {
     });
   });
 
-  describe('4. TikTok Posts Workspace Migration to lionel_eersteling', () => {
-    it('migrates existing TikTok posts saved under leaders_performance to lionel_eersteling and shows them under Lionel Eersteling', async () => {
-      // Prior to calling listPosts, the mock had TikTok posts as leaders_performance.
-      // Calling listPosts triggers purgeLegacySeedData which updates TikTok posts to lionel_eersteling.
-      const res = await request(app)
-        .get('/api/v1/content/posts?platform=TIKTOK')
-        .set('Authorization', `Bearer ${lionelManagerToken}`);
-
-      expect(res.status).toBe(200);
-      expect(res.body.success).toBe(true);
-      expect(res.body.posts.length).toBe(2);
-      for (const post of res.body.posts) {
-        expect(post.platform).toBe('TIKTOK');
-        expect(post.workspace).toBe('lionel_eersteling');
-      }
-    });
-  });
+  // '4. TikTok Posts Workspace Migration' was removed: listPosts no longer runs the legacy purge/TikTok workspace
+  // migration (purgeLegacySeedData was deleted in P1), so there is nothing to test there.
 });

@@ -375,12 +375,18 @@ export class GeminiDraftService {
       throw new Error(`Post ${postId} not found`);
     }
 
-    // Do not overwrite an already APPROVED or PUBLISHED post's caption during background draft runs
-    if (post.status === 'APPROVED' || post.status === 'PUBLISHED') {
+    // Drafts only: a post that is approved, being published, failed, missed or final keeps its text (a change
+    // there would skip review), and so does one a person has edited (CRM edit or any later revision).
+    const isDraftStatus = post.status === 'BLOCKED' || post.status === 'PENDING_REVIEW';
+    const humanEdited = post.captionSource === 'CRM_EDIT' || post.revision > 1;
+    if (!isDraftStatus || humanEdited) {
       return {
         post,
         usedFallback: false,
-        skippedBecauseApproved: true,
+        skippedBecauseApproved: post.status === 'APPROVED' || post.status === 'PUBLISHED',
+        skippedReason: !isDraftStatus
+          ? `Post is ${post.status}; only BLOCKED or PENDING_REVIEW drafts are drafted`
+          : 'Post was edited by a person; their text is kept',
       };
     }
 
@@ -475,8 +481,9 @@ export class GeminiDraftService {
         ? (post.options as Record<string, any>)
         : {};
 
-    const updatedPost = await automationPrisma.post.update({
-      where: { id: post.id },
+    // Only if the post is still the draft read above (not approved or edited meanwhile).
+    const saved = await automationPrisma.post.updateMany({
+      where: { id: post.id, status: post.status, revision: post.revision, captionSource: post.captionSource },
       data: {
         title: finalTitle ? finalTitle.slice(0, limits.maxTitleLength) : null,
         caption: finalCaption,
@@ -490,6 +497,16 @@ export class GeminiDraftService {
         },
       },
     });
+    if (saved.count === 0) {
+      const current = await automationPrisma.post.findUnique({ where: { id: post.id } });
+      return {
+        post: current,
+        usedFallback: false,
+        skippedBecauseApproved: current?.status === 'APPROVED' || current?.status === 'PUBLISHED',
+        skippedReason: 'Post changed while the draft was prepared; its text is kept',
+      };
+    }
+    const updatedPost = await automationPrisma.post.findUniqueOrThrow({ where: { id: post.id } });
 
     if (finalCategory && finalCategory !== post.contentItem.category) {
       await automationPrisma.contentItem.update({
@@ -498,10 +515,12 @@ export class GeminiDraftService {
       });
     }
 
-    // Ensure post is in PENDING_REVIEW if all media are READY
+    // Ensure post is in PENDING_REVIEW if all media are READY. A post with no files stays BLOCKED: it would
+    // otherwise go out as text only.
     let finalPost = updatedPost;
+    const currentMedia = post.media.filter((m) => m.revision === post.revision);
     const allMediaReady =
-      post.media.length === 0 || post.media.every((m) => m.asset.status === 'READY');
+      currentMedia.length > 0 && currentMedia.every((m) => m.asset.status === 'READY');
     if (finalPost.status === 'BLOCKED' && allMediaReady) {
       finalPost = await transition(post.id, 'FILE_RESOLVED', {
         actorId: 'gemini-draft',

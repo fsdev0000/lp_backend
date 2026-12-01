@@ -228,8 +228,8 @@ export async function createMasterclassSignedUrl(
 }
 
 /**
- * Uploads media file (image or video) for Social CRM Content Studio.
- * Tries Supabase public bucket 'content-media' first; falls back to local static disk storage.
+ * Uploads media file (image or video) for Social CRM Content Studio to the public Supabase bucket 'content-media'.
+ * No local-disk fallback: a file there would be served from the API origin and lost on the next deploy.
  */
 export async function uploadContentMedia(
   file: { originalname: string; mimetype: string; buffer: Buffer; size: number },
@@ -239,7 +239,7 @@ export async function uploadContentMedia(
   const safeBaseName = path.basename(file.originalname, ext).replace(/[^a-zA-Z0-9_-]/g, '_');
   const uniqueKey = `${mediaType}s/${Date.now()}-${randomUUID().slice(0, 8)}-${safeBaseName}${ext}`;
 
-  // 1. Attempt Supabase Storage upload
+  // Supabase Storage upload
   try {
     const supabase = await getSupabaseClient();
     const { data, error } = await supabase.storage
@@ -268,23 +268,25 @@ export async function uploadContentMedia(
     console.warn(`[SupabaseStorage] Exception uploading to Supabase:`, err?.message);
   }
 
-  // 2. Fallback: Local persistent static storage
-  const uploadDir = path.resolve(process.cwd(), 'uploads', 'content', mediaType + 's');
-  if (!fs.existsSync(uploadDir)) {
-    fs.mkdirSync(uploadDir, { recursive: true });
+  throw new Error('Media upload failed: the storage service is unavailable. Please try again later.');
+}
+
+/**
+ * True only for a public link to a file in this project's Content Studio media bucket, the only media the server
+ * reads and sends to a platform at publish time.
+ */
+export function isContentMediaUrl(raw: string): boolean {
+  try {
+    const url = new URL(raw.trim());
+    const base = new URL(getSupabaseUrl());
+    return (
+      url.origin === base.origin &&
+      !url.username &&
+      !url.password &&
+      url.pathname.startsWith(`/storage/v1/object/public/${CONTENT_MEDIA_BUCKET}/`)
+    );
+  } catch {
+    return false;
   }
-
-  const localFileName = `${Date.now()}-${randomUUID().slice(0, 8)}-${safeBaseName}${ext}`;
-  const localFilePath = path.join(uploadDir, localFileName);
-  fs.writeFileSync(localFilePath, file.buffer);
-
-  const baseUrl = process.env.BACKEND_PUBLIC_URL || process.env.API_BASE_URL || '';
-  const mediaUrl = `${baseUrl}/uploads/content/${mediaType}s/${localFileName}`;
-
-  return {
-    mediaUrl,
-    fileName: file.originalname,
-    size: file.size,
-  };
 }
 

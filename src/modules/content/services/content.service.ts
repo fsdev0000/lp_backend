@@ -1,12 +1,14 @@
-import { PrismaClient, SocialPost } from '@prisma/client';
+import { SocialPost } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import { LinkedInAdapter } from '../../social/adapters/linkedin.adapter';
 import { TikTokAdapter, isTikTokPublishingEnabled } from '../../social/adapters/tiktok.adapter';
-import { InstagramPublishingService } from './instagramPublishing.service';
 import { generateAuthoritativeSignature } from '../../../utils/approvalSignature';
 import { isLinkedInPublishingEnabled } from '../../social/config/linkedin.config';
 import { inboxService } from '../../automation/notifications/inbox.service';
+import { crmHealthService } from '../../automation/monitoring/crmHealth.service';
+import { isContentMediaUrl } from '../../../services/supabaseStorageService';
 
-export const contentPrisma = new PrismaClient();
+export const contentPrisma = prisma;
 
 export interface CreatePostDto {
   workspace?: string;
@@ -31,89 +33,92 @@ export interface PostFilterDto {
   limit?: number;
 }
 
-const LEGACY_SEED_POST_IDS = ['post-101', 'post-102', 'post-103', 'post-104', 'post-105'];
-const LEGACY_SEED_AUDIT_IDS = ['audit-901', 'audit-902'];
+/**
+ * After these a post has left Content Studio and is never edited, resubmitted or sent again. SIMULATED: TikTok test
+ * mode (`TIKTOK_LIVE_POST` off), nothing was sent. SENT_TO_INBOX: a TikTok draft upload, finished in the TikTok app.
+ */
+const SENT_STATUSES = ['PUBLISHED', 'SIMULATED', 'SENT_TO_INBOX'];
 
-function createHttpError(message: string, statusCode: number): Error & { statusCode: number } {
-  const err = new Error(message) as Error & { statusCode: number };
+/** Publishing older than this never finished (the process died or hung): the scheduler releases the lock. */
+export const STALE_PUBLISHING_LOCK_MS = 15 * 60 * 1000;
+
+function createHttpError(message: string, statusCode: number, code?: string): Error & { statusCode: number; code?: string } {
+  const err = new Error(message) as Error & { statusCode: number; code?: string };
   err.statusCode = statusCode;
+  if (code) err.code = code;
   return err;
+}
+
+/** A conditional update matched no row (Prisma P2025): the post changed meanwhile, e.g. it is being published. */
+function changedMeanwhile(err: any): never {
+  if (err?.code === 'P2025') {
+    throw createHttpError('The post changed meanwhile. Reload it and try again.', 409);
+  }
+  throw err;
+}
+
+/**
+ * Whether Content Studio may post to `platform` right now: that platform's own env switch is on and the CRM's global
+ * dry run (`dryRunGlobal`) is off. When the flags can't be read it throws a 503 PUBLISHING_STATE_UNKNOWN instead of
+ * answering "off", so a slow read can't make the scheduler expire due posts or tag an approval as given while off.
+ */
+export async function isPublishingLive(platform?: string | null): Promise<boolean> {
+  const p = (platform || '').toUpperCase();
+  const switchOn =
+    p === 'LINKEDIN' ? isLinkedInPublishingEnabled() : p === 'TIKTOK' ? isTikTokPublishingEnabled() : false;
+  if (!switchOn) return false;
+  let flags;
+  try {
+    flags = await crmHealthService.getPublishingFlagsStrict();
+  } catch {
+    throw createHttpError('Could not read the publishing settings. Please try again.', 503, 'PUBLISHING_STATE_UNKNOWN');
+  }
+  return !flags.dryRunGlobal;
+}
+
+/** Approved while publishing to its platform was off (a test-era approval): it is never published without a new one. */
+export function approvedWhilePublishingOff(post: Pick<SocialPost, 'metadata'>): boolean {
+  const meta =
+    post.metadata && typeof post.metadata === 'object' && !Array.isArray(post.metadata)
+      ? (post.metadata as Record<string, any>)
+      : {};
+  return Boolean(meta.approvedWhilePublishingDisabled);
+}
+
+/**
+ * The server reads an image or video at publish time and sends it to the platform, so only Content Studio's own
+ * uploads are accepted; a link card is only passed on, so it just has to be an http(s) link.
+ */
+function assertSafeMediaUrl(mediaUrl: string | null | undefined, mediaType: string): void {
+  if (!mediaUrl || !mediaUrl.trim()) return;
+  if (mediaType === 'image' || mediaType === 'video') {
+    if (!isContentMediaUrl(mediaUrl)) {
+      throw createHttpError(
+        'Images and videos must be uploaded through Content Studio; other media links are not accepted.',
+        400
+      );
+    }
+    return;
+  }
+  let protocol = '';
+  try {
+    protocol = new URL(mediaUrl.trim()).protocol;
+  } catch {
+    // not a URL
+  }
+  if (protocol !== 'http:' && protocol !== 'https:') {
+    throw createHttpError('A link must be a full web address starting with https://.', 400);
+  }
 }
 
 export class ContentService {
   private linkedin = new LinkedInAdapter();
   private tiktok = new TikTokAdapter();
-  private instagramPublishing = new InstagramPublishingService();
-  private static legacyPurged = false;
-
-  public static resetLegacyPurgeState(): void {
-    ContentService.legacyPurged = false;
-  }
-
-  constructor() {
-    this.purgeLegacySeedData().catch(() => {
-      // Ignore if DB is offline during boot
-    });
-  }
-
-  /**
-   * One-time removal of any previously seeded fake posts (post-101..105) and audit logs (audit-901..902)
-   * so fake published metrics (post-101) or past-dated scheduled posts (post-103) never remain in the DB.
-   */
-  public async purgeLegacySeedData(): Promise<void> {
-    if (ContentService.legacyPurged) return;
-    ContentService.legacyPurged = true;
-    try {
-      await contentPrisma.socialPost.deleteMany({
-        where: { id: { in: LEGACY_SEED_POST_IDS } },
-      });
-      await contentPrisma.socialAuditLog.deleteMany({
-        where: { id: { in: LEGACY_SEED_AUDIT_IDS } },
-      });
-
-      // Item 4f / Item 6: Migrate legacy posts saved before 0d3d43e (created before Nov 4, 2026) that defaulted to mediaType="image"
-      const legacyPosts = await contentPrisma.socialPost.findMany({
-        where: {
-          mediaType: 'image',
-          mediaUrl: { not: null },
-          createdAt: { lt: new Date('2026-11-04T00:00:00.000Z') },
-        },
-      });
-
-      for (const p of legacyPosts) {
-        if (p.mediaUrl) {
-          const cleanUrl = p.mediaUrl.trim().toLowerCase().split('?')[0];
-          const isDirectMedia = /\.(jpg|jpeg|png|gif|webp|svg|mp4|mov|webm)$/i.test(cleanUrl);
-          if (!isDirectMedia && (p.mediaUrl.startsWith('http://') || p.mediaUrl.startsWith('https://'))) {
-            await contentPrisma.socialPost.update({
-              where: { id: p.id },
-              data: { mediaType: 'article' },
-            });
-          }
-        }
-      }
-
-      // Migrate existing TikTok posts previously saved under leaders_performance to lionel_eersteling
-      await contentPrisma.socialPost.updateMany({
-        where: {
-          platform: 'TIKTOK',
-          workspace: 'leaders_performance',
-        },
-        data: {
-          workspace: 'lionel_eersteling',
-        },
-      });
-    } catch {
-      // Ignore if DB is unreachable
-    }
-  }
 
   /**
    * Lists posts matching multi-platform filtering criteria directly from the database (no seed or memory fallback).
    */
   public async listPosts(filter: PostFilterDto) {
-    await this.purgeLegacySeedData();
-
     const where: any = {};
     if (filter.workspace) {
       if (Array.isArray(filter.workspace)) {
@@ -158,6 +163,9 @@ export class ContentService {
       publishedCount,
       rejectedCount,
       failedCount,
+      publishingCount,
+      simulatedCount,
+      sentToInboxCount,
     ] = await Promise.all([
       contentPrisma.socialPost.count({ where }),
       contentPrisma.socialPost.findMany({
@@ -174,6 +182,9 @@ export class ContentService {
       contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'PUBLISHED' } }),
       contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'REJECTED' } }),
       contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'FAILED' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'PUBLISHING' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'SIMULATED' } }),
+      contentPrisma.socialPost.count({ where: { ...countsWhere, status: 'SENT_TO_INBOX' } }),
     ]);
 
     const counts = {
@@ -188,13 +199,19 @@ export class ContentService {
       published: publishedCount,
       rejected: rejectedCount,
       failed: failedCount,
-      attention: failedCount,
+      publishing: publishingCount,
+      simulated: simulatedCount,
+      sentToInbox: sentToInboxCount,
+      attention: failedCount + publishingCount,
       byStatus: {
         DRAFT: draftCount,
         PENDING_REVIEW: pendingCount,
         APPROVED: approvedCount,
         SCHEDULED: scheduledCount,
+        PUBLISHING: publishingCount,
         PUBLISHED: publishedCount,
+        SIMULATED: simulatedCount,
+        SENT_TO_INBOX: sentToInboxCount,
         REJECTED: rejectedCount,
         FAILED: failedCount,
       },
@@ -265,6 +282,7 @@ export class ContentService {
     const status = dto.requireApproval ? 'PENDING_REVIEW' : 'DRAFT';
     const scheduledFor = dto.scheduledFor ? new Date(dto.scheduledFor) : null;
     const resolvedMediaType = this.resolveMediaType(dto.mediaType, dto.mediaUrl);
+    assertSafeMediaUrl(dto.mediaUrl, resolvedMediaType);
 
     const post = await contentPrisma.socialPost.create({
       data: {
@@ -288,6 +306,7 @@ export class ContentService {
       entity: `ContentPost #${post.id}`,
       details: `Created ${post.platform} post "${post.title}" with status ${status}.`,
       ipAddress,
+      workspace: post.workspace,
     });
 
     return post;
@@ -310,12 +329,24 @@ export class ContentService {
     if (existing.status === 'PUBLISHED') {
       throw createHttpError('Cannot edit a post that has already been published.', 400);
     }
+    if (existing.status === 'PUBLISHING') {
+      throw createHttpError('Post is being published right now and cannot be edited.', 409);
+    }
+    if (SENT_STATUSES.includes(existing.status)) {
+      throw createHttpError(`Cannot edit a post in "${existing.status}" status.`, 400);
+    }
 
     let resolvedMediaType: string | undefined = undefined;
     if (updates.mediaType !== undefined) {
       resolvedMediaType = this.resolveMediaType(updates.mediaType, updates.mediaUrl ?? existing.mediaUrl ?? undefined);
     } else if (updates.mediaUrl !== undefined) {
       resolvedMediaType = this.resolveMediaType(undefined, updates.mediaUrl);
+    }
+    // Only a changed media link or type is checked, so posts saved before the check can still be edited.
+    const nextMediaUrl = updates.mediaUrl !== undefined ? updates.mediaUrl : existing.mediaUrl;
+    const nextMediaType = resolvedMediaType ?? existing.mediaType;
+    if (nextMediaUrl !== existing.mediaUrl || nextMediaType !== existing.mediaType) {
+      assertSafeMediaUrl(nextMediaUrl, nextMediaType || 'article');
     }
 
     const wasApprovedOrScheduled =
@@ -324,7 +355,7 @@ export class ContentService {
       Boolean(existing.approvalSignature);
 
     const post = await contentPrisma.socialPost.update({
-      where: { id },
+      where: { id, status: existing.status },
       data: {
         ...(updates.title !== undefined ? { title: updates.title } : {}),
         ...(updates.hook !== undefined ? { hook: updates.hook } : {}),
@@ -345,7 +376,7 @@ export class ContentService {
           }
           : {}),
       },
-    });
+    }).catch(changedMeanwhile);
 
     await this.logAudit({
       actor: actor || 'Unknown user',
@@ -355,6 +386,7 @@ export class ContentService {
         ? `Updated approved/scheduled post "${post.title}". Approval cleared and status reset to PENDING_REVIEW.`
         : `Updated fields on post "${post.title}".`,
       ipAddress,
+      workspace: post.workspace,
     });
 
     return post;
@@ -371,6 +403,10 @@ export class ContentService {
     user?: any
   ): Promise<{ success: boolean }> {
     const post = await this.getPostById(id);
+
+    if (post.status === 'PUBLISHING') {
+      throw createHttpError('Post is being published right now and cannot be deleted.', 409);
+    }
 
     // 1. Role is mandatory; deny when role is missing or invalid
     if (!userRole) {
@@ -401,15 +437,19 @@ export class ContentService {
         throw createHttpError('Forbidden: Users may only delete their own drafts.', 403);
       }
     } else if (['super_admin', 'admin', 'manager'].includes(userRole)) {
-      // 3. Managers and above may delete any post, except published posts
+      // 3. Managers and above may delete any post, except posts already on the platform (published, or sent to the
+      // TikTok inbox)
       if (post.status === 'PUBLISHED') {
         throw createHttpError('Cannot delete an already published post.', 400);
+      }
+      if (post.status === 'SENT_TO_INBOX') {
+        throw createHttpError('Cannot delete a post already sent to the TikTok inbox.', 400);
       }
     } else {
       throw createHttpError('Forbidden: Insufficient permissions to delete posts.', 403);
     }
 
-    await contentPrisma.socialPost.delete({ where: { id } });
+    await contentPrisma.socialPost.delete({ where: { id, status: post.status } }).catch(changedMeanwhile);
 
     await this.logAudit({
       actor: actor || 'Unknown user',
@@ -417,6 +457,7 @@ export class ContentService {
       entity: `ContentPost #${id}`,
       details: `Deleted post "${post.title}".`,
       ipAddress,
+      workspace: post.workspace,
     });
 
     return { success: true };
@@ -431,15 +472,25 @@ export class ContentService {
     if (post.status === 'PUBLISHED') {
       throw createHttpError('Post is already published.', 400);
     }
+    if (post.status === 'PUBLISHING') {
+      throw createHttpError('Post is being published right now.', 409);
+    }
+    if (SENT_STATUSES.includes(post.status)) {
+      throw createHttpError(`Cannot resubmit a post in "${post.status}" status.`, 400);
+    }
 
+    // A resubmitted post loses its old approval: it is approved again from review.
     const updated = await contentPrisma.socialPost.update({
-      where: { id },
+      where: { id, status: post.status },
       data: {
         status: 'PENDING_REVIEW',
         rejectionReason: null,
         rejectedAt: null,
+        approvalSignature: null,
+        approvedBy: null,
+        approvedAt: null,
       },
-    });
+    }).catch(changedMeanwhile);
 
     await this.logAudit({
       actor: actor || post.author || 'Unknown user',
@@ -447,6 +498,7 @@ export class ContentService {
       entity: `ContentPost #${post.id}`,
       details: `Submitted post "${post.title}" for Mr. Lionel's executive sign-off.`,
       ipAddress,
+      workspace: post.workspace,
     });
 
     // CRM in-app notification feed
@@ -456,9 +508,10 @@ export class ContentService {
       title: 'Post Waiting for Review',
       message: `${post.platform} · "${post.title}" submitted for review by ${post.author || 'Editor'}`,
       link: '/approvals',
-      workspace: null,
+      workspace: post.workspace,
       entityId: post.id,
-      dedupeKey: `REVIEW_REQUEST:${post.id}:${Date.now()}`,
+      // One per review round: a SocialPost has no revision, so the version (updatedAt) this submit wrote stands in
+      dedupeKey: `REVIEW_REQUEST:${post.id}:${updated.status}:v${updated.updatedAt.getTime()}`,
       roles: ['Approver'],
     }).catch((err) => console.warn('[ContentService] Inbox notify warning:', err?.message));
 
@@ -468,13 +521,13 @@ export class ContentService {
   /**
    * Mr. Lionel Executive Approval Gate
    * Workflow rules:
-   * - Must be in PENDING_REVIEW status (Item 6a).
-   * - While LINKEDIN_PUBLISHING_ENABLED is false, approve NEVER publishes to LinkedIn (Item 1);
-   *   it only marks the post SCHEDULED and tags metadata.approvedWhilePublishingDisabled = true (Item 4).
+   * - Must be in PENDING_REVIEW status (Item 6a), and still the version the approver saw (`expectedUpdatedAt`).
+   * - While publishing to the post's platform is off (its switch, or the global dry run), approve NEVER publishes
+   *   (Item 1); it only marks the post SCHEDULED and tags metadata.approvedWhilePublishingDisabled = true (Item 4).
    */
   public async approvePost(
     id: string,
-    approvalData: { signature?: string; approvedBy?: string },
+    approvalData: { signature?: string; approvedBy?: string; expectedUpdatedAt?: string },
     ipAddress?: string,
     actorName?: string
   ): Promise<SocialPost> {
@@ -485,6 +538,17 @@ export class ContentService {
         `Cannot approve post in "${post.status}" status. Only posts in "PENDING_REVIEW" status can be approved.`,
         400
       );
+    }
+
+    // The approver approves the version they saw: the CRM sends the post's `updatedAt` as it showed it.
+    if (approvalData.expectedUpdatedAt !== undefined && approvalData.expectedUpdatedAt !== null) {
+      const seen = new Date(approvalData.expectedUpdatedAt).getTime();
+      if (Number.isNaN(seen)) {
+        throw createHttpError('expectedUpdatedAt must be the post\'s updatedAt timestamp.', 400);
+      }
+      if (seen !== post.updatedAt.getTime()) {
+        throw createHttpError('The post was changed after you opened it. Reload it and review the new version.', 409);
+      }
     }
 
     // Item 4e: Authoritative digital signature is always generated on the server; client-supplied signatures are ignored
@@ -498,15 +562,11 @@ export class ContentService {
     });
     const approvedBy = approvalData.approvedBy || 'Approver';
     const approvedAt = new Date();
-    const publishingEnabled = isLinkedInPublishingEnabled();
+    const publishingEnabled = await isPublishingLive(post.platform);
 
     const isImmediate = !post.scheduledFor || new Date(post.scheduledFor).getTime() <= Date.now();
-    let newStatus = 'SCHEDULED';
-    let publishedAt: Date | undefined = undefined;
-    let platformPostId: string | null | undefined = undefined;
-    let platformPostUrl: string | null | undefined = undefined;
-    let rejectionReason: string | null = null;
-    let scheduledFor = post.scheduledFor;
+    // Only a due LinkedIn post goes out on approval, and only while LinkedIn publishing is live
+    const publishOnApproval = publishingEnabled && post.platform === 'LINKEDIN' && isImmediate;
 
     const existingMetadata =
       post.metadata && typeof post.metadata === 'object' && !Array.isArray(post.metadata)
@@ -519,48 +579,51 @@ export class ContentService {
       approvedAtIso: approvedAt.toISOString(),
     };
 
-    // Only attempt immediate live dispatch when LINKEDIN_PUBLISHING_ENABLED is explicitly true
-    if (publishingEnabled && post.platform === 'LINKEDIN' && isImmediate) {
-      try {
-        const dispatchRes = await this.dispatchToLinkedIn(post);
-        newStatus = 'PUBLISHED';
-        publishedAt = new Date();
-        platformPostId = dispatchRes.postUrn;
-        platformPostUrl = dispatchRes.postUrl;
-      } catch (err: any) {
-        console.warn(`[ContentService] Immediate LinkedIn dispatch failed: ${err?.message}`);
-        // Item 4h: If immediate publish fails, mark as FAILED so it doesn't get stuck in SCHEDULED with scheduledFor null
-        newStatus = 'FAILED';
-        rejectionReason = `Immediate LinkedIn dispatch failed: ${err?.message || 'Platform error'}`;
-      }
-    } else if (!scheduledFor) {
-      // Ensure scheduledFor is populated if post was approved without a specific time, allowing scheduler pickup
-      scheduledFor = approvedAt;
-    }
-
-    const updated = await contentPrisma.socialPost.update({
-      where: { id },
+    // Approve atomically, and only the version read above. A post that goes out now is locked as PUBLISHING first,
+    // like Publish now, so a second click finds it taken and nothing is posted twice.
+    const claimed = await contentPrisma.socialPost.updateMany({
+      where: { id, status: 'PENDING_REVIEW', updatedAt: post.updatedAt },
       data: {
-        status: newStatus,
+        status: publishOnApproval ? 'PUBLISHING' : 'SCHEDULED',
+        updatedAt: approvedAt, // a PUBLISHING lock's age counts from here
         approvalSignature: signature,
         approvedBy,
         approvedAt,
-        scheduledFor,
-        rejectionReason,
+        // A post approved without a time gets one, so the scheduler picks it up
+        scheduledFor: publishOnApproval ? post.scheduledFor : post.scheduledFor ?? approvedAt,
+        rejectionReason: null,
         rejectedAt: null,
         metadata: updatedMetadata,
-        ...(publishedAt ? { publishedAt } : {}),
-        ...(platformPostId !== undefined ? { platformPostId } : {}),
-        ...(platformPostUrl !== undefined ? { platformPostUrl } : {}),
       },
     });
+    if (claimed.count === 0) {
+      throw createHttpError('The post was changed, approved or rejected meanwhile. Reload it and try again.', 409);
+    }
+
+    let updated: SocialPost;
+    if (publishOnApproval) {
+      try {
+        updated = await this.sendLockedPost(
+          { ...post, approvalSignature: signature, approvedBy, approvedAt },
+          ipAddress,
+          actorName || approvedBy
+        );
+      } catch (err: any) {
+        // Item 4h: the post is FAILED now (sendLockedPost recorded why); the approval itself stands
+        console.warn(`[ContentService] Immediate LinkedIn dispatch failed: ${err?.message}`);
+        updated = await this.getPostById(id);
+      }
+    } else {
+      updated = await this.getPostById(id);
+    }
 
     await this.logAudit({
       actor: actorName || approvedBy,
       action: 'CRYPTOGRAPHIC_APPROVAL_GRANTED',
       entity: `ContentPost #${post.id}`,
-      details: `Generated digital token ${signature}. Status transitioned to ${newStatus} (publishingEnabled=${publishingEnabled}).`,
+      details: `Generated digital token ${signature}. Status transitioned to ${updated.status} (publishingEnabled=${publishingEnabled}).`,
       ipAddress,
+      workspace: post.workspace,
     });
 
     // CRM in-app notification feed
@@ -570,9 +633,9 @@ export class ContentService {
       title: 'Post Approved',
       message: `${post.platform} · "${post.title}" was approved by ${actorName || approvedBy}`,
       link: '/content',
-      workspace: null,
+      workspace: post.workspace,
       entityId: post.id,
-      dedupeKey: `POST_APPROVED:${post.id}:${Date.now()}`,
+      dedupeKey: `POST_APPROVED:${post.id}:APPROVED:v${approvedAt.getTime()}`,
       roles: ['Marketing'],
       recipients: post.author ? [post.author] : undefined,
     }).catch((err) => console.warn('[ContentService] Inbox notify warning:', err?.message));
@@ -586,8 +649,16 @@ export class ContentService {
   public async rejectPost(id: string, reason: string, ipAddress?: string, actor?: string): Promise<SocialPost> {
     const post = await this.getPostById(id);
 
-    const updated = await contentPrisma.socialPost.update({
-      where: { id },
+    if (post.status !== 'PENDING_REVIEW') {
+      throw createHttpError(
+        `Cannot reject post in "${post.status}" status. Only posts in "PENDING_REVIEW" status can be rejected.`,
+        400
+      );
+    }
+
+    // Only while still in review: an approve in the meantime wins
+    const claimed = await contentPrisma.socialPost.updateMany({
+      where: { id, status: 'PENDING_REVIEW' },
       data: {
         status: 'REJECTED',
         rejectionReason: reason,
@@ -597,6 +668,10 @@ export class ContentService {
         approvedAt: null,
       },
     });
+    if (claimed.count === 0) {
+      throw createHttpError('The post was approved or changed meanwhile. Reload it and try again.', 409);
+    }
+    const updated = await this.getPostById(id);
 
     await this.logAudit({
       actor: actor || 'Approver',
@@ -604,6 +679,7 @@ export class ContentService {
       entity: `ContentPost #${post.id}`,
       details: `Revisions requested: "${reason}".`,
       ipAddress,
+      workspace: post.workspace,
     });
 
     // CRM in-app notification feed
@@ -613,9 +689,9 @@ export class ContentService {
       title: 'Changes Requested on Post',
       message: `${post.platform} · "${post.title}": ${reason}`,
       link: '/content',
-      workspace: null,
+      workspace: post.workspace,
       entityId: post.id,
-      dedupeKey: `CHANGES_REQUESTED:${post.id}:${Date.now()}`,
+      dedupeKey: `CHANGES_REQUESTED:${post.id}:${updated.status}:v${updated.updatedAt.getTime()}`,
       roles: ['Marketing'],
       recipients: post.author ? [post.author] : undefined,
     }).catch((err) => console.warn('[ContentService] Inbox notify warning:', err?.message));
@@ -626,8 +702,9 @@ export class ContentService {
   /**
    * Forces immediate live broadcast to LinkedIn
    * Workflow rules:
-   * - Returns 403 while LINKEDIN_PUBLISHING_ENABLED is false (Item 1).
-   * - Never signs off by itself when a post has no approval (Item 6b).
+   * - Returns 403 while publishing to the post's platform is off (its switch, or the global dry run) (Item 1).
+   * - Never signs off by itself when a post has no approval (Item 6b), nor uses an approval given while publishing
+   *   was off, nor one whose content changed since.
    * - Never marks YouTube/TikTok/unimplemented platforms as PUBLISHED without posting them (Item 6d).
    */
   public async publishPostNow(id: string, ipAddress?: string, actor?: string): Promise<SocialPost> {
@@ -653,14 +730,53 @@ export class ContentService {
       );
     }
 
-    // Issue 8 fix: Atomic lock to prevent race condition / double posting
+    if (approvedWhilePublishingOff(post)) {
+      throw createHttpError(
+        'This post was approved while publishing was off. Submit it for review and approve it again before publishing.',
+        400
+      );
+    }
+
+    const expectedSignature = generateAuthoritativeSignature({
+      id: post.id,
+      title: post.title,
+      hook: post.hook,
+      body: post.body,
+      platform: post.platform,
+      mediaUrl: post.mediaUrl,
+    });
+    if (post.approvalSignature !== expectedSignature) {
+      throw createHttpError(
+        'The post changed after it was approved. Submit it for review and approve it again.',
+        409
+      );
+    }
+
+    if (post.platform !== 'LINKEDIN' && post.platform !== 'TIKTOK') {
+      throw createHttpError(
+        `Live publishing is not supported for platform "${post.platform}". Only approved LINKEDIN and TIKTOK posts can be published via this endpoint.`,
+        400
+      );
+    }
+
+    if (!(await isPublishingLive(post.platform))) {
+      throw createHttpError(
+        `${post.platform} publishing is currently off (its publishing switch, or the CRM's global dry run). Nothing was sent.`,
+        403,
+        'PUBLISHING_OFF'
+      );
+    }
+
+    // Issue 8 fix: Atomic lock to prevent race condition / double posting (and only on the version checked above)
     const lockResult = await contentPrisma.socialPost.updateMany({
       where: {
         id,
         status: { in: ['SCHEDULED', 'APPROVED'] },
+        updatedAt: post.updatedAt,
       },
       data: {
         status: 'PUBLISHING',
+        updatedAt: new Date(), // the lock's age counts from here (stale locks are released after a while)
       },
     });
 
@@ -671,61 +787,70 @@ export class ContentService {
       );
     }
 
-    let dispatch: { postUrn?: string | null; postUrl?: string | null } = {};
+    return this.sendLockedPost(post, ipAddress, actor);
+  }
 
+  /**
+   * Sends a post this process has locked as PUBLISHING and records the outcome. A failed post never goes back in the
+   * queue: the platform may have received it anyway (a timeout), so it becomes FAILED and goes back through review.
+   */
+  private async sendLockedPost(post: SocialPost, ipAddress?: string, actor?: string): Promise<SocialPost> {
+    let dispatch: { postUrn?: string | null; postUrl?: string | null; status?: string } | null = null;
+    let sent: Record<string, any> = {};
     try {
-      if (post.platform === 'LINKEDIN') {
-        if (!isLinkedInPublishingEnabled()) {
-          throw createHttpError(
-            'LinkedIn publishing is currently disabled (LINKEDIN_PUBLISHING_ENABLED=false). No posts may be sent until the owner enables publishing.',
-            403
-          );
-        }
-        dispatch = await this.dispatchToLinkedIn(post);
-      } else if (post.platform === 'TIKTOK') {
-        if (!isTikTokPublishingEnabled()) {
-          throw createHttpError(
-            'TikTok publishing is currently disabled (TIKTOK_PUBLISHING_ENABLED=false). No posts may be sent until the owner enables publishing.',
-            403
-          );
-        }
-        dispatch = await this.dispatchToTikTok(post);
-      } else {
-        throw createHttpError(
-          `Live publishing is not supported for platform "${post.platform}". Only approved LINKEDIN and TIKTOK posts can be published via this endpoint.`,
-          400
-        );
-      }
+      dispatch = post.platform === 'TIKTOK' ? await this.dispatchToTikTok(post) : await this.dispatchToLinkedIn(post);
+      const status = dispatch.status || 'PUBLISHED';
+      sent = {
+        status,
+        ...(status === 'PUBLISHED' ? { publishedAt: new Date() } : {}),
+        platformPostId: dispatch.postUrn ?? null,
+        platformPostUrl: dispatch.postUrl ?? null,
+        rejectionReason: null,
+      };
 
-      const updated = await contentPrisma.socialPost.update({
-        where: { id },
-        data: {
-          status: 'PUBLISHED',
-          publishedAt: new Date(),
-          platformPostId: dispatch.postUrn,
-          platformPostUrl: dispatch.postUrl,
-        },
-      });
+      const updated = await contentPrisma.socialPost.update({ where: { id: post.id }, data: sent });
 
+      const outcome =
+        status === 'SIMULATED'
+          ? {
+              action: `${post.platform}_PUBLISH_SIMULATED`,
+              details: `Test mode (TIKTOK_LIVE_POST is off): nothing was sent to ${post.platform}.`,
+            }
+          : status === 'SENT_TO_INBOX'
+            ? {
+                action: `${post.platform}_SENT_TO_INBOX`,
+                details: `Sent to the ${post.platform} inbox as a draft (publish id ${dispatch.postUrn || 'none'}); finish posting it in the app.`,
+              }
+            : {
+                action: `${post.platform}_BROADCAST_DISPATCHED`,
+                details: `Live post broadcast to ${post.platform} feed. URN: ${dispatch.postUrn || 'none'}`,
+              };
       await this.logAudit({
-        actor: actor || post.approvedBy || 'System Publisher',
-        action: `${post.platform}_BROADCAST_DISPATCHED`,
+        actor: actor || 'System Publisher',
+        action: outcome.action,
         entity: `ContentPost #${post.id}`,
-        details: `Live post broadcast to ${post.platform} feed. URN: ${dispatch.postUrn || 'none'}`,
+        details: outcome.details,
         ipAddress,
         metadata: { postUrl: dispatch.postUrl },
+        workspace: post.workspace,
       });
 
       return updated;
     } catch (dispatchErr: any) {
-      // Revert lock on failure so post can be retried or inspected
-      await contentPrisma.socialPost.update({
-        where: { id },
-        data: {
-          status: 'SCHEDULED',
-          rejectionReason: `Dispatch failed: ${dispatchErr?.message || 'Upstream error'}`,
-        },
-      }).catch(() => {});
+      if (dispatch) {
+        // The platform has the post and only saving that failed: try once more, never FAILED (a second post)
+        await contentPrisma.socialPost.update({ where: { id: post.id }, data: sent }).catch(() => {});
+      } else {
+        await contentPrisma.socialPost
+          .update({
+            where: { id: post.id },
+            data: {
+              status: 'FAILED',
+              rejectionReason: `Publishing failed: ${dispatchErr?.message || 'Upstream error'}. It may still have reached ${post.platform}: check there before resubmitting.`,
+            },
+          })
+          .catch(() => {});
+      }
       throw dispatchErr;
     }
   }
@@ -734,17 +859,14 @@ export class ContentService {
    * Internal helper to dispatch content to TikTok Content Posting API.
    * SAFETY GUARD: Simulates the publish flow unless TIKTOK_LIVE_POST=true is explicitly set,
    * guaranteeing no real video is ever posted to TikTok while testing or demo recording.
+   * The result's `status` is what the post becomes: SIMULATED (test mode), SENT_TO_INBOX (a draft) or PUBLISHED.
    */
-  private async dispatchToTikTok(post: SocialPost) {
+  private async dispatchToTikTok(post: SocialPost): Promise<{ postUrn: string | null; postUrl: string | null; status: string }> {
     const isLivePost = process.env.TIKTOK_LIVE_POST === 'true';
 
     if (!isLivePost) {
       console.log(`[ContentService] Safety Guard active: Simulating TikTok publish for post ${post.id}. No live post will be made.`);
-      const mockId = `tt_sim_${Date.now()}`;
-      return {
-        postUrn: mockId,
-        postUrl: `https://www.tiktok.com/@${process.env.TIKTOK_USERNAME || 'lioneleersteling'}/video/${mockId}`,
-      };
+      return { postUrn: null, postUrl: null, status: 'SIMULATED' };
     }
 
     const conn = await this.tiktok.getActiveConnection();
@@ -775,15 +897,12 @@ export class ContentService {
       mode: isDirect ? 'DIRECT' : 'DRAFT',
     });
 
+    // publish_id names the upload, not a video, so it is no video link; a draft waits in the TikTok app's inbox
+    if (result.mode === 'DRAFT') {
+      return { postUrn: result.publishId, postUrl: null, status: 'SENT_TO_INBOX' };
+    }
     const username = conn.accountName?.replace(/^@/, '') || process.env.TIKTOK_USERNAME || 'user';
-    const postUrl = result.publishId
-      ? `https://www.tiktok.com/@${username}/video/${result.publishId}`
-      : `https://www.tiktok.com/@${username}`;
-
-    return {
-      postUrn: result.publishId || `tiktok:${Date.now()}`,
-      postUrl,
-    };
+    return { postUrn: result.publishId, postUrl: `https://www.tiktok.com/@${username}`, status: 'PUBLISHED' };
   }
 
   /**
@@ -812,7 +931,6 @@ export class ContentService {
    * Retrieves pending posts for the Approval Desk
    */
   public async getApprovalDeskPosts(workspace?: string | string[]) {
-    await this.purgeLegacySeedData();
     const where: any = { status: 'PENDING_REVIEW' };
     if (Array.isArray(workspace)) {
       where.workspace = { in: workspace };
@@ -829,14 +947,13 @@ export class ContentService {
    * Returns approval queue analytics
    */
   public async getApprovalStats(workspace?: string | string[]) {
-    await this.purgeLegacySeedData();
     const baseWhere: any = {};
     if (Array.isArray(workspace)) {
       baseWhere.workspace = { in: workspace };
     } else if (workspace) {
       baseWhere.workspace = workspace;
     }
-    const [pending, scheduled, approved, published, rejected, draft, failed, total] = await Promise.all([
+    const [pending, scheduled, approved, published, rejected, draft, failed, total, publishing, simulated, sentToInbox] = await Promise.all([
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'PENDING_REVIEW' } }),
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'SCHEDULED' } }),
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'APPROVED' } }),
@@ -845,6 +962,9 @@ export class ContentService {
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'DRAFT' } }),
       contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'FAILED' } }),
       contentPrisma.socialPost.count({ where: baseWhere }),
+      contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'PUBLISHING' } }),
+      contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'SIMULATED' } }),
+      contentPrisma.socialPost.count({ where: { ...baseWhere, status: 'SENT_TO_INBOX' } }),
     ]);
 
     return {
@@ -855,6 +975,9 @@ export class ContentService {
       rejected,
       draft,
       failed,
+      publishing,
+      simulated,
+      sentToInbox,
       total,
       counts: {
         pendingReview: pending,
@@ -864,12 +987,18 @@ export class ContentService {
         rejected,
         draft,
         failed,
+        publishing,
+        simulated,
+        sentToInbox,
         total,
         byStatus: {
           PENDING_REVIEW: pending,
           SCHEDULED: scheduled,
           APPROVED: approved,
+          PUBLISHING: publishing,
           PUBLISHED: published,
+          SIMULATED: simulated,
+          SENT_TO_INBOX: sentToInbox,
           REJECTED: rejected,
           DRAFT: draft,
           FAILED: failed,
@@ -879,15 +1008,22 @@ export class ContentService {
   }
 
   /**
-   * Retrieves governance audit logs with pagination support
+   * Retrieves governance audit logs with pagination support.
+   * `workspaces`: only entries recorded for one of these brands; omitted, every entry.
    */
-  public async getAuditLogs(limit = 50, page = 1, cursor?: string) {
-    await this.purgeLegacySeedData();
+  public async getAuditLogs(limit = 50, page = 1, cursor?: string, workspaces?: string[]) {
     const take = Math.min(1000, Math.max(1, limit));
-    const skip = cursor ? 1 : Math.max(0, (page - 1) * take);
+    if (workspaces && workspaces.length === 0) {
+      return { items: [], total: 0, page, limit: take, totalPages: 0, hasMore: false };
+    }
+    const where: any = workspaces
+      ? { OR: workspaces.map((w) => ({ metadata: { path: ['workspace'], equals: w } })) }
+      : {};
+    // One row more than the page: whether it exists says if another page follows
     const query: any = {
+      where,
       orderBy: { timestamp: 'desc' },
-      take,
+      take: take + 1,
     };
     if (cursor) {
       query.cursor = { id: cursor };
@@ -895,10 +1031,12 @@ export class ContentService {
     } else if (page > 1) {
       query.skip = (page - 1) * take;
     }
-    const [items, totalCount] = await Promise.all([
+    const [rows, totalCount] = await Promise.all([
       contentPrisma.socialAuditLog.findMany(query),
-      contentPrisma.socialAuditLog.count().catch(() => 0),
+      contentPrisma.socialAuditLog.count({ where }).catch(() => 0),
     ]);
+    const hasMore = rows.length > take;
+    const items = hasMore ? rows.slice(0, take) : rows;
     const total = Math.max(totalCount, items.length);
     return {
       items,
@@ -906,7 +1044,7 @@ export class ContentService {
       page,
       limit: take,
       totalPages: Math.ceil(total / take),
-      hasMore: (query.skip || 0) + items.length < total,
+      hasMore,
     };
   }
 
@@ -920,6 +1058,8 @@ export class ContentService {
     details: string;
     ipAddress?: string;
     metadata?: any;
+    /** The post's brand, kept in metadata so the Activity log can be filtered by brand. */
+    workspace?: string | null;
   }) {
     try {
       await contentPrisma.socialAuditLog.create({
@@ -929,7 +1069,9 @@ export class ContentService {
           entity: params.entity,
           details: params.details,
           ipAddress: params.ipAddress || null,
-          metadata: params.metadata || null,
+          metadata: params.workspace
+            ? { ...(params.metadata || {}), workspace: params.workspace }
+            : params.metadata || null,
         },
       });
     } catch (e: any) {

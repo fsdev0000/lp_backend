@@ -13,6 +13,7 @@ import {
   CmsTextPublishSchema,
   isSupportedCmsLocale,
 } from '../validation/cms.validation';
+import { isLiveProduction } from '../../../config/appEnv';
 
 export class CmsAdminController {
   /**
@@ -335,6 +336,16 @@ export class CmsAdminController {
    */
   public async publishTexts(req: Request, res: Response): Promise<void> {
     try {
+      // Every backend shares the database, so a publish anywhere changes the live website: production only.
+      if (!isLiveProduction()) {
+        res.status(403).json({
+          success: false,
+          code: 'PUBLISH_PRODUCTION_ONLY',
+          error: 'Website texts can only be published from the production backend. Drafts can be saved here.',
+        });
+        return;
+      }
+
       const locale =
         req.query.locale !== undefined
           ? String(req.query.locale)

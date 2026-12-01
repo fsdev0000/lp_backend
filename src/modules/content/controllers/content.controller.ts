@@ -4,7 +4,12 @@ import { ContentService } from '../services/content.service';
 import { uploadContentMedia } from '../../../services/supabaseStorageService';
 import { isLinkedInPublishingEnabled } from '../../social/config/linkedin.config';
 import { isTikTokPublishingEnabled } from '../../social/adapters/tiktok.adapter';
-import { checkCanApprovePostWorkspace, normalizeWorkspace } from '../../../middleware/crmRoleAuth';
+import {
+  ALL_WORKSPACES,
+  checkCanAccessPostWorkspace,
+  checkCanApprovePostWorkspace,
+  normalizeWorkspace,
+} from '../../../middleware/crmRoleAuth';
 import { workspaceForPlatform } from '../../automation/workspace';
 
 /** Who made the request, for the activity log: the signed-in CRM user, or the API key when nobody is signed in. */
@@ -64,8 +69,41 @@ function resolveContentWorkspaceFilter(
   };
 }
 
+/**
+ * The file's real type from its first bytes, never from its name or the browser's MIME type, so an SVG or HTML file
+ * can't be stored as an "image". JPEG, PNG, GIF and MP4 (an ISO media file: "ftyp" at byte 4).
+ */
+function sniffMedia(buf: Buffer): { mediaType: 'image' | 'video'; mimetype: string; ext: string } | null {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return { mediaType: 'image', mimetype: 'image/jpeg', ext: '.jpg' };
+  }
+  if (buf.length >= 8 && buf.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) {
+    return { mediaType: 'image', mimetype: 'image/png', ext: '.png' };
+  }
+  const gif = buf.subarray(0, 6).toString('latin1');
+  if (gif === 'GIF87a' || gif === 'GIF89a') {
+    return { mediaType: 'image', mimetype: 'image/gif', ext: '.gif' };
+  }
+  if (buf.length >= 12 && buf.subarray(4, 8).toString('latin1') === 'ftyp') {
+    return { mediaType: 'video', mimetype: 'video/mp4', ext: '.mp4' };
+  }
+  return null;
+}
+
 export class ContentController {
   private service = new ContentService();
+
+  /** Sends 401/403 and returns false unless the signed-in user may work on posts of the post's brand. */
+  private async checkPostAccess(req: Request, res: Response, id: string): Promise<boolean> {
+    const user = (req as any).crmUser || (req as any).user;
+    const existing = await this.service.getPostById(id);
+    const check = checkCanAccessPostWorkspace(user, existing.workspace);
+    if (!check.allowed) {
+      res.status(check.statusCode).json({ success: false, code: check.code, error: check.error });
+      return false;
+    }
+    return true;
+  }
 
   /**
    * Uploads image or video file for Content Studio posts.
@@ -83,16 +121,8 @@ export class ContentController {
         return;
       }
 
-      const ext = path.extname(file.originalname).toLowerCase();
-      const mimetype = (file.mimetype || '').toLowerCase();
-
-      const imageExtensions = ['.jpg', '.jpeg', '.png', '.gif'];
-      const imageMimeTypes = ['image/jpeg', 'image/jpg', 'image/png', 'image/gif'];
-
-      const isImage = imageExtensions.includes(ext) || imageMimeTypes.includes(mimetype);
-      const isVideo = ext === '.mp4' || mimetype === 'video/mp4';
-
-      if (!isImage && !isVideo) {
+      const sniffed = sniffMedia(file.buffer);
+      if (!sniffed) {
         res.status(400).json({
           success: false,
           error: 'Unsupported file type. Only JPG, PNG, GIF images and MP4 videos are accepted.',
@@ -100,7 +130,7 @@ export class ContentController {
         return;
       }
 
-      const mediaType: 'image' | 'video' = isVideo ? 'video' : 'image';
+      const mediaType = sniffed.mediaType;
 
       // LinkedIn size limits: max 10MB for images, max 200MB for video
       const MAX_IMAGE_SIZE = 10 * 1024 * 1024; // 10MB
@@ -122,7 +152,12 @@ export class ContentController {
         return;
       }
 
-      const uploadResult = await uploadContentMedia(file, mediaType);
+      // Stored under the real type's extension and content type, whatever the upload claimed
+      const baseName = path.basename(file.originalname, path.extname(file.originalname));
+      const uploadResult = await uploadContentMedia(
+        { ...file, originalname: `${baseName}${sniffed.ext}`, mimetype: sniffed.mimetype },
+        mediaType
+      );
 
       res.status(200).json({
         success: true,
@@ -261,6 +296,7 @@ export class ContentController {
   public updatePost = async (req: Request, res: Response): Promise<void> => {
     try {
       const id = String(req.params.id);
+      if (!(await this.checkPostAccess(req, res, id))) return;
       const post = await this.service.updatePost(id, req.body, req.ip, actorOf(req));
       res.status(200).json({ success: true, data: post });
     } catch (error: any) {
@@ -281,6 +317,7 @@ export class ContentController {
         });
         return;
       }
+      if (!(await this.checkPostAccess(req, res, id))) return;
       const result = await this.service.deletePost(id, req.ip, actorOf(req), user?.role, user);
       res.status(200).json(result);
     } catch (error: any) {
@@ -292,6 +329,7 @@ export class ContentController {
   public requestApproval = async (req: Request, res: Response): Promise<void> => {
     try {
       const id = String(req.params.id);
+      if (!(await this.checkPostAccess(req, res, id))) return;
       const post = await this.service.requestApproval(id, req.ip, actorOf(req));
       res.status(200).json({ success: true, message: 'Submitted for Mr. Lionel sign-off', data: post });
     } catch (error: any) {
@@ -321,7 +359,14 @@ export class ContentController {
       // Item 27: the approver is whoever is signed in, never a name sent in the request body.
       const approverEmail = user?.email || 'API key';
       const signature = req.body?.signature || `SIG_${Date.now()}`;
-      const post = await this.service.approvePost(id, { signature, approvedBy: approverEmail }, req.ip, actorOf(req));
+      // The post's `updatedAt` as the approver saw it; approving fails if the post changed since
+      const expectedUpdatedAt = req.body?.expectedUpdatedAt;
+      const post = await this.service.approvePost(
+        id,
+        { signature, approvedBy: approverEmail, expectedUpdatedAt },
+        req.ip,
+        actorOf(req)
+      );
       res.status(200).json({
         success: true,
         message: 'Post approved and queued for dispatch',
@@ -460,10 +505,28 @@ export class ContentController {
 
   public getAuditLogs = async (req: Request, res: Response): Promise<void> => {
     try {
+      const wsCheck = resolveContentWorkspaceFilter(req);
+      if (!wsCheck.allowed) {
+        res.status(wsCheck.statusCode || 403).json({
+          success: false,
+          code: wsCheck.code || 'FORBIDDEN_WORKSPACE',
+          error: wsCheck.error || 'Access denied to workspace.',
+        });
+        return;
+      }
+      const brands =
+        wsCheck.workspace === undefined
+          ? undefined
+          : Array.isArray(wsCheck.workspace)
+            ? wsCheck.workspace
+            : [wsCheck.workspace];
+      // Someone with every brand also sees the entries of no brand (connections, users, website texts)
+      const workspaces = brands && ALL_WORKSPACES.every((w) => brands.includes(w)) ? undefined : brands;
+
       const limit = req.query.limit ? parseInt(req.query.limit as string, 10) : 50;
       const page = req.query.page ? parseInt(req.query.page as string, 10) : 1;
       const cursor = req.query.cursor ? String(req.query.cursor) : undefined;
-      const result = await this.service.getAuditLogs(limit, page, cursor);
+      const result = await this.service.getAuditLogs(limit, page, cursor, workspaces);
       res.status(200).json({
         success: true,
         data: result.items,

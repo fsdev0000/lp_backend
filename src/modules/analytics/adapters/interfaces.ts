@@ -43,11 +43,11 @@ export interface GscKeywordsResponse {
 }
 
 export interface ClarityUxMetrics {
-  activeTelemetryStreams: number;
-  avgDwellSeconds: number;
-  dwellTimeFormatted: string;
-  rageClickRate: number;
-  deadClickRate: number;
+  activeTelemetryStreams: number | null;
+  avgDwellSeconds: number | null;
+  dwellTimeFormatted: string | null;
+  rageClickRate: number | null;
+  deadClickRate: number | null;
   ingestionLatencyMs: number;
   sessionPlaybackBaseUrl: string;
 }
@@ -193,22 +193,22 @@ export interface IGscAdapter {
 }
 
 export interface ClaritySessionRow {
-  sessionId: string;
-  playbackUrl: string;
-  dwellSeconds: number;
-  dwellTimeFormatted: string;
-  rageClicks: number;
-  rageClickRate: number;
-  deadClicks: number;
-  quickBack: boolean;
-  device?: string;
-  country?: string;
-  city?: string;
+  sessionId: string | null;
+  playbackUrl: string | null;
+  dwellSeconds: number | null;
+  dwellTimeFormatted: string | null;
+  rageClicks: number | null;
+  rageClickRate: number | null;
+  deadClicks: number | null;
+  quickBack: boolean | null;
+  device?: string | null;
+  country?: string | null;
+  city?: string | null;
   landingPage?: string;
   lead?: {
-    name?: string;
+    name?: string | null;
     email?: string;
-    form?: string;
+    form?: string | null;
   };
   timestamp: string;
 }
@@ -217,8 +217,8 @@ export interface ClarityIngestResult {
   ingested: boolean;
   anomalyDetected: boolean;
   snapshotId?: string;
-  sessionId?: string;
-  playbackUrl?: string;
+  sessionId?: string | null;
+  playbackUrl?: string | null;
 }
 
 export interface ClarityNormalizedMetrics {
@@ -227,8 +227,8 @@ export interface ClarityNormalizedMetrics {
   websiteUrl: string;
   projectId: string;
   totalSessions: number;
-  distinctUsers: number;
-  pagesPerSession: number;
+  distinctUsers: number | null;
+  pagesPerSession: number | null;
   executiveDwellSeconds: number;
   executiveDwellFormatted: string;
   dwellBenchmarkMet: boolean;
@@ -255,9 +255,11 @@ export interface ClarityNormalizedMetrics {
   isFallback?: boolean;
   status?: string;
   lastSyncAt?: string | null;
+  /** Clarity's daily call limit is used up, so these numbers are the cached copy or the fallback. */
+  quotaExceeded?: boolean;
   quotaStatus: {
     limitPerDay: number;
-    remaining: number;
+    remaining: number | null;
     status: string;
   };
 }
@@ -435,6 +437,8 @@ export interface LinkedInAnalyticsData {
   recentPosts?: LinkedInPostDetailRow[];
   websiteVisitors?: LinkedInWebsiteVisitors;
   range: string;
+  /** The period the page statistics cover: the range, or "last 12 months" when LinkedIn keeps less. */
+  rangeLabel?: string | null;
   startDate: string;
   endDate: string;
   cachedAt: string;
@@ -500,7 +504,9 @@ export interface InstagramAnalyticsData {
   reachDays?: number | null;
   reachLabel?: string | null;
   impressions: number | null;
+  impressionsLabel?: string | null;
   profileViews: number | null;
+  profileViewsLabel?: string | null;
   engagementRate: number | null;
   engagementRateFormatted: string | null;
   postsCount: number | null;

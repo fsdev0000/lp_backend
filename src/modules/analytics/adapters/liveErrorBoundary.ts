@@ -1,7 +1,6 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import { inboxService } from '../../automation/notifications/inbox.service';
-
-const prisma = new PrismaClient();
+import { getAppEnv, isLiveProduction } from '../../../config/appEnv';
 
 export interface UpstreamDiagnosticError {
   provider: 'GA4' | 'GSC' | 'CLARITY' | 'GHL';
@@ -12,7 +11,12 @@ export interface UpstreamDiagnosticError {
   rawDetails?: string;
 }
 
+/** One `system_logs` row per provider and endpoint per hour: a long outage logs once, not on every request. */
+const LOG_WINDOW_MS = 3600_000;
+
 export class LiveErrorBoundary {
+  private static lastLoggedByEndpoint = new Map<string, number>();
+
   public static async logUpstreamError(
     provider: 'GA4' | 'GSC' | 'CLARITY' | 'GHL',
     endpoint: string,
@@ -22,24 +26,32 @@ export class LiveErrorBoundary {
     const message = error?.message || 'Unknown upstream provider communication failure';
     const rawDetails = typeof error === 'object' ? JSON.stringify(error, Object.getOwnPropertyNames(error)) : String(error);
 
-    try {
-      await prisma.systemLog.create({
-        data: {
-          level: 'error',
-          action: `UPSTREAM_API_${provider}_FAILURE`,
-          details: JSON.stringify({
-            endpoint,
-            message,
-            statusCode: error?.status || error?.statusCode || suggestedStatus,
-            stack: error?.stack,
-          }),
-        },
-      });
+    const logKey = `${provider}:${endpoint}`;
+    const now = Date.now();
+    if (now - (this.lastLoggedByEndpoint.get(logKey) || 0) >= LOG_WINDOW_MS) {
+      this.lastLoggedByEndpoint.set(logKey, now);
+      try {
+        await prisma.systemLog.create({
+          data: {
+            level: 'error',
+            action: `UPSTREAM_API_${provider}_FAILURE`,
+            details: JSON.stringify({
+              endpoint,
+              message,
+              statusCode: error?.status || error?.statusCode || suggestedStatus,
+              environment: getAppEnv(),
+              stack: error?.stack,
+            }),
+          },
+        });
+      } catch (logErr) {
+        console.error(`[LiveErrorBoundary] Failed to persist systemLog for ${provider}:`, logErr);
+      }
+    }
 
-      // Item 6 (System): notify Approver at most once an hour per upstream provider
+    // Item 6 (System): notify Approver at most once an hour per upstream provider, from the live backend only
+    if (isLiveProduction()) {
       LiveErrorBoundary.notifyUpstreamFailure(provider, endpoint, message);
-    } catch (logErr) {
-      console.error(`[LiveErrorBoundary] Failed to persist systemLog for ${provider}:`, logErr);
     }
 
     return {

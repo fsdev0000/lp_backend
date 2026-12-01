@@ -268,6 +268,31 @@ describe('CMS Module & Text Management Architecture', () => {
   describe('4. Admin Inline Text Workflow: Draft, Publish, Discard, and History (Section 4)', () => {
     const testKey = 'jest.test.home.hero.title';
 
+    // Every backend shares the database, so website texts are published from the production backend only: these
+    // tests act as that backend
+    const savedAppEnv = process.env.APP_ENV;
+    beforeAll(() => {
+      process.env.APP_ENV = 'production';
+    });
+    afterAll(() => {
+      if (savedAppEnv === undefined) delete process.env.APP_ENV;
+      else process.env.APP_ENV = savedAppEnv;
+    });
+
+    it('refuses to publish from any backend but production (403 PUBLISH_PRODUCTION_ONLY)', async () => {
+      process.env.APP_ENV = 'staging';
+      try {
+        const res = await request(app)
+          .post('/api/v1/cms/admin/texts/publish')
+          .set('Authorization', `Bearer ${adminToken}`)
+          .send({ locale: 'en' });
+        expect(res.status).toBe(403);
+        expect(res.body.code).toBe('PUBLISH_PRODUCTION_ONLY');
+      } finally {
+        process.env.APP_ENV = 'production';
+      }
+    });
+
     it('Full lifecycle: save draft -> view in admin -> publish -> read on public -> edit draft -> discard', async () => {
       // Step 1: Save draft text
       const draftRes = await request(app)

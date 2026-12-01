@@ -1,11 +1,12 @@
 import { Request, Response, NextFunction } from 'express';
-import { verifyCrmSessionToken } from '../utils/sessionToken';
+import { matchesSecret, verifyCrmSessionToken } from '../utils/sessionToken';
 import {
   ALL_WORKSPACES,
   crmUserFromSessionPayload,
   crmUserFromSupabase,
   isStaffSupabaseUser,
   isSupabaseUserDeactivated,
+  refreshLiveUserState,
   verifySupabaseToken,
 } from './crmRoleAuth';
 
@@ -16,28 +17,27 @@ function bearerOf(authHeader?: string): string | undefined {
 }
 
 /**
- * The request passed on its API key; if it also carries a signed-in user's token (the CRM's proxy adds the key to
- * every call), note who that is, so audit logs name them and role checks apply.
+ * The request passed on its API key and also carries a signed-in user's token (the CRM's proxy adds the key to
+ * every call): note who that is, so audit logs name them and role checks apply. Returns false when the token is
+ * invalid, expired or deactivated.
  */
-async function attachSignedInUser(req: Request, token: string | undefined, validKeys: string[]) {
-  if (!token || validKeys.includes(token)) return;
+async function attachSignedInUser(req: Request, token: string): Promise<boolean> {
   if (token.startsWith('lp_sess.')) {
     const sessionUser = verifyCrmSessionToken(token);
-    if (sessionUser) {
-      const crmUser = crmUserFromSessionPayload(sessionUser);
-      if (crmUser) {
-        (req as any).user = crmUser;
-        (req as any).crmUser = crmUser;
-      }
-    }
-    return;
-  }
-  const user = await verifySupabaseToken(token);
-  if (user && isStaffSupabaseUser(user)) {
-    const crmUser = crmUserFromSupabase(user);
+    if (!sessionUser) return false;
+    await refreshLiveUserState(sessionUser.id, sessionUser.email);
+    const crmUser = crmUserFromSessionPayload(sessionUser);
+    if (!crmUser) return false;
     (req as any).user = crmUser;
     (req as any).crmUser = crmUser;
+    return true;
   }
+  const user = await verifySupabaseToken(token);
+  if (!user || !isStaffSupabaseUser(user)) return false;
+  const crmUser = crmUserFromSupabase(user);
+  (req as any).user = crmUser;
+  (req as any).crmUser = crmUser;
+  return true;
 }
 
 function getCleanPath(req: Request): string {
@@ -91,26 +91,24 @@ export async function requireApiKey(req: Request, res: Response, next: NextFunct
 
   // Extract raw candidate key from x-api-key, Bearer, or Basic
   let candidateKey: string | undefined;
-  if (apiKeyHeader) {
+  const sessionBearer = bearerOf(authHeader);
+  if (
+    apiKeyHeader &&
+    sessionBearer?.startsWith('lp_sess.') &&
+    !matchesSecret(apiKeyHeader.trim(), crmAdminKeys)
+  ) {
+    // A signed-in user's session wins over a service key a proxy adds to every request (e.g. the CRM dev proxy's
+    // LP_API_KEY): the session is checked below like any other, and the service key adds nothing.
+    candidateKey = sessionBearer;
+  } else if (apiKeyHeader) {
     candidateKey = apiKeyHeader.trim();
   } else if (authHeader) {
     if (authHeader.startsWith('Basic ')) {
+      // The Swagger docs login (SWAGGER_USER / SWAGGER_PASSWORD) opens the docs only; here only an API key in the
+      // password field counts.
       try {
         const decoded = Buffer.from(authHeader.slice(6).trim(), 'base64').toString('utf8');
-        const [user, pass] = decoded.split(':');
-        const expectedUser = process.env.SWAGGER_USER || 'admin';
-        const expectedPass = process.env.SWAGGER_PASSWORD;
-        if (expectedPass && user === expectedUser && pass === expectedPass) {
-          req.crmUser = {
-            id: 'api-key-admin',
-            email: 'admin@leadersperformance.ae',
-            name: 'API Key Admin',
-            role: 'super_admin',
-            workspaces: ['leaders_performance', 'lionel_eersteling'],
-            roleVersion: 2,
-          };
-          return next();
-        }
+        const [, pass] = decoded.split(':');
         candidateKey = pass?.trim();
       } catch {
         // Ignore malformed basic auth
@@ -124,11 +122,15 @@ export async function requireApiKey(req: Request, res: Response, next: NextFunct
   }
 
   // 1. Check if candidateKey matches a master CRM Admin key (ADMIN_API_KEY, CRM_API_KEY)
-  if (candidateKey && crmAdminKeys.includes(candidateKey)) {
-    // If request also carries a signed-in staff token (CRM proxy attaches key to every call), attach that user
+  if (matchesSecret(candidateKey, crmAdminKeys)) {
+    // If request also carries a signed-in staff token (CRM proxy attaches key to every call), attach that user.
+    // A token that doesn't verify is refused, never upgraded to the key.
     const bearerToken = bearerOf(authHeader);
-    if (bearerToken && !crmAdminKeys.includes(bearerToken)) {
-      await attachSignedInUser(req, bearerToken, allValidKeys);
+    if (bearerToken && !matchesSecret(bearerToken, allValidKeys) && !(await attachSignedInUser(req, bearerToken))) {
+      return res.status(401).json({
+        success: false,
+        error: 'Unauthorized: Session is invalid, expired or deactivated. Please sign in again.',
+      });
     }
     if (!req.crmUser) {
       req.crmUser = {
@@ -144,9 +146,9 @@ export async function requireApiKey(req: Request, res: Response, next: NextFunct
   }
 
   // 2. Check if candidateKey matches a Service Key (ARTICLES_API_KEY, NEWSLETTER_SEND_API_KEY, NEWSLETTER_API_KEY)
-  if (candidateKey && serviceKeys.includes(candidateKey)) {
-    const isArticlesKey = articlesKeys.includes(candidateKey);
-    const isNewsletterKey = newsletterKeys.includes(candidateKey);
+  if (candidateKey && matchesSecret(candidateKey, serviceKeys)) {
+    const isArticlesKey = matchesSecret(candidateKey, articlesKeys);
+    const isNewsletterKey = matchesSecret(candidateKey, newsletterKeys);
 
     // ARTICLES_API_KEY only works on articles routes
     if (isArticlesKey && isArticlesRoute(cleanPath)) {
@@ -169,6 +171,7 @@ export async function requireApiKey(req: Request, res: Response, next: NextFunct
   if (candidateKey && candidateKey.startsWith('lp_sess.')) {
     const sessionUser = verifyCrmSessionToken(candidateKey);
     if (sessionUser) {
+      await refreshLiveUserState(sessionUser.id, sessionUser.email);
       const crmUser = crmUserFromSessionPayload(sessionUser);
       if (!crmUser) {
         return res.status(401).json({

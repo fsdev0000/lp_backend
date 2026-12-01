@@ -1,10 +1,6 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma as prismaInstance } from '../utils/prisma';
 
-let prismaInstance: PrismaClient | null = null;
 function getPrisma(): any {
-  if (!prismaInstance) {
-    prismaInstance = new PrismaClient();
-  }
   return prismaInstance;
 }
 
@@ -66,7 +62,8 @@ const BASE_PRICE_USD = 750;
 const BASE_AMOUNT_CENTS = 75000;
 
 /**
- * Syncs default referral records to PostgreSQL database if table exists.
+ * Creates the default referral records in PostgreSQL when they are missing (create-only).
+ * An existing row is never changed, so a code deactivated in the database stays deactivated after a restart.
  */
 export async function syncDefaultReferralsToDb(): Promise<void> {
   const prisma = getPrisma();
@@ -75,14 +72,7 @@ export async function syncDefaultReferralsToDb(): Promise<void> {
     for (const record of DEFAULT_REFERRAL_RECORDS) {
       await prisma.masterclassReferralCode.upsert({
         where: { code: record.code },
-        update: {
-          referrerName: record.referrerName,
-          referrerEmail: record.referrerEmail,
-          discountPercent: record.discountPercent,
-          startDate: record.startDate,
-          endDate: record.endDate,
-          isActive: record.isActive,
-        },
+        update: {},
         create: {
           code: record.code,
           referrerName: record.referrerName,
@@ -120,6 +110,7 @@ export async function validateReferralInvite(rawCode: string | null | undefined)
   // 1. Try querying PostgreSQL database first
   const prisma = getPrisma();
   let dbRecord: any = null;
+  let dbLookupFailed = !prisma.masterclassReferralCode;
   try {
     if (prisma.masterclassReferralCode) {
       dbRecord = await prisma.masterclassReferralCode.findUnique({
@@ -127,11 +118,12 @@ export async function validateReferralInvite(rawCode: string | null | undefined)
       });
     }
   } catch (err: any) {
+    dbLookupFailed = true;
     console.warn('[Referral Service] DB lookup warning, falling back to static config:', err?.message || err);
   }
 
-  // 2. Fall back to authoritative static list if not found in DB
-  const referral = dbRecord || DEFAULT_REFERRAL_RECORDS.find((r) => r.code === normalizedCode);
+  // 2. The static list is used only when the database could not be read: a code removed from the database is gone.
+  const referral = dbRecord || (dbLookupFailed ? DEFAULT_REFERRAL_RECORDS.find((r) => r.code === normalizedCode) : null);
 
   if (!referral) {
     return {
@@ -170,8 +162,20 @@ export async function validateReferralInvite(rawCode: string | null | undefined)
     };
   }
 
-  // 6. Validate Max Uses
-  if (referral.maxUses && typeof referral.usedCount === 'number' && referral.usedCount >= referral.maxUses) {
+  // 6. Validate Max Uses. usedCount is only raised by the webhook, so paid enrollments with the code are counted too
+  // (the same rule saveWithReferralUse enforces at checkout), or a used-up code would still look valid here.
+  let usedSoFar = typeof referral.usedCount === 'number' ? referral.usedCount : 0;
+  if (referral.maxUses && referral.id) {
+    try {
+      const paid = await getPrisma().masterclassEnrollment.count({
+        where: { referralCodeId: referral.id, paymentStatus: 'paid' },
+      });
+      usedSoFar = Math.max(usedSoFar, paid);
+    } catch {
+      // Keep usedCount; checkout still enforces the cap
+    }
+  }
+  if (referral.maxUses && usedSoFar >= referral.maxUses) {
     return {
       valid: false,
       error: 'MAX_USES_REACHED',
@@ -180,7 +184,7 @@ export async function validateReferralInvite(rawCode: string | null | undefined)
   }
 
   // 7. Calculate discount: 33.33% off 750 => 250 off => 500 payable
-  const discountPercent = referral.discountPercent || 33.33;
+  const discountPercent = typeof referral.discountPercent === 'number' ? referral.discountPercent : 33.33;
   // 750 * 0.33333333 = 250
   const discountAmountUsd = Math.round(BASE_PRICE_USD * (discountPercent / 100)); // 250
   const finalPriceUsd = BASE_PRICE_USD - discountAmountUsd; // 500
@@ -205,8 +209,50 @@ export async function validateReferralInvite(rawCode: string | null | undefined)
   };
 }
 
+/** How long a started checkout holds a use of its code (the referral Checkout Session expires after this). */
+const REFERRAL_HOLD_MS = 60 * 60 * 1000;
+
 /**
- * Increment usage counter for a used referral code
+ * N14: runs `save` (which writes the enrollment with this referral code) only while the code is under its
+ * `maxUses`, and returns its result; null when the code is used up. Uses = paid enrollments with the code (or
+ * `usedCount`, if higher) + pending enrollments with the code whose checkout started in the last hour.
+ * The check and the write run in one transaction with the code's row locked, so parallel checkouts can't pass the cap.
+ * A code without `maxUses` is not checked.
+ */
+export async function saveWithReferralUse<T>(
+  referralId: string,
+  excludeEnrollmentId: string | null,
+  save: (db: any) => Promise<T>
+): Promise<T | null> {
+  const prisma = getPrisma();
+  return prisma.$transaction(async (tx: any) => {
+    const rows: Array<{ max_uses: number | null; used_count: number | null }> =
+      await tx.$queryRaw`SELECT max_uses, used_count FROM masterclass_referral_codes WHERE id = ${referralId} FOR UPDATE`;
+    const maxUses = rows[0]?.max_uses;
+    if (maxUses != null && maxUses > 0) {
+      const others = excludeEnrollmentId ? { id: { not: excludeEnrollmentId } } : {};
+      const paid = await tx.masterclassEnrollment.count({
+        where: { referralCodeId: referralId, paymentStatus: 'paid', ...others },
+      });
+      const open = await tx.masterclassEnrollment.count({
+        where: {
+          referralCodeId: referralId,
+          paymentStatus: 'pending',
+          updatedAt: { gte: new Date(Date.now() - REFERRAL_HOLD_MS) },
+          ...others,
+        },
+      });
+      if (Math.max(paid, Number(rows[0]?.used_count) || 0) + open >= maxUses) return null;
+    }
+    return save(tx);
+  });
+}
+
+/**
+ * Increment usage counter for a used referral code.
+ * `usedCount` = paid checkouts with the code, counted once by the Stripe webhook when an enrollment first becomes
+ * paid (N9). It is a report figure and a floor for the cap; the cap itself is enforced at checkout by
+ * saveWithReferralUse, which also counts the checkouts still open.
  */
 export async function incrementReferralUsage(code: string): Promise<void> {
   const prisma = getPrisma();

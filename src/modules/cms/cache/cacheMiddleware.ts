@@ -1,5 +1,12 @@
 import { Request, Response, NextFunction } from 'express';
 import { cmsCache } from './cmsCache.service';
+import { createRateLimiter } from '../../../middleware/rateLimiter';
+
+// Query parameters the public CMS endpoints read; nothing else goes into the cache key.
+const CACHE_KEY_PARAMS = ['locale', 'category'];
+
+// A cache miss reads the database, so misses (and previews) are limited per IP.
+const cacheMissLimiter = createRateLimiter({ windowMs: 60 * 1000, limit: 120 });
 
 export interface CacheOptions {
   ttlSeconds?: number;
@@ -18,51 +25,44 @@ export function createCmsCacheMiddleware(options: CacheOptions = {}) {
       return;
     }
 
-    // Fix 2a: NEVER cache draft/preview responses, and bypass cache completely when previewing
-    const isPreview = req.query.preview === 'true';
+    // Fix 2a: NEVER cache draft/preview responses. Only pages have drafts (previewing needs an admin session);
+    // other routes ignore `preview`, so it can't be used to skip their cache.
+    const isPreview = req.query.preview === 'true' && req.path.startsWith('/pages/');
     if (isPreview) {
       res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, private');
       res.setHeader('X-Cache', 'BYPASS');
-      next();
+      cacheMissLimiter(req, res, next);
       return;
     }
 
-    // Bypass cache if request specifically contains no-cache directive
-    const cacheControlHeader = req.headers['cache-control'] || '';
-    const bypassCache = cacheControlHeader.includes('no-cache') || req.query.fresh === 'true';
-
-    // Construct deterministic, locale-aware cache key
-    const queryMap: Record<string, any> = { ...req.query };
-    if (req.path.startsWith('/texts') && queryMap.locale === undefined) {
-      queryMap.locale = 'en';
+    // Deterministic, locale-aware cache key from the known parameters only: junk parameters can neither skip the
+    // cache nor fill it. Public callers can't bypass it (no ?fresh=true, no Cache-Control: no-cache).
+    const keyParams: string[] = [];
+    for (const name of CACHE_KEY_PARAMS) {
+      let value = req.query[name] !== undefined ? String(req.query[name]) : undefined;
+      if (name === 'locale' && value === undefined && req.path.startsWith('/texts')) value = 'en';
+      if (value !== undefined) keyParams.push(`${name}=${value}`);
     }
-    const sortedQuery = Object.keys(queryMap)
-      .filter((k) => k !== 'fresh')
-      .sort()
-      .map((k) => `${k}=${queryMap[k]}`)
-      .join('&');
-    const cacheKey = `cms:${req.baseUrl}${req.path}${sortedQuery ? `?${sortedQuery}` : ''}`;
+    const cacheKey = `cms:${req.baseUrl}${req.path}${keyParams.length ? `?${keyParams.join('&')}` : ''}`;
 
     const effectiveCacheControl =
       customCacheControl || 'public, max-age=300, s-maxage=3600, stale-while-revalidate=86400';
 
-    if (!bypassCache) {
-      const cached = cmsCache.get<any>(cacheKey);
-      if (cached) {
-        res.setHeader('ETag', cached.etag);
-        res.setHeader('Cache-Control', effectiveCacheControl);
-        res.setHeader('X-Cache', 'HIT');
+    const cached = cmsCache.get<any>(cacheKey);
+    if (cached) {
+      res.setHeader('ETag', cached.etag);
+      res.setHeader('Cache-Control', effectiveCacheControl);
+      res.setHeader('X-Cache', 'HIT');
 
-        // Check conditional request (If-None-Match)
-        const clientETag = req.headers['if-none-match'];
-        if (clientETag && (clientETag === cached.etag || clientETag === `W/${cached.etag}`)) {
-          res.status(304).end();
-          return;
-        }
-
-        res.status(200).json(cached.data);
+      // Check conditional request (If-None-Match)
+      const clientETag = req.headers['if-none-match'];
+      if (clientETag && (clientETag === cached.etag || clientETag === `W/${cached.etag}`)) {
+        res.status(304).end();
         return;
       }
+
+      res.status(200).json(cached.data);
+      return;
     }
 
     // Response interception to populate cache
@@ -108,6 +108,6 @@ export function createCmsCacheMiddleware(options: CacheOptions = {}) {
       return originalJson(body);
     };
 
-    next();
+    cacheMissLimiter(req, res, next);
   };
 }

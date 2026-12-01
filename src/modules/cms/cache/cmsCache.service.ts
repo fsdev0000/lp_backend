@@ -76,9 +76,16 @@ export class CmsCacheService {
    * Store data in cache with associated tags and TTL in seconds
    */
   public set<T>(key: string, data: T, ttlSeconds: number = 300, tags: string[] = []): string {
-    // If cache reached capacity, evict oldest 10%
+    // If cache reached capacity, drop expired entries first, then evict the oldest 10%. The website texts (what its
+    // server rendering waits on) are never evicted for room.
     if (this.memoryStore.size >= this.maxEntries) {
-      const keysToRemove = Array.from(this.memoryStore.keys()).slice(0, Math.floor(this.maxEntries * 0.1));
+      this.sweepExpired();
+    }
+    if (this.memoryStore.size >= this.maxEntries) {
+      const keysToRemove = Array.from(this.memoryStore.entries())
+        .filter(([, entry]) => !entry.tags.includes('texts'))
+        .slice(0, Math.floor(this.maxEntries * 0.1))
+        .map(([k]) => k);
       for (const k of keysToRemove) {
         this.invalidateKey(k);
       }

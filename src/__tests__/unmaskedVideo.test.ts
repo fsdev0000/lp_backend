@@ -88,7 +88,8 @@ describe('UNMASKED PRIVATE Video Signed URL API (/api/v1/unmasked-private/video-
     expect(res.status).toBe(404);
     expect(res.body.success).toBe(false);
     expect(res.body.error).toBe('VIDEO_NOT_FOUND');
-    expect(res.body.message).toMatch(/not exist/i);
+    // The storage error's own text is no longer passed to the browser
+    expect(res.body.message).toBe('Failed to retrieve video access URL.');
   });
 
   it('4. Handles generic Supabase storage failure safely with 502 Bad Gateway', async () => {

@@ -9,6 +9,7 @@ import {
   TokenExpiredError,
   HttpFetchFn,
   buildFullPostCaption,
+  publishResultUnknownError,
 } from './base.adapter';
 import { safeDecryptToken } from '../../crypto/tokenCrypto';
 
@@ -263,6 +264,16 @@ export class InstagramPublishAdapter implements IPublishAdapter {
   }
 
   public async poll(post: PublishablePostContext): Promise<PollAdapterResult> {
+    // media_publish already succeeded (its id was saved): never publish the container again.
+    if (post.platformPostId) {
+      return {
+        state: 'PUBLISHED',
+        platformPostId: post.platformPostId,
+        httpStatus: 200,
+        rawResponse: { alreadyPublished: true, platformPostId: post.platformPostId },
+      };
+    }
+
     const containerId = String(post.processingRef || '').trim();
     const igUserId = String(post.account.externalId || '').trim();
     if (!containerId || !igUserId) {
@@ -353,14 +364,23 @@ export class InstagramPublishAdapter implements IPublishAdapter {
     const publishUrl = `https://graph.facebook.com/${IG_GRAPH_VERSION}/${encodeURIComponent(
       igUserId
     )}/media_publish`;
-    const publishRes = await this.fetchWithTimeout(publishUrl, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        creation_id: containerId,
-        access_token: post.account.accessToken,
-      }).toString(),
-    });
+    let publishRes: Response;
+    try {
+      publishRes = await this.fetchWithTimeout(publishUrl, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          creation_id: containerId,
+          access_token: post.account.accessToken,
+        }).toString(),
+      });
+    } catch (err: any) {
+      // A timeout or lost connection may come after Instagram published the container.
+      if (err instanceof RetryableError) {
+        throw publishResultUnknownError('Instagram', 'media_publish', err);
+      }
+      throw err;
+    }
 
     if (!publishRes.ok) {
       await this.handleErrorResponse(publishRes, 'media_publish', post.id);
@@ -368,21 +388,26 @@ export class InstagramPublishAdapter implements IPublishAdapter {
 
     const publishData: any = await publishRes.json();
     const mediaId = String(publishData?.id || '').trim();
+    await post.onPlatformPostId?.(mediaId || containerId);
 
-    // Fetch permalink
+    // Fetch permalink (best effort: the post is already live)
     let permalink = `https://www.instagram.com/`;
     if (mediaId) {
-      const linkRes = await this.fetchWithTimeout(
-        `https://graph.facebook.com/${IG_GRAPH_VERSION}/${encodeURIComponent(
-          mediaId
-        )}?fields=permalink&access_token=${encodeURIComponent(post.account.accessToken)}`,
-        { method: 'GET' }
-      );
-      if (linkRes.ok) {
-        const linkData: any = await linkRes.json();
-        if (linkData?.permalink) {
-          permalink = String(linkData.permalink);
+      try {
+        const linkRes = await this.fetchWithTimeout(
+          `https://graph.facebook.com/${IG_GRAPH_VERSION}/${encodeURIComponent(
+            mediaId
+          )}?fields=permalink&access_token=${encodeURIComponent(post.account.accessToken)}`,
+          { method: 'GET' }
+        );
+        if (linkRes.ok) {
+          const linkData: any = await linkRes.json();
+          if (linkData?.permalink) {
+            permalink = String(linkData.permalink);
+          }
         }
+      } catch (err: any) {
+        console.warn(`[InstagramAdapter] postId=${post.id} permalink fetch failed: ${err?.message}`);
       }
     }
 

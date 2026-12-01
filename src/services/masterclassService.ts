@@ -1,39 +1,135 @@
 import fs from 'fs';
 import path from 'path';
-import { PrismaClient } from '@prisma/client';
+import { prisma as prismaInstance } from '../utils/prisma';
 import Stripe from 'stripe';
-import { randomUUID } from 'crypto';
+import { randomUUID, randomBytes, randomInt, createHash, timingSafeEqual } from 'crypto';
 import { promises as dnsPromises } from 'dns';
 import { upsertContact, sendEmail, getFreeSlots, getMonthAvailability, getCalendarInfo, bookAppointment, updateAppointment } from './ghl';
 import { escapeHtml, formatOperationalSubmissionDate, renderTemplate } from './email';
 import { getMasterclassBucketFiles, createMasterclassSignedUrl } from './supabaseStorageService';
 import { generateIcsContent, generateGoogleCalendarUrl, generateOutlookCalendarUrl, CalendarEventDetails } from './calendarInvite';
 import { generateMasterclassWorksheetPdf } from './masterclassPdfService';
-import { validateReferralInvite, ReferralValidationResult } from './masterclassReferralService';
+import { validateReferralInvite, ReferralValidationResult, saveWithReferralUse } from './masterclassReferralService';
+import { createEnvStripeClient, isPurchaseModeAccepted, retrieveCheckoutSessionCached } from './stripeWebhookEnv';
 
-let prismaInstance: PrismaClient | null = null;
 function getPrisma(): any {
-  if (!prismaInstance) {
-    prismaInstance = new PrismaClient();
-  }
   return prismaInstance;
 }
 const prisma = getPrisma();
 
+// The meeting room comes from the environment only: the room and passcode that used to be hard-coded here are public.
 export const LIONEL_MEETING_ROOM = {
   title: "Lionel Eersteling's Private Meeting Room (Leaders Performance)",
-  url: process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=RnkwdHdnMWtyVnBnQXp3dmw1NW9kUT09',
-  meetingId: process.env.MASTERCLASS_MEETING_ID || '711 442 7991',
-  passcode: process.env.MASTERCLASS_MEETING_PASSCODE || '097248',
+  url: process.env.MASTERCLASS_MEETING_URL || '',
+  meetingId: process.env.MASTERCLASS_MEETING_ID || '',
+  passcode: process.env.MASTERCLASS_MEETING_PASSCODE || '',
 };
+if (!LIONEL_MEETING_ROOM.url) {
+  console.warn('[Masterclass] MASTERCLASS_MEETING_URL is not set: booking emails will have no meeting link.');
+}
 
-// Helper to obtain Stripe client
+// Helper to obtain Stripe client (same key resolution as the webhook and audiobook code)
 function getStripe(): Stripe {
-  const secretKey = process.env.STRIPE_SECRET_KEY;
-  if (!secretKey) {
-    throw new Error('STRIPE_SECRET_KEY environment variable is not configured');
+  return createEnvStripeClient();
+}
+
+/** Signed video links (welcome, stages, closing) stay valid this long: 6 hours. */
+export const MASTERCLASS_VIDEO_URL_TTL_SECONDS = 6 * 60 * 60;
+
+function parseEnrollmentMetadata(enrollment: any): Record<string, any> {
+  try {
+    return enrollment?.metadata ? JSON.parse(enrollment.metadata) : {};
+  } catch {
+    return {};
   }
-  return new Stripe(secretKey);
+}
+
+/** Paid, and in a Stripe mode this backend accepts (B104: the live backend ignores test-mode payments). */
+export function isEnrollmentPaid(enrollment: any): boolean {
+  if (!enrollment || enrollment.paymentStatus !== 'paid') return false;
+  return isPurchaseModeAccepted(parseEnrollmentMetadata(enrollment).livemode, enrollment.stripeSessionId);
+}
+
+/** Access to the paid content: paid or granted, in an accepted Stripe mode. */
+export function hasEnrollmentAccess(enrollment: any): boolean {
+  if (!enrollment || !(enrollment.accessGranted || enrollment.paymentStatus === 'paid')) return false;
+  return isPurchaseModeAccepted(parseEnrollmentMetadata(enrollment).livemode, enrollment.stripeSessionId);
+}
+
+/**
+ * C1: the email alone no longer signs a participant in. identify, login, config and create-session hand out the
+ * session token only while MASTERCLASS_ALLOW_EMAIL_ONLY_LOGIN=true (a deploy bridge, off by default); otherwise the
+ * token comes from verify-code (emailed code) or verify-payment (a paid Checkout Session).
+ */
+export function isEmailOnlyLoginAllowed(): boolean {
+  return process.env.MASTERCLASS_ALLOW_EMAIL_ONLY_LOGIN === 'true';
+}
+
+/** The enrollment that holds this session token (the token verify-code and verify-payment issue). */
+export async function findEnrollmentBySessionToken(token?: string | null): Promise<any | null> {
+  const clean = (token || '').trim();
+  if (clean.length < 16) return null;
+  return prisma.masterclassEnrollment.findUnique({ where: { sessionToken: clean } });
+}
+
+export type MasterclassParticipantCheck =
+  | { ok: true; enrollment: any | null }
+  | { ok: false; status: number; error: string; message: string };
+
+/**
+ * Checks that the caller is the participant `email`: when a session token was issued for that email, the request
+ * must carry it. With `requirePaid`, the participant must also have a paid (or granted) enrollment.
+ */
+export async function checkMasterclassParticipant(
+  email: string,
+  token: string | undefined,
+  options: { requirePaid?: boolean } = {}
+): Promise<MasterclassParticipantCheck> {
+  const normalizedEmail = (email || '').trim().toLowerCase();
+  const enrollments: any[] = normalizedEmail
+    ? await prisma.masterclassEnrollment.findMany({
+      where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+      orderBy: { createdAt: 'desc' },
+    })
+    : [];
+  const cleanToken = (token || '').trim();
+  const matched = cleanToken ? enrollments.find((e) => e.sessionToken === cleanToken) : undefined;
+  // C1: a known participant always needs their token (sign-in by code issues one). Only the bridge flag keeps the
+  // old rule, where an enrollment that never got a token passed on the email alone.
+  const tokenRequired = isEmailOnlyLoginAllowed()
+    ? enrollments.some((e) => Boolean(e.sessionToken))
+    : enrollments.length > 0;
+
+  if (tokenRequired && !matched) {
+    return {
+      ok: false,
+      status: 401,
+      error: 'SESSION_REQUIRED',
+      message: 'Please sign in again with your email address to continue.',
+    };
+  }
+
+  const enrollment = matched || enrollments[0] || null;
+  if (options.requirePaid && !hasEnrollmentAccess(enrollment)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'PAYMENT_REQUIRED',
+      message: 'A confirmed masterclass enrollment is required for this step.',
+    };
+  }
+  return { ok: true, enrollment };
+}
+
+/** The participant email of a booking reference (for the reschedule check), or null. */
+export async function getMasterclassBookingEmail(bookingRef: string): Promise<string | null> {
+  const ref = (bookingRef || '').trim();
+  if (!ref) return null;
+  const booking = await prisma.masterclassBooking.findUnique({
+    where: { bookingRef: ref },
+    select: { email: true },
+  });
+  return booking?.email || null;
 }
 
 const dnsResolver = new dnsPromises.Resolver();
@@ -132,18 +228,30 @@ export async function verifyEmailDomainExistence(email: string): Promise<{ valid
   }
 }
 
-// Generates unique reference number for Masterclass Workbook: FNM-YYYY-XXXX
-export function generateMasterclassReference(): string {
-  const year = new Date().getFullYear();
-  const seq = String(Math.floor(1000 + Math.random() * 9000));
-  return `FNM-${year}-${seq}`;
+// References are random (10 hex characters), not 4 digits: they can't be enumerated.
+function randomReferenceSuffix(): string {
+  return randomBytes(5).toString('hex').toUpperCase();
 }
 
-// Generates booking reference number: MBK-YYYY-XXXX
+// Generates unique reference number for Masterclass Workbook: FNM-YYYY-XXXXXXXXXX
+export function generateMasterclassReference(): string {
+  return `FNM-${new Date().getFullYear()}-${randomReferenceSuffix()}`;
+}
+
+// Generates booking reference number: MBK-YYYY-XXXXXXXXXX
 export function generateBookingReference(): string {
-  const year = new Date().getFullYear();
-  const seq = String(Math.floor(1000 + Math.random() * 9000));
-  return `MBK-${year}-${seq}`;
+  return `MBK-${new Date().getFullYear()}-${randomReferenceSuffix()}`;
+}
+
+/** Runs `create` with a fresh reference, and again (3 tries in all) when that reference is already taken. */
+async function createWithUniqueReference<T>(generate: () => string, create: (ref: string) => Promise<T>): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await create(generate());
+    } catch (err: any) {
+      if (err?.code !== 'P2002' || attempt >= 3) throw err;
+    }
+  }
 }
 
 export interface MasterclassUserPayload {
@@ -229,12 +337,17 @@ export interface MasterclassBookingPayload {
 /**
  * 1. User Identification & Recognition Logic
  * Recognizes if user is registered, has already purchased, or has in-progress workbook.
+ * `verified`: the caller proved the email (sign-in code or their session token), so the session token (issued now
+ * when missing) and the Stripe session id are included. Otherwise both are null, unless the C1 bridge flag is on.
  */
-export async function identifyUser(email: string) {
+export async function identifyUser(email: string, options: { verified?: boolean } = {}) {
   const normalizedEmail = email.trim().toLowerCase();
+  const includeCredentials = Boolean(options.verified) || isEmailOnlyLoginAllowed();
 
-  // Validate domain existence via DNS lookup
-  const domainCheck = await verifyEmailDomainExistence(normalizedEmail);
+  // Validate domain existence via DNS lookup (a verified email has received our email already)
+  const domainCheck: { valid: boolean; reason?: string } = options.verified
+    ? { valid: true }
+    : await verifyEmailDomainExistence(normalizedEmail);
   if (!domainCheck.valid) {
     return {
       success: false,
@@ -292,9 +405,9 @@ export async function identifyUser(email: string) {
     };
   }
 
-  // Issue or preserve session token
-  let token = enrollment.sessionToken;
-  if (!token) {
+  // Issue or preserve session token (only for a caller who gets it)
+  let token = includeCredentials ? enrollment.sessionToken : null;
+  if (includeCredentials && !token) {
     token = randomUUID();
     await prisma.masterclassEnrollment.update({
       where: { id: enrollment.id },
@@ -308,15 +421,16 @@ export async function identifyUser(email: string) {
   return {
     recognized: true,
     isExistingUser: true,
-    hasPaid: enrollment.paymentStatus === 'paid',
-    accessGranted: enrollment.accessGranted,
+    hasPaid: isEnrollmentPaid(enrollment),
+    accessGranted: hasEnrollmentAccess(enrollment) && Boolean(enrollment.accessGranted),
     user: {
       id: enrollment.id,
       email: enrollment.email,
       fullName: enrollment.fullName,
       company: enrollment.company,
       role: enrollment.role,
-      phone: enrollment.phone,
+      // C1: the phone number and booking reference need the participant's token (bridge flag aside).
+      phone: includeCredentials ? enrollment.phone : null,
       currentStage: enrollment.currentStage,
       courseProgress: enrollment.courseProgress,
       paymentStatus: enrollment.paymentStatus,
@@ -328,7 +442,8 @@ export async function identifyUser(email: string) {
       accessGranted: enrollment.accessGranted,
       amount: enrollment.amount,
       currency: enrollment.currency,
-      stripeSessionId: enrollment.stripeSessionId,
+      // N15: the Checkout Session id unlocks verify-payment, so it is not handed out on the email alone.
+      stripeSessionId: includeCredentials ? enrollment.stripeSessionId : null,
     },
     submission: latestSubmission
       ? {
@@ -343,7 +458,7 @@ export async function identifyUser(email: string) {
     booking: latestBooking
       ? {
         id: latestBooking.id,
-        bookingRef: latestBooking.bookingRef,
+        bookingRef: includeCredentials ? latestBooking.bookingRef : null,
         slotTime: latestBooking.slotTime,
         timezone: latestBooking.timezone,
         status: latestBooking.status,
@@ -354,10 +469,135 @@ export async function identifyUser(email: string) {
 }
 
 /**
+ * 1b. Sign-in by emailed code (C1)
+ * A 6-digit code, valid 10 minutes and for 5 attempts, stored only as a salted hash in SystemConfig
+ * `mc_login_code:<sha256(lowercased email)>`. A new request replaces the previous code.
+ */
+const LOGIN_CODE_TTL_MS = 10 * 60 * 1000;
+const LOGIN_CODE_MAX_ATTEMPTS = 5;
+
+function loginCodeKey(email: string): string {
+  return `mc_login_code:${createHash('sha256').update(email.trim().toLowerCase()).digest('hex')}`;
+}
+
+function hashLoginCode(code: string, salt: string): string {
+  return createHash('sha256').update(`${salt}:${code}`).digest('hex');
+}
+
+function buildMasterclassLoginCodeEmailHtml(fullName: string, code: string): string {
+  return `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0"><title>Your sign-in code</title></head>
+<body style="margin:0;padding:0;background-color:#f2ede3;font-family:'Inter',Arial,Helvetica,sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f2ede3;padding:32px 0;">
+    <tr>
+      <td align="center" style="padding:0 12px;">
+        <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;width:100%;background-color:#fbf8f2;border:1px solid #ebe4db;text-align:left;">
+          <tr>
+            <td style="background-color:#021329;border-bottom:1px solid #d0a35a;padding:28px 40px;font-family:'Playfair Display',Georgia,serif;font-size:20px;color:#fbf8f2;">
+              The Founder&rsquo;s Next Move
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:36px 40px;font-size:15px;line-height:24px;color:#4a5568;">
+              <p style="margin:0 0 16px;">Dear ${escapeHtml(fullName || 'Participant')},</p>
+              <p style="margin:0 0 24px;">Use this code to sign in to the masterclass:</p>
+              <p style="margin:0 0 24px;font-family:monospace;font-size:32px;font-weight:700;letter-spacing:8px;color:#1b2637;">${escapeHtml(code)}</p>
+              <p style="margin:0 0 16px;">The code is valid for 10 minutes. If you did not ask to sign in, you can ignore this email.</p>
+            </td>
+          </tr>
+          <tr>
+            <td style="background-color:#010d20;border-top:1px solid #d0a35a;padding:20px 40px;color:#fbf8f2;font-size:12px;line-height:18px;">
+              Leaders Performance &middot; Dubai, UAE
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+}
+
+/**
+ * Emails a new sign-in code to a known participant. An unknown email gets nothing (the route answers the same, so
+ * it doesn't tell whether the email is enrolled).
+ */
+export async function requestMasterclassLoginCode(email: string): Promise<void> {
+  const normalizedEmail = email.trim().toLowerCase();
+  const enrollment = await prisma.masterclassEnrollment.findFirst({
+    where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+    orderBy: { createdAt: 'desc' },
+  });
+  if (!enrollment) return;
+
+  const code = randomInt(0, 1_000_000).toString().padStart(6, '0');
+  const salt = randomBytes(16).toString('hex');
+  const key = loginCodeKey(normalizedEmail);
+  const value = JSON.stringify({
+    salt,
+    hash: hashLoginCode(code, salt),
+    expiresAt: Date.now() + LOGIN_CODE_TTL_MS,
+    attempts: 0,
+  });
+  await prisma.systemConfig.upsert({ where: { key }, update: { value }, create: { key, value } });
+
+  // Sent like the other masterclass emails (GHL contact + email).
+  const contactId = await upsertContact({
+    email: enrollment.email,
+    firstName: (enrollment.fullName || '').split(' ')[0] || undefined,
+    lastName: (enrollment.fullName || '').split(' ').slice(1).join(' ') || undefined,
+  });
+  if (!contactId) throw new Error('No GHL contact for the sign-in code email');
+  await sendEmail(
+    contactId,
+    'Your sign-in code — The Founder’s Next Move',
+    buildMasterclassLoginCodeEmailHtml(enrollment.fullName, code)
+  );
+}
+
+/**
+ * True when `code` is the current sign-in code of this email. Each try counts (compare-and-swap on the stored
+ * record, so parallel guesses can't exceed the limit); a correct code is used up.
+ */
+export async function verifyMasterclassLoginCode(email: string, code: string): Promise<boolean> {
+  const cleanCode = (code || '').replace(/[\s-]/g, '');
+  if (!/^\d{6}$/.test(cleanCode)) return false;
+
+  const key = loginCodeKey(email);
+  const row = await prisma.systemConfig.findUnique({ where: { key } });
+  if (!row) return false;
+  let record: any = null;
+  try {
+    record = JSON.parse(row.value);
+  } catch {
+    record = null;
+  }
+  if (!record || typeof record.salt !== 'string' || typeof record.hash !== 'string') return false;
+
+  const attempts = Number(record.attempts) || 0;
+  if (!(Number(record.expiresAt) > Date.now()) || attempts >= LOGIN_CODE_MAX_ATTEMPTS) {
+    await prisma.systemConfig.deleteMany({ where: { key, value: row.value } }).catch(() => { });
+    return false;
+  }
+
+  const counted = JSON.stringify({ ...record, attempts: attempts + 1 });
+  const { count } = await prisma.systemConfig.updateMany({ where: { key, value: row.value }, data: { value: counted } });
+  if (count !== 1) return false;
+
+  const expected = Buffer.from(record.hash, 'hex');
+  const given = Buffer.from(hashLoginCode(cleanCode, record.salt), 'hex');
+  if (expected.length !== given.length || !timingSafeEqual(expected, given)) return false;
+
+  const { count: used } = await prisma.systemConfig.deleteMany({ where: { key, value: counted } });
+  return used === 1;
+}
+
+/**
  * 2. Registration & Stripe Session Creation
  * Before Stripe payment: recognizes user, logs in/issues token, and returns checkout session.
  */
-export async function createSessionAndEnrollment(payload: MasterclassUserPayload) {
+export async function createSessionAndEnrollment(payload: MasterclassUserPayload, callerToken?: string) {
   const normalizedEmail = payload.email.trim().toLowerCase();
   const normalizedName = payload.fullName.trim();
   const normalizedCompany = payload.company.trim();
@@ -372,14 +612,15 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
   const sessionToken = enrollment?.sessionToken || randomUUID();
 
   // Verify if participant already enrolled with verified payment
-  if (enrollment && enrollment.accessGranted && enrollment.paymentStatus === 'paid') {
+  if (enrollment && enrollment.accessGranted && isEnrollmentPaid(enrollment)) {
     return {
       recognized: true,
       isExistingUser: true,
       alreadyPaid: true,
       accessGranted: true,
       paymentStatus: 'paid',
-      token: sessionToken,
+      // C1: a paid participant signs in with the emailed code (verify-code); the email alone doesn't get the token.
+      token: isEmailOnlyLoginAllowed() ? sessionToken : null,
       enrollment: {
         id: enrollment.id,
         email: enrollment.email,
@@ -393,11 +634,25 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
     };
   }
 
+  // C1: an existing enrollment (its name, company, price and stored Checkout Session) is changed only by its own
+  // participant: the request must carry their session token (sign-in by code). The bridge flag keeps the old rule.
+  if (enrollment && !isEmailOnlyLoginAllowed()) {
+    const check = await checkMasterclassParticipant(normalizedEmail, callerToken);
+    if (!check.ok) {
+      const sessionErr: any = new Error(check.message);
+      sessionErr.code = check.error;
+      sessionErr.statusCode = check.status;
+      throw sessionErr;
+    }
+  }
+
   // Check referral validation if inviteCode supplied
   const inviteCode = payload.inviteCode;
   const referral: ReferralValidationResult | null = inviteCode ? await validateReferralInvite(inviteCode) : null;
   const isReferralValid = Boolean(referral && referral.valid);
-  const finalAmount = isReferralValid ? (referral?.finalAmountCents || 50000) : 75000;
+  // N14: the price comes from the validated referral record, not a hard-coded $500.
+  const finalAmount = isReferralValid && typeof referral?.finalAmountCents === 'number' ? referral.finalAmountCents : 75000;
+  const finalPriceUsd = finalAmount / 100;
   const referralId = isReferralValid && referral?.referralId ? referral.referralId : undefined;
   const referrerName = (isReferralValid && referral?.referrerName) ? referral.referrerName : '';
   const referralCode = (isReferralValid && referral?.code) ? referral.code : '';
@@ -405,41 +660,44 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
   const referralSource = referrerName ? `referral:${referrerName.toLowerCase()}` : '';
 
   // Upsert or create enrollment
-  if (enrollment) {
-    let existingMeta: Record<string, any> = {};
-    try {
-      existingMeta = enrollment.metadata ? JSON.parse(enrollment.metadata) : {};
-    } catch {
-      existingMeta = {};
-    }
-    if (isReferralValid) {
-      existingMeta.referral = {
-        code: referralCode,
-        referrerName: referrerName,
-        discountPercent: referralDiscountPercent,
-        originalPriceUsd: 750,
-        finalPriceUsd: 500,
-      };
-    }
+  const existing = enrollment;
+  const saveEnrollment = async (db: any) => {
+    if (existing) {
+      let existingMeta: Record<string, any> = {};
+      try {
+        existingMeta = existing.metadata ? JSON.parse(existing.metadata) : {};
+      } catch {
+        existingMeta = {};
+      }
+      if (isReferralValid) {
+        existingMeta.referral = {
+          code: referralCode,
+          referrerName: referrerName,
+          discountPercent: referralDiscountPercent,
+          originalPriceUsd: 750,
+          finalPriceUsd,
+        };
+      }
 
-    enrollment = await prisma.masterclassEnrollment.update({
-      where: { id: enrollment.id },
-      data: {
-        fullName: normalizedName,
-        company: normalizedCompany,
-        role: payload.role || enrollment.role,
-        phone: payload.phone || enrollment.phone,
-        marketingConsent: payload.marketingConsent ?? enrollment.marketingConsent,
-        privacyConsent: payload.privacyConsent ?? enrollment.privacyConsent,
-        source: payload.source || (referralSource || enrollment.source),
-        amount: finalAmount,
-        referralCodeId: referralId,
-        metadata: JSON.stringify(existingMeta),
-        sessionToken,
-      },
-    });
-  } else {
-    enrollment = await prisma.masterclassEnrollment.create({
+      return db.masterclassEnrollment.update({
+        where: { id: existing.id },
+        data: {
+          fullName: normalizedName,
+          company: normalizedCompany,
+          role: payload.role || existing.role,
+          phone: payload.phone || existing.phone,
+          marketingConsent: payload.marketingConsent ?? existing.marketingConsent,
+          privacyConsent: payload.privacyConsent ?? existing.privacyConsent,
+          source: payload.source || (referralSource || existing.source),
+          amount: finalAmount,
+          // N14: a checkout without a code no longer holds (or later counts as) a use of an earlier code.
+          referralCodeId: referralId ?? null,
+          metadata: JSON.stringify(existingMeta),
+          sessionToken,
+        },
+      });
+    }
+    return db.masterclassEnrollment.create({
       data: {
         email: normalizedEmail,
         fullName: normalizedName,
@@ -461,13 +719,26 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
               referrerName: referrerName,
               discountPercent: referralDiscountPercent,
               originalPriceUsd: 750,
-              finalPriceUsd: 500,
+              finalPriceUsd,
             },
           })
           : undefined,
         sessionToken,
       },
     });
+  };
+
+  if (referralId) {
+    // N14: the enrollment takes a use of the code only while the code is under its maxUses (checked under a lock).
+    const saved = await saveWithReferralUse(referralId, existing?.id || null, saveEnrollment);
+    if (!saved) {
+      const capErr: any = new Error(`Referral code "${referralCode}" has reached its maximum quota.`);
+      capErr.code = 'MAX_USES_REACHED';
+      throw capErr;
+    }
+    enrollment = saved;
+  } else {
+    enrollment = await saveEnrollment(prisma);
   }
 
   // 2. Create Stripe Checkout Session
@@ -486,7 +757,7 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
       {
         price_data: {
           currency: 'usd',
-          unit_amount: isReferralValid ? 50000 : 75000,
+          unit_amount: finalAmount,
           product: masterclassProductId,
         },
         quantity: 1,
@@ -496,11 +767,11 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
       {
         price_data: {
           currency: 'usd',
-          unit_amount: isReferralValid ? 50000 : 75000,
+          unit_amount: finalAmount,
           product_data: {
             name: "The Founder’s Next Move — Executive Masterclass",
             description: isReferralValid
-              ? `Special Referral Privilege via ${referrerName || 'Executive Invitation'} (33.33% off — US $750 down to US $500)`
+              ? `Special Referral Privilege via ${referrerName || 'Executive Invitation'} (${referralDiscountPercent}% off — US $750 down to US $${finalPriceUsd})`
               : '4 Video Briefing Modules, Digital Interactive Workbook & 1-on-1 Strategic Review with Lionel Eersteling',
             images: [masterclassImageUrl],
           },
@@ -529,6 +800,8 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
       },
     },
     payment_intent_data: {
+      // N4: lets the webhook tie the PaymentIntent to this enrollment (never by email).
+      metadata: { enrollmentId: enrollment.id, product: 'The Founder’s Next Move' },
       receipt_email: normalizedEmail,
       description: isReferralValid
         ? `The Founder’s Next Move — Executive Masterclass (Referral: ${referrerName || 'Privilege'})`
@@ -536,6 +809,8 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
     },
     success_url: successUrl,
     cancel_url: cancelUrl,
+    // N14: a referral checkout stays open one hour (Stripe's default is 24), the time its use is held for.
+    ...(referralId ? { expires_at: Math.floor(Date.now() / 1000) + 60 * 60 } : {}),
     metadata: {
       enrollmentId: enrollment.id,
       email: normalizedEmail,
@@ -547,7 +822,7 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
       ...(isReferralValid && referrerName ? { referrerName } : {}),
       ...(isReferralValid ? { discountPercent: referralDiscountPercent } : {}),
       originalPriceUsd: 750,
-      finalPriceUsd: isReferralValid ? 500 : 750,
+      finalPriceUsd,
     },
   });
 
@@ -579,7 +854,8 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
     alreadyPaid: false,
     accessGranted: false,
     paymentStatus: 'pending',
-    token: sessionToken,
+    // C1: the buyer gets the token from verify-payment after paying; the email alone doesn't get it.
+    token: isEmailOnlyLoginAllowed() ? sessionToken : null,
     sessionId: session.id,
     checkoutUrl: session.url,
     enrollment: {
@@ -600,29 +876,40 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
  */
 export async function verifyPayment(sessionId: string) {
   const stripe = getStripe();
-  const session = await stripe.checkout.sessions.retrieve(sessionId, {
-    expand: ['payment_intent', 'invoice'],
-  });
+  // N6: a reload within a few minutes reuses the session Stripe returned (no new Stripe call).
+  const session = await retrieveCheckoutSessionCached(stripe, sessionId, ['payment_intent', 'invoice']);
 
   if (!session) {
     throw new Error('Stripe session not found');
   }
 
-  const isPaid = session.payment_status === 'paid';
+  // N1/N3: only the masterclass checkout created for this enrollment counts. The session must carry our enrollment id
+  // and product, be the session stored on that enrollment, and (in USD) charge the enrollment's price. Any other paid
+  // session in the account (an audiobook, a book) is not a masterclass payment.
+  const metadataEnrollmentId = typeof session.metadata?.enrollmentId === 'string' ? session.metadata.enrollmentId : '';
+  let enrollment: any = metadataEnrollmentId
+    ? await prisma.masterclassEnrollment.findFirst({
+      where: { id: metadataEnrollmentId, stripeSessionId: sessionId },
+      include: {
+        referralCode: true,
+      },
+    })
+    : null;
+  const amountMatches =
+    !enrollment ||
+    (session.currency || '').toLowerCase() !== 'usd' ||
+    session.amount_total === enrollment.amount;
+  if (!enrollment || session.metadata?.product !== 'The Founder’s Next Move' || !amountMatches) {
+    return {
+      verified: false,
+      paymentStatus: session.payment_status,
+      accessGranted: false,
+      enrollment: null,
+      token: null,
+    };
+  }
 
-  // Find enrollment by stripeSessionId or metadata
-  let enrollment = await prisma.masterclassEnrollment.findFirst({
-    where: {
-      OR: [
-        { stripeSessionId: sessionId },
-        { id: session.metadata?.enrollmentId },
-        { email: session.customer_email || session.metadata?.email },
-      ].filter(Boolean) as any,
-    },
-    include: {
-      referralCode: true,
-    },
-  });
+  const isPaid = session.payment_status === 'paid';
 
   if (isPaid && enrollment) {
     const paymentIntentId =
@@ -631,6 +918,9 @@ export async function verifyPayment(sessionId: string) {
         : session.payment_intent?.id;
 
     const sessionAmountPaid = session.amount_total ?? enrollment.amount ?? 75000;
+    const paidMeta = parseEnrollmentMetadata(enrollment);
+    // N7: the invoice (ours and Stripe's) goes out once per enrollment; a reload of the success page sends nothing.
+    const invoiceAlreadySent = Boolean(paidMeta.invoiceEmailSent);
 
     enrollment = await prisma.masterclassEnrollment.update({
       where: { id: enrollment.id },
@@ -639,117 +929,124 @@ export async function verifyPayment(sessionId: string) {
         accessGranted: true,
         paidAt: enrollment.paidAt || new Date(),
         amount: sessionAmountPaid,
+        // D37: the currency Stripe charged in.
+        currency: session.currency || enrollment.currency,
         stripePaymentIntentId: paymentIntentId || enrollment.stripePaymentIntentId,
+        // B104: test or live mode, as Stripe reported it.
+        metadata: JSON.stringify({ ...paidMeta, livemode: session.livemode }),
+        // C1: the paid buyer is signed in by this session (an older enrollment may have no token yet).
+        sessionToken: enrollment.sessionToken || randomUUID(),
       },
     });
+    if (!invoiceAlreadySent) {
+      // Extract official Stripe Tax Invoice details with retry & customer fallback
+      let invoiceNumber: string | null = null;
+      let hostedInvoiceUrl: string | null = null;
+      let invoicePdf: string | null = null;
+      let invoiceObj: Stripe.Invoice | null = null;
 
-    // Extract official Stripe Tax Invoice details with retry & customer fallback
-    let invoiceNumber: string | null = null;
-    let hostedInvoiceUrl: string | null = null;
-    let invoicePdf: string | null = null;
-    let invoiceObj: Stripe.Invoice | null = null;
-
-    // 1. Check if session.invoice is already populated
-    if (session.invoice) {
-      try {
-        if (typeof session.invoice === 'string') {
-          invoiceObj = await stripe.invoices.retrieve(session.invoice);
-        } else {
-          invoiceObj = session.invoice as Stripe.Invoice;
-        }
-      } catch (invErr: any) {
-        console.warn('[Stripe Invoice] Notice inspecting session.invoice via Stripe API:', invErr.message);
-      }
-    }
-
-    // 2. When redirected immediately from checkout, Stripe may need 1-2 seconds to finalize the invoice
-    if (!invoiceObj) {
-      for (let attempt = 1; attempt <= 3; attempt++) {
-        await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
+      // 1. Check if session.invoice is already populated
+      if (session.invoice) {
         try {
-          const freshSession = await stripe.checkout.sessions.retrieve(sessionId, {
-            expand: ['invoice'],
-          });
-          if (freshSession.invoice) {
-            if (typeof freshSession.invoice === 'string') {
-              invoiceObj = await stripe.invoices.retrieve(freshSession.invoice);
-            } else {
-              invoiceObj = freshSession.invoice as Stripe.Invoice;
-            }
-            if (invoiceObj) break;
+          if (typeof session.invoice === 'string') {
+            invoiceObj = await stripe.invoices.retrieve(session.invoice);
+          } else {
+            invoiceObj = session.invoice as Stripe.Invoice;
           }
-        } catch { }
+        } catch (invErr: any) {
+          console.warn('[Stripe Invoice] Notice inspecting session.invoice via Stripe API:', invErr.message);
+        }
+      }
 
-        // Fallback: Check customer's latest invoice
-        if (!invoiceObj && session.customer) {
+      // 2. When redirected immediately from checkout, Stripe may need 1-2 seconds to finalize the invoice
+      if (!invoiceObj) {
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          await new Promise((resolve) => setTimeout(resolve, 1000 * attempt));
           try {
-            const custId = typeof session.customer === 'string' ? session.customer : session.customer.id;
-            const invList = await stripe.invoices.list({ customer: custId, limit: 1 });
-            if (invList.data.length > 0) {
-              invoiceObj = invList.data[0];
-              break;
+            const freshSession = await stripe.checkout.sessions.retrieve(sessionId, {
+              expand: ['invoice'],
+            });
+            if (freshSession.invoice) {
+              if (typeof freshSession.invoice === 'string') {
+                invoiceObj = await stripe.invoices.retrieve(freshSession.invoice);
+              } else {
+                invoiceObj = freshSession.invoice as Stripe.Invoice;
+              }
+              if (invoiceObj) break;
             }
           } catch { }
+
+          // Fallback: Check customer's latest invoice
+          if (!invoiceObj && session.customer) {
+            try {
+              const custId = typeof session.customer === 'string' ? session.customer : session.customer.id;
+              const invList = await stripe.invoices.list({ customer: custId, limit: 1 });
+              if (invList.data.length > 0) {
+                invoiceObj = invList.data[0];
+                break;
+              }
+            } catch { }
+          }
         }
       }
-    }
 
-    if (invoiceObj) {
-      invoiceNumber = invoiceObj.number || invoiceObj.id || null;
-      hostedInvoiceUrl = invoiceObj.hosted_invoice_url ?? null;
-      invoicePdf = invoiceObj.invoice_pdf ?? null;
-      const invoiceId = invoiceObj.id;
-      await stripe.invoices.sendInvoice(invoiceId).catch((err: any) => {
-        console.log('[Stripe Invoice API notice]:', err.message);
-      });
-    }
+      if (invoiceObj) {
+        invoiceNumber = invoiceObj.number || invoiceObj.id || null;
+        hostedInvoiceUrl = invoiceObj.hosted_invoice_url ?? null;
+        invoicePdf = invoiceObj.invoice_pdf ?? null;
+        const invoiceId = invoiceObj.id;
+        await stripe.invoices.sendInvoice(invoiceId).catch((err: any) => {
+          console.log('[Stripe Invoice API notice]:', err.message);
+        });
+      }
 
-    // 3. Fallback to Stripe charge receipt URL if invoice url is missing
-    if (!hostedInvoiceUrl && session.payment_intent) {
-      try {
-        const piId = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent.id;
-        const pi = await stripe.paymentIntents.retrieve(piId, { expand: ['latest_charge'] });
-        const charge = pi.latest_charge as Stripe.Charge;
-        if (charge?.receipt_url) {
-          hostedInvoiceUrl = charge.receipt_url;
+      // 3. Fallback to Stripe charge receipt URL if invoice url is missing
+      if (!hostedInvoiceUrl && session.payment_intent) {
+        try {
+          const piId = typeof session.payment_intent === 'string' ? session.payment_intent : session.payment_intent.id;
+          const pi = await stripe.paymentIntents.retrieve(piId, { expand: ['latest_charge'] });
+          const charge = pi.latest_charge as Stripe.Charge;
+          if (charge?.receipt_url) {
+            hostedInvoiceUrl = charge.receipt_url;
+          }
+        } catch (piErr: any) {
+          console.warn('[Stripe Invoice] Notice fetching payment intent receipt:', piErr.message);
         }
-      } catch (piErr: any) {
-        console.warn('[Stripe Invoice] Notice fetching payment intent receipt:', piErr.message);
       }
-    }
 
-    // Persist invoice metadata to enrollment so it is cached
-    try {
-      let currentMeta: Record<string, any> = {};
+      // Dispatch our executive Payment Receipt & Tax Invoice Email to customer & staff, unless the webhook already did
+      // (safety net when the webhook is late or not configured).
+      let invoiceDelivered = false;
       try {
-        currentMeta = enrollment.metadata ? JSON.parse(enrollment.metadata) : {};
-      } catch {
-        currentMeta = {};
+        invoiceDelivered = await sendMasterclassPaymentInvoiceEmail({
+          enrollment,
+          invoiceNumber,
+          hostedInvoiceUrl,
+          invoicePdf,
+          amountPaid: sessionAmountPaid,
+          currency: enrollment.currency || 'usd',
+          paidAt: enrollment.paidAt,
+          stripeSessionId: sessionId,
+        });
+      } catch (emailErr: any) {
+        console.warn('[Masterclass Invoice] Notice dispatching invoice email to customer:', emailErr.message);
       }
-      currentMeta.invoiceNumber = invoiceNumber;
-      currentMeta.hostedInvoiceUrl = hostedInvoiceUrl;
-      currentMeta.invoicePdf = invoicePdf;
-      await prisma.masterclassEnrollment.update({
-        where: { id: enrollment.id },
-        data: { metadata: JSON.stringify(currentMeta) },
-      });
-    } catch { }
 
-    // Always dispatch our executive Payment Receipt & Tax Invoice Email directly to customer & staff
-    // This guarantees reliable delivery in Sandbox/Test Mode as well as Live Production!
-    try {
-      await sendMasterclassPaymentInvoiceEmail({
-        enrollment,
-        invoiceNumber,
-        hostedInvoiceUrl,
-        invoicePdf,
-        amountPaid: sessionAmountPaid,
-        currency: enrollment.currency || 'usd',
-        paidAt: enrollment.paidAt,
-        stripeSessionId: sessionId,
-      });
-    } catch (emailErr: any) {
-      console.warn('[Masterclass Invoice] Notice dispatching invoice email to customer:', emailErr.message);
+      // Persist invoice metadata to enrollment so it is cached (and the sent flag, which the webhook checks too)
+      try {
+        const currentMeta = parseEnrollmentMetadata(enrollment);
+        currentMeta.invoiceNumber = invoiceNumber;
+        currentMeta.hostedInvoiceUrl = hostedInvoiceUrl;
+        currentMeta.invoicePdf = invoicePdf;
+        if (invoiceDelivered) {
+          currentMeta.invoiceEmailSent = true;
+          currentMeta.invoiceEmailSentAt = new Date().toISOString();
+        }
+        enrollment = await prisma.masterclassEnrollment.update({
+          where: { id: enrollment.id },
+          data: { metadata: JSON.stringify(currentMeta) },
+        });
+      } catch { }
     }
 
     // Tag contact in GHL as paid customer
@@ -790,7 +1087,8 @@ export async function verifyPayment(sessionId: string) {
         referrerName: matchedReferrerName,
       }
       : null,
-    token: enrollment?.sessionToken || null,
+    // C1: only a paid session signs the buyer in (anyone can start a checkout for an email).
+    token: isPaid ? enrollment?.sessionToken || null : null,
   };
 }
 
@@ -845,20 +1143,22 @@ export async function saveDraft(payload: MasterclassDraftPayload) {
       },
     });
   } else {
-    submissionRecord = await prisma.masterclassWorkbookSubmission.create({
-      data: {
-        submissionRef: generateMasterclassReference(),
-        enrollmentId: enrollment?.id,
-        email: normalizedEmail,
-        fullName: enrollment?.fullName || 'Draft Participant',
-        company: enrollment?.company || 'Draft Company',
-        status: 'draft',
-        currentStage: stage,
-        formData: serializedFormData,
-        personalNotes: serializedNotes,
-        lastSavedAt: new Date(),
-      },
-    });
+    submissionRecord = await createWithUniqueReference<any>(generateMasterclassReference, (submissionRef) =>
+      prisma.masterclassWorkbookSubmission.create({
+        data: {
+          submissionRef,
+          enrollmentId: enrollment?.id,
+          email: normalizedEmail,
+          fullName: enrollment?.fullName || 'Draft Participant',
+          company: enrollment?.company || 'Draft Company',
+          status: 'draft',
+          currentStage: stage,
+          formData: serializedFormData,
+          personalNotes: serializedNotes,
+          lastSavedAt: new Date(),
+        },
+      })
+    );
   }
 
   // Update enrollment current stage & progress
@@ -948,8 +1248,7 @@ export async function submitWorkbook(payload: MasterclassWorkbookSubmissionPaylo
     }
   }
 
-  // Use provided ref or existing draft ref or generate a new unique ref
-  const submissionRef = payload.submissionRef || generateMasterclassReference();
+  // The server picks the reference: the draft's, else a new random one (a client-sent ref is not used, X3).
   const serializedFormData = JSON.stringify(formData);
   const serializedNotes = JSON.stringify(personalNotes || {});
 
@@ -967,7 +1266,6 @@ export async function submitWorkbook(payload: MasterclassWorkbookSubmissionPaylo
     submissionRecord = await prisma.masterclassWorkbookSubmission.update({
       where: { id: existingDraft.id },
       data: {
-        submissionRef,
         enrollmentId: enrollment?.id,
         fullName: normalizedName,
         company: normalizedCompany,
@@ -982,24 +1280,27 @@ export async function submitWorkbook(payload: MasterclassWorkbookSubmissionPaylo
       },
     });
   } else {
-    submissionRecord = await prisma.masterclassWorkbookSubmission.create({
-      data: {
-        submissionRef,
-        enrollmentId: enrollment?.id,
-        email: normalizedEmail,
-        fullName: normalizedName,
-        company: normalizedCompany,
-        role: participantDetails.role,
-        phone: participantDetails.phone,
-        status: 'submitted',
-        currentStage: 4,
-        formData: serializedFormData,
-        personalNotes: serializedNotes,
-        submittedAt: new Date(),
-        lastSavedAt: new Date(),
-      },
-    });
+    submissionRecord = await createWithUniqueReference<any>(generateMasterclassReference, (newRef) =>
+      prisma.masterclassWorkbookSubmission.create({
+        data: {
+          submissionRef: newRef,
+          enrollmentId: enrollment?.id,
+          email: normalizedEmail,
+          fullName: normalizedName,
+          company: normalizedCompany,
+          role: participantDetails.role,
+          phone: participantDetails.phone,
+          status: 'submitted',
+          currentStage: 4,
+          formData: serializedFormData,
+          personalNotes: serializedNotes,
+          submittedAt: new Date(),
+          lastSavedAt: new Date(),
+        },
+      })
+    );
   }
+  const submissionRef = submissionRecord.submissionRef;
 
   // Update enrollment completion
   if (enrollment) {
@@ -1066,8 +1367,19 @@ export async function getSubmission(submissionRefOrId: string) {
     parsedNotes = submission.personalNotes ? JSON.parse(submission.personalNotes) : {};
   } catch { }
 
+  const { enrollment, ...rest } = submission as any;
   return {
-    ...submission,
+    ...rest,
+    // Only what the workbook needs: never the session token, Stripe ids or payment metadata (X3).
+    enrollment: enrollment
+      ? {
+        id: enrollment.id,
+        paymentStatus: enrollment.paymentStatus,
+        accessGranted: enrollment.accessGranted,
+        currentStage: enrollment.currentStage,
+        courseProgress: enrollment.courseProgress,
+      }
+      : null,
     formData: parsedFormData,
     personalNotes: parsedNotes,
   };
@@ -1213,6 +1525,8 @@ export function formatSlotForParticipant(
 }
 
 const monthAvailabilityCache: Record<string, { data: Record<string, string[]>; expiresAt: number }> = {};
+/** At most this many months are cached (L6): the routes allow the current year ±1, i.e. 36 months. */
+const MONTH_AVAILABILITY_CACHE_MAX_KEYS = 36;
 
 /**
  * Returns month availability mapping for DaisyBookingScreen:
@@ -1330,9 +1644,18 @@ export async function getMasterclassMonthAvailability(
     availabilityMap[dateStr] = availableSlotsForDay;
   }
 
+  // Expired months are dropped on every write, and the oldest one goes when the cache is full.
+  const now = Date.now();
+  for (const key of Object.keys(monthAvailabilityCache)) {
+    if (monthAvailabilityCache[key].expiresAt <= now) delete monthAvailabilityCache[key];
+  }
+  const cachedKeys = Object.keys(monthAvailabilityCache);
+  if (cachedKeys.length >= MONTH_AVAILABILITY_CACHE_MAX_KEYS && !(cacheKey in monthAvailabilityCache)) {
+    delete monthAvailabilityCache[cachedKeys[0]];
+  }
   monthAvailabilityCache[cacheKey] = {
     data: availabilityMap,
-    expiresAt: Date.now() + 60 * 1000,
+    expiresAt: now + 60 * 1000,
   };
 
   return availabilityMap;
@@ -1439,19 +1762,19 @@ export async function bookReviewSlot(payload: MasterclassBookingPayload) {
   const normalizedName = payload.fullName.trim();
   const normalizedCompany = payload.company.trim();
   const tz = payload.timezone || 'GST (UTC+4)';
-  const bookingRef = generateBookingReference();
 
-  // Find linked submission and enrollment
-  let submissionId = payload.submissionId;
-  let enrollmentId = payload.enrollmentId;
+  // Find linked submission and enrollment. Only the participant's own submission counts (X2): another person's
+  // submission id or reference never links, and never returns their booking.
+  let submissionId: string | undefined;
+  let enrollmentId: string | undefined;
 
-  if (!submissionId && payload.submissionRef) {
-    const sub = await prisma.masterclassWorkbookSubmission.findUnique({
-      where: { submissionRef: payload.submissionRef },
+  if (payload.submissionId || payload.submissionRef) {
+    const sub = await prisma.masterclassWorkbookSubmission.findFirst({
+      where: payload.submissionId ? { id: payload.submissionId } : { submissionRef: payload.submissionRef },
     });
-    if (sub) {
+    if (sub && (sub.email || '').trim().toLowerCase() === normalizedEmail) {
       submissionId = sub.id;
-      enrollmentId = enrollmentId || sub.enrollmentId || undefined;
+      enrollmentId = sub.enrollmentId || undefined;
     }
   }
 
@@ -1591,22 +1914,25 @@ export async function bookReviewSlot(payload: MasterclassBookingPayload) {
 
   const slotDisplay = `${dateStr} at ${matchedSlot.labelDubai} (Dubai Time)`;
 
-  const booking = await prisma.masterclassBooking.create({
-    data: {
-      bookingRef,
-      enrollmentId,
-      submissionId,
-      email: normalizedEmail,
-      fullName: normalizedName,
-      company: normalizedCompany,
-      slotTime: slotDisplay,
-      scheduledAt: startDate,
-      timezone: tz,
-      status: 'confirmed',
-      notes: payload.notes,
-      meetingLink: LIONEL_MEETING_ROOM.url,
-    },
-  });
+  const booking = await createWithUniqueReference<any>(generateBookingReference, (newRef) =>
+    prisma.masterclassBooking.create({
+      data: {
+        bookingRef: newRef,
+        enrollmentId,
+        submissionId,
+        email: normalizedEmail,
+        fullName: normalizedName,
+        company: normalizedCompany,
+        slotTime: slotDisplay,
+        scheduledAt: startDate,
+        timezone: tz,
+        status: 'confirmed',
+        notes: payload.notes,
+        meetingLink: LIONEL_MEETING_ROOM.url,
+      },
+    })
+  );
+  const bookingRef = booking.bookingRef;
 
   // Attempt booking appointment in GHL if configured
   try {
@@ -3481,7 +3807,7 @@ export async function updateMasterclassQuestionsConfig(newConfig: any): Promise<
 /**
  * Generates signed URLs for all 6 videos in the 'masterclass' Supabase storage bucket.
  */
-export async function getMasterclassVideosList(expiresInSeconds: number = 315360000) {
+export async function getMasterclassVideosList(expiresInSeconds: number = MASTERCLASS_VIDEO_URL_TTL_SECONDS) {
   const bucketFiles = await getMasterclassBucketFiles();
   const fileNames = bucketFiles.map((f: any) => f.name);
 
@@ -3654,9 +3980,10 @@ export async function getMasterclassVideosList(expiresInSeconds: number = 315360
 
 /**
  * Returns dynamic configuration, questions for all 4 stages, and private video & thumbnail URLs.
- * Recognizes user if email is supplied.
+ * Recognizes user if email is supplied. Video links are returned only to a verified paid session (B103): the
+ * caller's session token must belong to an enrollment with access.
  */
-export async function getMasterclassAppConfig(email?: string, ref?: string) {
+export async function getMasterclassAppConfig(email?: string, ref?: string, sessionToken?: string) {
   // If email not provided directly, resolve through submissionRef
   if ((!email || !email.trim()) && ref && ref.trim()) {
     try {
@@ -3675,17 +4002,21 @@ export async function getMasterclassAppConfig(email?: string, ref?: string) {
   // 1. Fetch dynamic questions from DB
   const questionsConfig = await getMasterclassQuestionsConfig();
 
-  // 2. Fetch 6 private signed video and thumbnail URLs
-  const videos = await getMasterclassVideosList();
+  // 2. Fetch 6 private signed video and thumbnail URLs (short-lived). Without a paid session: thumbnails only.
+  const sessionEnrollment = await findEnrollmentBySessionToken(sessionToken);
+  const canWatchVideos = hasEnrollmentAccess(sessionEnrollment);
+  const catalog = await getMasterclassVideosList(MASTERCLASS_VIDEO_URL_TTL_SECONDS);
+  const videos = canWatchVideos ? catalog : [];
 
   // 3. Map thumbnail signed URLs onto stages for direct access
   const enrichedStages = (questionsConfig.stages || []).map((stage: any) => {
+    const stageEntry = catalog.find((v) => v.stage === stage.stageNumber);
     const stageVideo = videos.find((v) => v.stage === stage.stageNumber);
     return {
       ...stage,
-      thumbnailFileName: stage.thumbnailFileName || stageVideo?.thumbnailFileName,
-      thumbnailUrl: stageVideo?.thumbnailUrl || null,
-      thumbnail: stageVideo?.thumbnailUrl || null,
+      thumbnailFileName: stage.thumbnailFileName || stageEntry?.thumbnailFileName,
+      thumbnailUrl: stageEntry?.thumbnailUrl || null,
+      thumbnail: stageEntry?.thumbnailUrl || null,
       videoUrl: stageVideo?.signedUrl || null,
     };
   });
@@ -3694,17 +4025,22 @@ export async function getMasterclassAppConfig(email?: string, ref?: string) {
   const closingVideo = videos.find((v) => v.id === 6) || null;
 
   const thumbnails = {
-    welcome: welcomeVideo?.thumbnailUrl || null,
-    stage1: videos.find((v) => v.id === 2)?.thumbnailUrl || null,
-    stage2: videos.find((v) => v.id === 3)?.thumbnailUrl || null,
-    stage3: videos.find((v) => v.id === 4)?.thumbnailUrl || null,
-    stage4: videos.find((v) => v.id === 5)?.thumbnailUrl || null,
-    closing: closingVideo?.thumbnailUrl || null,
+    welcome: catalog.find((v) => v.id === 1)?.thumbnailUrl || null,
+    stage1: catalog.find((v) => v.id === 2)?.thumbnailUrl || null,
+    stage2: catalog.find((v) => v.id === 3)?.thumbnailUrl || null,
+    stage3: catalog.find((v) => v.id === 4)?.thumbnailUrl || null,
+    stage4: catalog.find((v) => v.id === 5)?.thumbnailUrl || null,
+    closing: catalog.find((v) => v.id === 6)?.thumbnailUrl || null,
   };
 
   // 4. User check if email provided
   if (email && email.trim()) {
     const normalizedEmail = email.trim().toLowerCase();
+    // C1: the workbook draft (answers, notes) and the booking (with its meeting link) go only to the participant's
+    // own session token (bridge flag aside). Without it `booking` is left out, which the website reads as "unknown".
+    const showPrivate =
+      isEmailOnlyLoginAllowed() ||
+      Boolean(sessionEnrollment && String(sessionEnrollment.email || '').trim().toLowerCase() === normalizedEmail);
     const enrollment = await prisma.masterclassEnrollment.findFirst({
       where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
       include: {
@@ -3720,8 +4056,8 @@ export async function getMasterclassAppConfig(email?: string, ref?: string) {
     });
 
     if (enrollment) {
-      const isPaid = enrollment.paymentStatus === 'paid';
-      const accessGranted = enrollment.accessGranted || isPaid;
+      const isPaid = isEnrollmentPaid(enrollment);
+      const accessGranted = hasEnrollmentAccess(enrollment);
 
       let latestSubmission = enrollment.submissions[0] || null;
       if (!latestSubmission) {
@@ -3774,7 +4110,8 @@ export async function getMasterclassAppConfig(email?: string, ref?: string) {
         hasPaid: isPaid,
         accessGranted,
         paymentStatus: enrollment.paymentStatus,
-        token: enrollment.sessionToken,
+        // C1: the email alone no longer returns the session token (bridge flag aside).
+        token: isEmailOnlyLoginAllowed() ? enrollment.sessionToken : null,
         user: {
           id: enrollment.id,
           email: enrollment.email,
@@ -3786,20 +4123,24 @@ export async function getMasterclassAppConfig(email?: string, ref?: string) {
           currentStage: enrollment.currentStage,
           paidAt: enrollment.paidAt,
         },
-        draft: draftData,
+        draft: showPrivate ? draftData : null,
         hasBooked: !!latestBooking,
         isBookingDone: !!latestBooking,
-        booking: latestBooking
+        ...(showPrivate
           ? {
-            id: latestBooking.id,
-            bookingRef: latestBooking.bookingRef,
-            slotTime: latestBooking.slotTime,
-            scheduledAt: latestBooking.scheduledAt,
-            timezone: latestBooking.timezone,
-            status: latestBooking.status,
-            meetingLink: latestBooking.meetingLink,
+            booking: latestBooking
+              ? {
+                id: latestBooking.id,
+                bookingRef: latestBooking.bookingRef,
+                slotTime: latestBooking.slotTime,
+                scheduledAt: latestBooking.scheduledAt,
+                timezone: latestBooking.timezone,
+                status: latestBooking.status,
+                meetingLink: latestBooking.meetingLink,
+              }
+              : null,
           }
-          : null,
+          : {}),
         videos,
         thumbnails,
         welcomeVideo,
@@ -3858,20 +4199,24 @@ export async function getMasterclassAppConfig(email?: string, ref?: string) {
           company: submissionOnly.company,
           role: submissionOnly.role || 'Founder',
         },
-        draft: draftData,
+        draft: showPrivate ? draftData : null,
         hasBooked: !!existingBooking,
         isBookingDone: !!existingBooking,
-        booking: existingBooking
+        ...(showPrivate
           ? {
-            id: existingBooking.id,
-            bookingRef: existingBooking.bookingRef,
-            slotTime: existingBooking.slotTime,
-            scheduledAt: existingBooking.scheduledAt,
-            timezone: existingBooking.timezone,
-            status: existingBooking.status,
-            meetingLink: existingBooking.meetingLink,
+            booking: existingBooking
+              ? {
+                id: existingBooking.id,
+                bookingRef: existingBooking.bookingRef,
+                slotTime: existingBooking.slotTime,
+                scheduledAt: existingBooking.scheduledAt,
+                timezone: existingBooking.timezone,
+                status: existingBooking.status,
+                meetingLink: existingBooking.meetingLink,
+              }
+              : null,
           }
-          : null,
+          : {}),
         videos,
         thumbnails,
         welcomeVideo,

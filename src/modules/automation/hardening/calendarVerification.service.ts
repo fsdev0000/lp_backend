@@ -6,6 +6,17 @@ import {
   getCrmPostUrl,
 } from '../notifications/notification.service';
 import { splitChannelsCell, isRowMarkedSkipped } from '../ingest/calendarParser';
+import { resolveChannelAlias } from '../ingest/folderMatcher';
+import { workspaceForPlatform, resolvePostWorkspace } from '../workspace';
+
+function escapeHtml(value: unknown): string {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#039;');
+}
 
 export interface VerifyCalendarRowInput {
   dateYmd: string;
@@ -128,7 +139,10 @@ export class CalendarVerificationService {
           const scheduledDate = new Date(`${row.dateYmd}T${targetTime}:00`);
           const isPast = scheduledDate <= now;
 
-          // Match against DB post
+          // Match against DB post of this channel's platform (and brand, for the two LinkedIn channels), so
+          // each channel of a multi-channel row reports its own post (B132)
+          const resolved = resolveChannelAlias(ch, row.contentType);
+          const channelWorkspace = resolved.known ? workspaceForPlatform(resolved.platform, ch) : null;
           const matchedPost = dbPosts.find((p) => {
             const pDate = p.scheduledAt.toISOString().split('T')[0];
             const titleMatch =
@@ -136,7 +150,10 @@ export class CalendarVerificationService {
               row.subject &&
               (p.title.toLowerCase().includes(row.subject.toLowerCase()) ||
                 row.subject.toLowerCase().includes(p.title.toLowerCase()));
-            return pDate === row.dateYmd && titleMatch;
+            const channelMatch =
+              !resolved.known ||
+              (p.platform === resolved.platform && resolvePostWorkspace(p) === channelWorkspace);
+            return pDate === row.dateYmd && titleMatch && channelMatch;
           });
 
           let status: VerifiedPostItem['status'] = 'SCHEDULED';
@@ -314,19 +331,21 @@ export class CalendarVerificationService {
   }): string {
     const { stats, list, auditDate } = data;
 
+    // Every value from the calendar sheet or a post is escaped, and a link must be http(s) (B132)
     const rowsHtml = list
-      .map(
-        (item) => `
+      .map((item) => {
+        const liveUrl = item.liveUrl && /^https?:\/\//i.test(item.liveUrl) ? item.liveUrl : null;
+        return `
       <tr style="border-bottom: 1px solid #E2E8F0;">
-        <td style="padding: 10px 14px; font-weight: 600; color: #1E293B; white-space: nowrap;">${item.date}</td>
-        <td style="padding: 10px 14px; color: #64748B; white-space: nowrap;">${item.time}</td>
+        <td style="padding: 10px 14px; font-weight: 600; color: #1E293B; white-space: nowrap;">${escapeHtml(item.date)}</td>
+        <td style="padding: 10px 14px; color: #64748B; white-space: nowrap;">${escapeHtml(item.time)}</td>
         <td style="padding: 10px 14px;">
           <span style="background-color: #F1F5F9; color: #0F172A; padding: 4px 8px; border-radius: 4px; font-size: 11px; font-weight: 700;">
-            ${item.channel}
+            ${escapeHtml(item.channel)}
           </span>
         </td>
-        <td style="padding: 10px 14px; color: #334155;">${item.contentType}</td>
-        <td style="padding: 10px 14px; color: #0F172A; font-weight: 500;">${item.subject}</td>
+        <td style="padding: 10px 14px; color: #334155;">${escapeHtml(item.contentType)}</td>
+        <td style="padding: 10px 14px; color: #0F172A; font-weight: 500;">${escapeHtml(item.subject)}</td>
         <td style="padding: 10px 14px; white-space: nowrap;">
           <span style="background-color: ${item.badgeColor}15; color: ${item.badgeColor}; border: 1px solid ${item.badgeColor}; padding: 4px 10px; border-radius: 20px; font-size: 11px; font-weight: 700; display: inline-block;">
             ${item.badge}
@@ -334,14 +353,14 @@ export class CalendarVerificationService {
         </td>
         <td style="padding: 10px 14px; font-size: 12px; color: #64748B;">
           ${
-            item.liveUrl
-              ? `<a href="${item.liveUrl}" style="color: #D4AF37; font-weight: 700; text-decoration: none;">View Live Post ↗</a>`
-              : item.notes
+            liveUrl
+              ? `<a href="${escapeHtml(liveUrl)}" style="color: #D4AF37; font-weight: 700; text-decoration: none;">View Live Post ↗</a>`
+              : escapeHtml(item.notes)
           }
         </td>
       </tr>
-    `
-      )
+    `;
+      })
       .join('');
 
     return `

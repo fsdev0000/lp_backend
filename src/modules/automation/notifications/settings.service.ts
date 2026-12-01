@@ -1,4 +1,5 @@
 import { automationPrisma } from '../state/transition';
+import { getAppEnv } from '../../../config/appEnv';
 
 export interface NotificationSettingsConfig {
   approverEmails: string[];
@@ -13,6 +14,15 @@ export interface NotificationSettingsConfig {
 }
 
 const SETTINGS_KEY = 'notification_settings';
+
+/**
+ * One settings row per environment, because local, staging and production share the database.
+ * Production keeps the original key (and its saved settings); other environments start from the env defaults.
+ */
+function settingsKey(): string {
+  const env = getAppEnv();
+  return env === 'production' ? SETTINGS_KEY : `${SETTINGS_KEY}_${env}`;
+}
 
 const parseEnvList = (raw: string | undefined, fallback: string[]): string[] => {
   if (!raw) return fallback;
@@ -45,6 +55,7 @@ class NotificationSettingsService {
   private cachedSettings: NotificationSettingsConfig | null = null;
   private cacheExpiresAt = 0;
   private readonly CACHE_TTL_MS = 30000; // 30s cache
+  private refreshing: Promise<unknown> | null = null;
 
   public async getSettings(): Promise<NotificationSettingsConfig> {
     if (this.cachedSettings && Date.now() < this.cacheExpiresAt) {
@@ -54,7 +65,7 @@ class NotificationSettingsService {
     try {
       // 1. Try CrmSetting table
       const setting = await (automationPrisma as any).crmSetting.findUnique({
-        where: { key: SETTINGS_KEY },
+        where: { key: settingsKey() },
       });
 
       if (setting && setting.value) {
@@ -70,7 +81,7 @@ class NotificationSettingsService {
     try {
       // 2. Try SystemConfig fallback
       const sysConfig = await automationPrisma.systemConfig.findUnique({
-        where: { key: SETTINGS_KEY },
+        where: { key: settingsKey() },
       });
 
       if (sysConfig && sysConfig.value) {
@@ -88,14 +99,30 @@ class NotificationSettingsService {
     return { ...this.cachedSettings };
   }
 
+  /**
+   * Last loaded settings (env defaults before the first load). A missing or expired copy is reloaded
+   * in the background, so later calls see the saved settings.
+   */
   public getSettingsSync(): NotificationSettingsConfig {
+    if (!this.cachedSettings || Date.now() >= this.cacheExpiresAt) {
+      if (!this.refreshing) {
+        this.refreshing = this.getSettings()
+          .catch(() => undefined)
+          .finally(() => {
+            this.refreshing = null;
+          });
+      }
+    }
     if (this.cachedSettings) {
       return { ...this.cachedSettings };
     }
     return { ...DEFAULT_NOTIFICATION_SETTINGS };
   }
 
-  public async updateSettings(patch: Partial<NotificationSettingsConfig>): Promise<NotificationSettingsConfig> {
+  public async updateSettings(
+    patch: Partial<NotificationSettingsConfig>,
+    actor?: { name?: string; email?: string; ipAddress?: string }
+  ): Promise<NotificationSettingsConfig> {
     const current = await this.getSettings();
 
     const emailRegex = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -163,9 +190,9 @@ class NotificationSettingsService {
     // Save to crmSetting
     try {
       await (automationPrisma as any).crmSetting.upsert({
-        where: { key: SETTINGS_KEY },
+        where: { key: settingsKey() },
         create: {
-          key: SETTINGS_KEY,
+          key: settingsKey(),
           value: updated,
           description: 'Configurable recipient emails, report CC lists, and reminder timings',
         },
@@ -178,9 +205,9 @@ class NotificationSettingsService {
       // Fallback save to systemConfig
       try {
         await automationPrisma.systemConfig.upsert({
-          where: { key: SETTINGS_KEY },
+          where: { key: settingsKey() },
           create: {
-            key: SETTINGS_KEY,
+            key: settingsKey(),
             value: JSON.stringify(updated),
           },
           update: {
@@ -194,6 +221,31 @@ class NotificationSettingsService {
 
     this.cachedSettings = updated;
     this.cacheExpiresAt = Date.now() + this.CACHE_TTL_MS;
+
+    // Activity log: who changed which recipient lists / dry-run, in which environment
+    const env = getAppEnv();
+    const changed = (Object.keys(updated) as Array<keyof NotificationSettingsConfig>).filter(
+      (k) => JSON.stringify(updated[k]) !== JSON.stringify(current[k])
+    );
+    try {
+      await automationPrisma.socialAuditLog.create({
+        data: {
+          actor: actor?.name || actor?.email || 'Unknown user',
+          action: 'NOTIFICATION_SETTINGS_UPDATED',
+          entity: `NotificationSettings (${env})`,
+          details: `Notification settings updated in ${env}: ${changed.length > 0 ? changed.join(', ') : 'no changes'}.`,
+          ipAddress: actor?.ipAddress || null,
+          metadata: {
+            environment: env,
+            actorEmail: actor?.email || null,
+            changed: Object.fromEntries(changed.map((k) => [k, { from: current[k], to: updated[k] }])),
+          },
+        },
+      });
+    } catch (err: any) {
+      console.warn('[NotificationSettingsService] Activity log write failed:', err?.message || err);
+    }
+
     return { ...updated };
   }
 

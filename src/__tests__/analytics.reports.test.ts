@@ -53,7 +53,8 @@ describe('Section B: Automated Analytics & CRM Reports (Tasks 5 & 6)', () => {
       expect(typeof data.kpis.conversionRate).toBe('number');
       expect(data.socialCrm).toBeDefined();
       expect(typeof data.socialCrm.totalPosts).toBe('number');
-      expect(typeof data.socialCrm.approvalRate).toBe('number');
+      // null when no post was approved or rejected in the window (no rate to show)
+      expect(data.socialCrm.approvalRate === null || typeof data.socialCrm.approvalRate === 'number').toBe(true);
       expect(Array.isArray(data.topPages)).toBe(true);
       expect(Array.isArray(data.trafficTrend)).toBe(true);
     });

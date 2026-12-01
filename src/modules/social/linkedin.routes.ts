@@ -10,9 +10,9 @@ const controller = new LinkedInController();
 router.get('/callback', controller.handleCallback);
 router.get('/page/callback', controller.handleCallback);
 
-// Authenticated OAuth & Connection Management
-router.get('/auth-url', requireApiKey, controller.getAuthUrl);
-router.get('/page/auth-url', requireApiKey, controller.getAuthUrl);
+// Authenticated OAuth & Connection Management (connecting replaces the account, so Admins only)
+router.get('/auth-url', requireApiKey, requireCrmRoles('super_admin', 'admin'), controller.getAuthUrl);
+router.get('/page/auth-url', requireApiKey, requireCrmRoles('super_admin', 'admin'), controller.getAuthUrl);
 router.get('/status', requireApiKey, controller.getStatus);
 router.get('/page/status', requireApiKey, controller.getStatus);
 router.get('/profile', requireApiKey, controller.getProfile);
@@ -23,7 +23,7 @@ router.post('/page/disconnect', requireApiKey, requireCrmRoles('super_admin', 'a
 // Direct Publishing, Posts & Internal DB Synchronization (Protected by super_admin auth + kill switch)
 router.post('/share', requireApiKey, requireCrmRoles('super_admin'), controller.publishDirect);
 router.get('/posts', requireApiKey, controller.getPosts);
-router.post('/sync', requireApiKey, controller.syncAll);
+router.post('/sync', requireApiKey, requireCrmRoles('super_admin', 'admin'), controller.syncAll);
 router.get('/ping', requireApiKey, controller.ping);
 
 export default router;

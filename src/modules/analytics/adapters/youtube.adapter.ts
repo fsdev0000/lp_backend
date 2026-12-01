@@ -6,6 +6,7 @@ import {
   YouTubePlaylistRow,
 } from './interfaces';
 import { LiveErrorBoundary } from './liveErrorBoundary';
+import { fetchWithTimeout } from './fetchWithTimeout';
 
 interface YouTubeCacheEntry {
   data: YouTubeAnalyticsData;
@@ -30,6 +31,7 @@ export class YouTubeAdapter implements IYouTubeAdapter {
   private static videosCache: { [type: string]: { data: YouTubeVideoDetailRow[]; cachedAt: number } } = {};
   private static playlistsCache: { data: YouTubePlaylistRow[]; cachedAt: number } | null = null;
   private static oauthAccessToken: { token: string; expiresAt: number } | null = null;
+  private static channelStartDate: string | null = null;
   private readonly cacheTtlMs = 60 * 60 * 1000; // 1-hour cache to conserve 10,000 units/day quota
 
   constructor() {
@@ -63,7 +65,7 @@ export class YouTubeAdapter implements IYouTubeAdapter {
     try {
       // 1. Fetch channel details & uploads playlist ID
       const channelUrl = `https://www.googleapis.com/youtube/v3/channels?part=snippet,statistics,contentDetails&id=${this.channelId}&key=${this.apiKey}`;
-      const chRes = await fetch(channelUrl);
+      const chRes = await fetchWithTimeout(channelUrl);
 
       if (!chRes.ok) {
         throw new Error(`YouTube API channels returned HTTP ${chRes.status}: ${chRes.statusText}`);
@@ -74,6 +76,10 @@ export class YouTubeAdapter implements IYouTubeAdapter {
 
       if (!channel) {
         throw new Error(`No YouTube channel found with ID: ${this.channelId}`);
+      }
+
+      if (typeof channel.snippet?.publishedAt === 'string') {
+        YouTubeAdapter.channelStartDate = channel.snippet.publishedAt.slice(0, 10);
       }
 
       const subscriberCount = parseInt(channel.statistics?.subscriberCount || '0', 10);
@@ -96,7 +102,7 @@ export class YouTubeAdapter implements IYouTubeAdapter {
 
       if (uploadsPlaylistId) {
         const playlistUrl = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&playlistId=${uploadsPlaylistId}&maxResults=8&key=${this.apiKey}`;
-        const plRes = await fetch(playlistUrl);
+        const plRes = await fetchWithTimeout(playlistUrl);
 
         if (plRes.ok) {
           const plData = (await plRes.json()) as any;
@@ -108,7 +114,7 @@ export class YouTubeAdapter implements IYouTubeAdapter {
           // 4. Batch fetch video statistics (views, likes, comments)
           if (videoIds.length > 0) {
             const videosUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics&id=${videoIds.join(',')}&key=${this.apiKey}`;
-            const vRes = await fetch(videosUrl);
+            const vRes = await fetchWithTimeout(videosUrl);
 
             if (vRes.ok) {
               const vData = (await vRes.json()) as any;
@@ -223,7 +229,7 @@ export class YouTubeAdapter implements IYouTubeAdapter {
       do {
         const pageParam: string = nextPageToken ? `&pageToken=${nextPageToken}` : '';
         const url: string = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet&playlistId=${playlistId}&maxResults=50${pageParam}&key=${this.apiKey}`;
-        const res: Response = await fetch(url);
+        const res: Response = await fetchWithTimeout(url);
 
         if (!res.ok) {
           throw new Error(`YouTube API playlistItems returned HTTP ${res.status}: ${res.statusText}`);
@@ -247,7 +253,7 @@ export class YouTubeAdapter implements IYouTubeAdapter {
       for (let i = 0; i < allVideoIds.length; i += chunkSize) {
         const chunk = allVideoIds.slice(i, i + chunkSize);
         const videosUrl = `https://www.googleapis.com/youtube/v3/videos?part=snippet,statistics,contentDetails&id=${chunk.join(',')}&key=${this.apiKey}`;
-        const vRes = await fetch(videosUrl);
+        const vRes = await fetchWithTimeout(videosUrl);
 
         if (vRes.ok) {
           const vData = (await vRes.json()) as any;
@@ -275,6 +281,9 @@ export class YouTubeAdapter implements IYouTubeAdapter {
               watchUrl: `https://www.youtube.com/watch?v=${v.id}`,
             });
           }
+        } else {
+          // A failed chunk fails the whole list: a partial list would be cached as if it were complete.
+          throw new Error(`YouTube API videos returned HTTP ${vRes.status}: ${vRes.statusText}`);
         }
       }
 
@@ -312,7 +321,7 @@ export class YouTubeAdapter implements IYouTubeAdapter {
 
     try {
       const url = `https://www.googleapis.com/youtube/v3/playlists?channelId=${this.channelId}&part=snippet,contentDetails&maxResults=50&key=${this.apiKey}`;
-      const res = await fetch(url);
+      const res = await fetchWithTimeout(url);
 
       if (!res.ok) {
         throw new Error(`YouTube API playlists returned HTTP ${res.status}: ${res.statusText}`);
@@ -329,7 +338,7 @@ export class YouTubeAdapter implements IYouTubeAdapter {
 
           try {
             const itemsUrl = `https://www.googleapis.com/youtube/v3/playlistItems?part=snippet,contentDetails&playlistId=${pl.id}&maxResults=50&key=${this.apiKey}`;
-            const itRes = await fetch(itemsUrl);
+            const itRes = await fetchWithTimeout(itemsUrl);
             if (itRes.ok) {
               const itData = (await itRes.json()) as any;
               const dates = (itData.items || [])
@@ -401,7 +410,7 @@ export class YouTubeAdapter implements IYouTubeAdapter {
         grant_type: 'refresh_token',
       });
 
-      const resp = await fetch(tokenUrl, {
+      const resp = await fetchWithTimeout(tokenUrl, {
         method: 'POST',
         headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
         body: body.toString(),
@@ -438,6 +447,8 @@ export class YouTubeAdapter implements IYouTubeAdapter {
   private async fetchVideoWatchTimeMap(videoIds: string[]): Promise<Map<string, number> | null> {
     const accessToken = await this.getYouTubeAnalyticsOAuthAccessToken();
     if (!accessToken) return null;
+    const startDate = await this.getChannelStartDate();
+    if (!startDate) return null;
 
     try {
       const today = new Date().toISOString().slice(0, 10);
@@ -446,8 +457,8 @@ export class YouTubeAdapter implements IYouTubeAdapter {
       for (let i = 0; i < videoIds.length; i += chunkSize) {
         const ids = videoIds.slice(i, i + chunkSize).join(',');
         // channel==<id>, not MINE: the OAuth account manages the channel but isn't the channel itself.
-        const url = `https://youtubeanalytics.googleapis.com/v2/reports?ids=channel==${this.channelId}&startDate=2020-10-30&endDate=${today}&metrics=estimatedMinutesWatched&dimensions=video&filters=video==${ids}`;
-        const res = await fetch(url, {
+        const url = `https://youtubeanalytics.googleapis.com/v2/reports?ids=channel==${this.channelId}&startDate=${startDate}&endDate=${today}&metrics=estimatedMinutesWatched&dimensions=video&filters=video==${ids}`;
+        const res = await fetchWithTimeout(url, {
           headers: { Authorization: `Bearer ${accessToken}` },
         });
 
@@ -473,12 +484,14 @@ export class YouTubeAdapter implements IYouTubeAdapter {
   private async fetchPlaylistViewsMap(): Promise<Map<string, number> | null> {
     const accessToken = await this.getYouTubeAnalyticsOAuthAccessToken();
     if (!accessToken) return null;
+    const startDate = await this.getChannelStartDate();
+    if (!startDate) return null;
 
     try {
       const today = new Date().toISOString().slice(0, 10);
       // channel==<id>, not MINE: the OAuth account manages the channel but isn't the channel itself.
-      const url = `https://youtubeanalytics.googleapis.com/v2/reports?ids=channel==${this.channelId}&startDate=2020-10-30&endDate=${today}&metrics=playlistViews&dimensions=playlist&sort=-playlistViews&maxResults=200`;
-      const res = await fetch(url, {
+      const url = `https://youtubeanalytics.googleapis.com/v2/reports?ids=channel==${this.channelId}&startDate=${startDate}&endDate=${today}&metrics=playlistViews&dimensions=playlist&sort=-playlistViews&maxResults=200`;
+      const res = await fetchWithTimeout(url, {
         headers: { Authorization: `Bearer ${accessToken}` },
       });
 
@@ -501,11 +514,33 @@ export class YouTubeAdapter implements IYouTubeAdapter {
     }
   }
 
+  /**
+   * The day the channel was created, so "lifetime" YouTube Analytics reports start there (a fixed start date
+   * cut off everything before it). `null` when YouTube doesn't say: the lifetime numbers are then unknown.
+   */
+  private async getChannelStartDate(): Promise<string | null> {
+    if (YouTubeAdapter.channelStartDate) return YouTubeAdapter.channelStartDate;
+    if (!this.apiKey || !this.channelId) return null;
+    try {
+      const res = await fetchWithTimeout(
+        `https://www.googleapis.com/youtube/v3/channels?part=snippet&id=${this.channelId}&key=${this.apiKey}`
+      );
+      if (!res.ok) return null;
+      const data = (await res.json()) as any;
+      const publishedAt = data.items?.[0]?.snippet?.publishedAt;
+      if (typeof publishedAt !== 'string') return null;
+      YouTubeAdapter.channelStartDate = publishedAt.slice(0, 10);
+      return YouTubeAdapter.channelStartDate;
+    } catch {
+      return null;
+    }
+  }
+
   private async fetchAutoPlaylistCount(playlistId: string): Promise<number | null> {
     if (!this.apiKey) return null;
     try {
       const url = `https://www.googleapis.com/youtube/v3/playlistItems?part=id&playlistId=${playlistId}&maxResults=1&key=${this.apiKey}`;
-      const res = await fetch(url);
+      const res = await fetchWithTimeout(url);
       if (!res.ok) return null;
       const data = (await res.json()) as any;
       return typeof data.pageInfo?.totalResults === 'number' ? data.pageInfo.totalResults : null;
@@ -521,7 +556,7 @@ export class YouTubeAdapter implements IYouTubeAdapter {
     }
     try {
       const url = `https://www.googleapis.com/youtube/v3/channels?part=id&id=${this.channelId}&key=${this.apiKey}`;
-      const res = await fetch(url);
+      const res = await fetchWithTimeout(url);
       return {
         status: res.ok ? 'HEALTHY' : 'DOWN',
         latencyMs: Date.now() - start,

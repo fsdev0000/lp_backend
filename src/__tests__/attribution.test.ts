@@ -1,4 +1,4 @@
-import { describe, it, expect, afterAll } from '@jest/globals';
+import { describe, it, expect, afterAll, jest } from '@jest/globals';
 import request from 'supertest';
 import express from 'express';
 import { attributionRouter } from '../api/routes/attribution';
@@ -67,7 +67,8 @@ describe('Attribution API Endpoints', () => {
     expect(res.body.success).toBe(true);
     expect(res.body.visitId).toBeDefined();
     expect(res.body.tracked.module).toBe('masterclass');
-    expect(res.body.tracked.ip).toBe('185.190.141.1');
+    // The visitor's IP is never echoed back
+    expect(res.body.tracked.ip).toBeUndefined();
     expect(res.body.tracked.country).toBe('AE');
 
     // Verify row was persisted in PostgreSQL
@@ -79,11 +80,15 @@ describe('Attribution API Endpoints', () => {
     expect(rows[0].module).toBe('masterclass');
     expect(rows[0].utm_source).toBe('linkedin');
     expect(rows[0].country).toBe('AE');
-    expect(rows[0].ip_address).toBe('185.190.141.1');
+    // The raw IP is never stored: only a pseudonym, and only with a consent id (none sent here)
+    expect(rows[0].ip_address).toBeNull();
   });
 
   it('syncLeadAttribution should succeed gracefully with ZERO attribution data provided (100% backward compatible)', async () => {
     const { syncLeadAttribution } = await import('../services/attributionService');
+
+    // GHL is not called for real from a test (the contact upsert would write to the live CRM)
+    const fetchSpy = jest.spyOn(global, 'fetch').mockRejectedValue(new Error('GHL is not called in tests'));
 
     // Call without any attribution, without howDidYouHear, without anonymousId
     const res = await syncLeadAttribution({
@@ -95,6 +100,7 @@ describe('Attribution API Endpoints', () => {
 
     // Should not throw or crash
     expect(res === null || typeof res === 'string').toBe(true);
+    fetchSpy.mockRestore();
   });
 });
 

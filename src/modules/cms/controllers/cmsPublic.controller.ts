@@ -39,9 +39,11 @@ export class CmsPublicController {
         data: page,
       });
     } catch (err: any) {
+      // Details (e.g. Prisma errors with the DB host) go to the log, not to the public caller.
+      console.error('[CmsPublicController] Internal server error while fetching page:', err?.message || err);
       res.status(500).json({
         success: false,
-        error: err.message || 'Internal server error while fetching page',
+        error: 'Internal server error while fetching page',
       });
     }
   }
@@ -69,9 +71,10 @@ export class CmsPublicController {
         data,
       });
     } catch (err: any) {
+      console.error('[CmsPublicController] Internal server error while fetching texts:', err?.message || err);
       res.status(500).json({
         success: false,
-        error: err.message || 'Internal server error while fetching texts',
+        error: 'Internal server error while fetching texts',
       });
     }
   }
@@ -98,9 +101,10 @@ export class CmsPublicController {
         data: section,
       });
     } catch (err: any) {
+      console.error('[CmsPublicController] Internal server error while fetching section:', err?.message || err);
       res.status(500).json({
         success: false,
-        error: err.message || 'Internal server error while fetching section',
+        error: 'Internal server error while fetching section',
       });
     }
   }
@@ -126,9 +130,10 @@ export class CmsPublicController {
         data: menu,
       });
     } catch (err: any) {
+      console.error('[CmsPublicController] Internal server error while fetching navigation:', err?.message || err);
       res.status(500).json({
         success: false,
-        error: err.message || 'Internal server error while fetching navigation',
+        error: 'Internal server error while fetching navigation',
       });
     }
   }
@@ -144,9 +149,10 @@ export class CmsPublicController {
         data: menus,
       });
     } catch (err: any) {
+      console.error('[CmsPublicController] Internal server error while fetching navigation menus:', err?.message || err);
       res.status(500).json({
         success: false,
-        error: err.message || 'Internal server error while fetching navigation menus',
+        error: 'Internal server error while fetching navigation menus',
       });
     }
   }
@@ -163,9 +169,10 @@ export class CmsPublicController {
         data: testimonials,
       });
     } catch (err: any) {
+      console.error('[CmsPublicController] Internal server error while fetching testimonials:', err?.message || err);
       res.status(500).json({
         success: false,
-        error: err.message || 'Internal server error while fetching testimonials',
+        error: 'Internal server error while fetching testimonials',
       });
     }
   }
@@ -182,9 +189,10 @@ export class CmsPublicController {
         data: faqs,
       });
     } catch (err: any) {
+      console.error('[CmsPublicController] Internal server error while fetching FAQs:', err?.message || err);
       res.status(500).json({
         success: false,
-        error: err.message || 'Internal server error while fetching FAQs',
+        error: 'Internal server error while fetching FAQs',
       });
     }
   }
@@ -200,9 +208,10 @@ export class CmsPublicController {
         data: settings,
       });
     } catch (err: any) {
+      console.error('[CmsPublicController] Internal server error while fetching settings:', err?.message || err);
       res.status(500).json({
         success: false,
-        error: err.message || 'Internal server error while fetching settings',
+        error: 'Internal server error while fetching settings',
       });
     }
   }
@@ -219,9 +228,10 @@ export class CmsPublicController {
         data: config,
       });
     } catch (err: any) {
+      console.error('[CmsPublicController] Internal server error while bootstrapping CMS data:', err?.message || err);
       res.status(500).json({
         success: false,
-        error: err.message || 'Internal server error while bootstrapping CMS data',
+        error: 'Internal server error while bootstrapping CMS data',
       });
     }
   }

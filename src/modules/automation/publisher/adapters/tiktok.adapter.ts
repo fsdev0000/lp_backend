@@ -9,6 +9,7 @@ import {
   TokenExpiredError,
   HttpFetchFn,
   buildFullPostCaption,
+  StoredMediaReader,
 } from './base.adapter';
 import { safeDecryptToken } from '../../crypto/tokenCrypto';
 
@@ -157,86 +158,91 @@ export class TikTokPublishAdapter implements IPublishAdapter {
     }
 
     // Step 2: video/init with FILE_UPLOAD
-    const videoBuffer = await post.storage.get(mainVideo.objectKey, mainVideo.bucket);
-    const totalBytes = videoBuffer.length;
-    const chunkSize = Math.min(totalBytes, TIKTOK_DEFAULT_CHUNK_SIZE);
-    const totalChunkCount = Math.max(1, Math.ceil(totalBytes / chunkSize));
+    // The video is read from storage one chunk at a time, not held in memory whole (B89)
+    const video = await StoredMediaReader.open(post.storage, mainVideo);
+    try {
+      const totalBytes = video.totalBytes;
+      const chunkSize = Math.min(totalBytes, TIKTOK_DEFAULT_CHUNK_SIZE);
+      const totalChunkCount = Math.max(1, Math.ceil(totalBytes / chunkSize));
 
-    const title = buildFullPostCaption(post.caption || post.title, post.hashtags).slice(0, 2200);
+      const title = buildFullPostCaption(post.caption || post.title, post.hashtags).slice(0, 2200);
 
-    const initRes = await this.fetchWithTimeout(
-      'https://open.tiktokapis.com/v2/post/publish/video/init/',
-      {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${post.account.accessToken}`,
-          'Content-Type': 'application/json; charset=UTF-8',
-        },
-        body: JSON.stringify({
-          post_info: {
-            title,
-            privacy_level: requestedPrivacy,
-            disable_duet: Boolean(post.options?.disableDuet),
-            disable_comment: Boolean(post.options?.disableComment),
-            disable_stitch: Boolean(post.options?.disableStitch),
-          },
-          source_info: {
-            source: 'FILE_UPLOAD',
-            video_size: totalBytes,
-            chunk_size: chunkSize,
-            total_chunk_count: totalChunkCount,
-          },
-        }),
-      }
-    );
-
-    if (!initRes.ok) {
-      await this.handleErrorResponse(initRes, 'video.init', post.id);
-    }
-
-    const initData: any = await initRes.json();
-    const publishId = String(initData?.data?.publish_id || '').trim();
-    const uploadUrl = String(initData?.data?.upload_url || '').trim();
-
-    if (!publishId || !uploadUrl) {
-      throw new FatalError('TikTok video/init did not return publish_id and upload_url', {
-        httpStatus: 500,
-        errorCode: 'TIKTOK_MISSING_INIT_FIELDS',
-        rawResponse: initData,
-      });
-    }
-
-    // Step 3: Chunked PUT upload
-    for (let i = 0; i < totalChunkCount; i++) {
-      const start = i * chunkSize;
-      const end = Math.min(start + chunkSize, totalBytes);
-      const chunk = videoBuffer.subarray(start, end);
-
-      const putRes = await this.fetchWithTimeout(
-        uploadUrl,
+      const initRes = await this.fetchWithTimeout(
+        'https://open.tiktokapis.com/v2/post/publish/video/init/',
         {
-          method: 'PUT',
+          method: 'POST',
           headers: {
-            'Content-Type': mainVideo.mimeType || 'video/mp4',
-            'Content-Length': String(chunk.length),
-            'Content-Range': `bytes ${start}-${end - 1}/${totalBytes}`,
+            Authorization: `Bearer ${post.account.accessToken}`,
+            'Content-Type': 'application/json; charset=UTF-8',
           },
-          body: new Uint8Array(chunk),
-        },
-        90000
+          body: JSON.stringify({
+            post_info: {
+              title,
+              privacy_level: requestedPrivacy,
+              disable_duet: Boolean(post.options?.disableDuet),
+              disable_comment: Boolean(post.options?.disableComment),
+              disable_stitch: Boolean(post.options?.disableStitch),
+            },
+            source_info: {
+              source: 'FILE_UPLOAD',
+              video_size: totalBytes,
+              chunk_size: chunkSize,
+              total_chunk_count: totalChunkCount,
+            },
+          }),
+        }
       );
 
-      if (!putRes.ok) {
-        await this.handleErrorResponse(putRes, `video.uploadChunk.${i}`, post.id);
+      if (!initRes.ok) {
+        await this.handleErrorResponse(initRes, 'video.init', post.id);
       }
-    }
 
-    return {
-      state: 'PROCESSING',
-      processingRef: publishId,
-      httpStatus: 202,
-      rawResponse: initData,
-    };
+      const initData: any = await initRes.json();
+      const publishId = String(initData?.data?.publish_id || '').trim();
+      const uploadUrl = String(initData?.data?.upload_url || '').trim();
+
+      if (!publishId || !uploadUrl) {
+        throw new FatalError('TikTok video/init did not return publish_id and upload_url', {
+          httpStatus: 500,
+          errorCode: 'TIKTOK_MISSING_INIT_FIELDS',
+          rawResponse: initData,
+        });
+      }
+
+      // Step 3: Chunked PUT upload
+      for (let i = 0; i < totalChunkCount; i++) {
+        const start = i * chunkSize;
+        const end = Math.min(start + chunkSize, totalBytes);
+        const chunk = await video.read(end - start);
+
+        const putRes = await this.fetchWithTimeout(
+          uploadUrl,
+          {
+            method: 'PUT',
+            headers: {
+              'Content-Type': mainVideo.mimeType || 'video/mp4',
+              'Content-Length': String(chunk.length),
+              'Content-Range': `bytes ${start}-${end - 1}/${totalBytes}`,
+            },
+            body: new Uint8Array(chunk),
+          },
+          90000
+        );
+
+        if (!putRes.ok) {
+          await this.handleErrorResponse(putRes, `video.uploadChunk.${i}`, post.id);
+        }
+      }
+
+      return {
+        state: 'PROCESSING',
+        processingRef: publishId,
+        httpStatus: 202,
+        rawResponse: initData,
+      };
+    } finally {
+      video.close();
+    }
   }
 
   public async poll(post: PublishablePostContext): Promise<PollAdapterResult> {

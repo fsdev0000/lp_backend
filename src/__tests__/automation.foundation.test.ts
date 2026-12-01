@@ -278,23 +278,38 @@ describe('Step 1 Foundation: State Machine, StorageService, TokenCrypto & JobRun
       );
       expect(missed.nextStatus).toBe('MISSED');
 
-      // RESCHEDULE from MISSED: unchanged content -> APPROVED, changed content -> PENDING_REVIEW
+      // RESCHEDULE from MISSED: unchanged content of an approved post -> APPROVED; changed content, or a post that
+      // was never approved before it was missed -> PENDING_REVIEW
       const newSlot = new Date('2026-11-22T09:00:00.000Z');
+      const approvedBeforeMissed = {
+        approvedById: '00000000-0000-4000-8000-0000000000aa',
+        approvedAt: new Date('2026-11-19T10:00:00.000Z'),
+      };
       const rescheduledSame = computeTransition(
-        { ...baseSnapshot, status: 'MISSED', revision: 2 },
+        { ...baseSnapshot, ...approvedBeforeMissed, status: 'MISSED', revision: 2 },
         'RESCHEDULE',
         { newScheduledAt: newSlot, contentChanged: false }
       );
       expect(rescheduledSame.nextStatus).toBe('APPROVED');
       expect(rescheduledSame.postUpdates.scheduledAt).toEqual(newSlot);
 
-      const rescheduledEdited = computeTransition(
+      const rescheduledNeverApproved = computeTransition(
         { ...baseSnapshot, status: 'MISSED', revision: 2 },
+        'RESCHEDULE',
+        { newScheduledAt: newSlot, contentChanged: false }
+      );
+      expect(rescheduledNeverApproved.nextStatus).toBe('PENDING_REVIEW');
+      expect(rescheduledNeverApproved.postUpdates.revision).toBe(2);
+      expect(rescheduledNeverApproved.postUpdates.approvedById).toBeNull();
+
+      const rescheduledEdited = computeTransition(
+        { ...baseSnapshot, ...approvedBeforeMissed, status: 'MISSED', revision: 2 },
         'RESCHEDULE',
         { newScheduledAt: newSlot, contentChanged: true }
       );
       expect(rescheduledEdited.nextStatus).toBe('PENDING_REVIEW');
       expect(rescheduledEdited.postUpdates.revision).toBe(3);
+      expect(rescheduledEdited.postUpdates.approvedById).toBeNull();
     });
 
     it('Row 13-16: handles PUBLISHING -> PROCESSING -> PUBLISHED, RETRYABLE_ERROR backoff (1m, 5m, 15m), FATAL_ERROR, and ADMIN_RETRY', () => {

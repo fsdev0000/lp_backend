@@ -12,6 +12,7 @@ import {
 } from '../config/linkedin.config';
 import { LinkedInAnalyticsAdapter } from '../../analytics/adapters/linkedinAnalytics.adapter';
 import { contentPrisma } from '../../content/services/content.service';
+import { crmHealthService } from '../../automation/monitoring/crmHealth.service';
 
 interface PendingOAuthState {
   target: LinkedInOAuthTarget;
@@ -115,16 +116,19 @@ export class LinkedInService {
         : activeScopes;
 
     const finalScopes = sanitizedScopes.length > 0 ? sanitizedScopes : getLinkedInPageScopes();
-    const authState = state?.trim() || `li_${target}_${randomBytes(16).toString('hex')}`;
+    // Always a server-generated state; a caller-chosen `state` is ignored.
+    const authState = `li_${target}_${randomBytes(16).toString('hex')}`;
+    // Save the redirect URI actually sent to LinkedIn: the token exchange must repeat it exactly.
+    const effectiveRedirectUri = redirectUri || this.adapter.getRedirectUri(target);
 
     LinkedInService.registerOAuthState(authState, {
       target,
-      redirectUri,
+      redirectUri: effectiveRedirectUri,
       returnTo,
       scopes: finalScopes,
     });
 
-    const url = this.adapter.getAuthorizationUrl(redirectUri, authState, finalScopes, target);
+    const url = this.adapter.getAuthorizationUrl(effectiveRedirectUri, authState, finalScopes, target);
     const clientId =
       target === 'page'
         ? process.env.LINKEDIN_PAGE_CLIENT_ID?.trim() || process.env.LINKEDIN_CLIENT_ID?.trim() || '78ocx3kz1moo0s'
@@ -189,7 +193,8 @@ export class LinkedInService {
     }
 
     const target = stateEntry.target;
-    const effectiveRedirectUri = redirectUri || stateEntry.redirectUri;
+    // The URI saved with the state wins over one rebuilt from the request (a proxy may change host or scheme).
+    const effectiveRedirectUri = stateEntry.redirectUri || redirectUri;
 
     // 1. Exchange code for access token
     const tokenRes = await this.adapter.exchangeCodeForToken(code, effectiveRedirectUri, target);
@@ -229,6 +234,7 @@ export class LinkedInService {
             action: 'LINKEDIN_PAGE_OAUTH_CONNECTED',
             entity: `LinkedInPage #${orgProfile.urn}`,
             details: `Successfully connected LinkedIn Company Page ${orgProfile.name} (${orgProfile.urn}) with read-only analytics scopes.`,
+            metadata: { workspace: 'leaders_performance' },
           },
         });
       } catch {
@@ -309,6 +315,7 @@ export class LinkedInService {
           action: 'LINKEDIN_OAUTH_CONNECTED',
           entity: `LinkedInAccount #${profile.urn}`,
           details: `Successfully connected LinkedIn member ${profile.name} (${profile.urn}).`,
+          metadata: { workspace: 'lionel_eersteling' },
         },
       });
     } catch {
@@ -335,7 +342,10 @@ export class LinkedInService {
    * Automatically refreshes expiring tokens in DB when refreshToken is present.
    */
   public async getStatus(target?: LinkedInOAuthTarget, syncLive = false) {
-    const publishingEnabled = isLinkedInPublishingEnabled();
+    // Live only while the env switch is on and the CRM's global dry run is off; unreadable flags count as off.
+    const publishingEnabled =
+      isLinkedInPublishingEnabled() &&
+      (await crmHealthService.getPublishingFlags().then((f) => !f.dryRunGlobal, () => false));
 
     try {
       let [memberConn, pageConn] = await Promise.all([
@@ -604,6 +614,10 @@ export class LinkedInService {
           entity: target === 'page' ? 'LinkedInPage' : 'LinkedInAccount',
           details: `Revoked and cleared LinkedIn OAuth connection (${target || 'all'}).`,
           ipAddress: ipAddress || null,
+          // One brand per connection (company page: Leaders Performance; Lionel's own profile: Lionel Eersteling)
+          ...(target === 'page' || target === 'member'
+            ? { metadata: { workspace: target === 'page' ? 'leaders_performance' : 'lionel_eersteling' } }
+            : {}),
         },
       });
     } catch {
@@ -632,6 +646,16 @@ export class LinkedInService {
         'LinkedIn publishing is currently disabled (LINKEDIN_PUBLISHING_ENABLED=false).',
         403
       );
+    }
+    // Same rule as Content Studio: the CRM's global dry run also stops a direct share, and unreadable flags stop it too.
+    let flags;
+    try {
+      flags = await crmHealthService.getPublishingFlagsStrict();
+    } catch {
+      throw createHttpError('Could not read the publishing settings. Please try again.', 503);
+    }
+    if (flags.dryRunGlobal) {
+      throw createHttpError("LinkedIn publishing is off: the CRM's global dry run is on. Nothing was sent.", 403);
     }
 
     let conn = await this.adapter.ensureValidConnection('member');
@@ -704,7 +728,7 @@ export class LinkedInService {
           action: 'LINKEDIN_DIRECT_POST_PUBLISHED',
           entity: result.postUrn || (savedPost?.id ? `ContentPost #${savedPost.id}` : 'LinkedInDirectPost'),
           details: `Published direct message to LinkedIn feed and saved to DB. URN: ${result.postUrn || 'none'}`,
-          metadata: { postUrl: result.postUrl, dbPostId: savedPost?.id || null },
+          metadata: { postUrl: result.postUrl, dbPostId: savedPost?.id || null, workspace: 'lionel_eersteling' },
         },
       });
     } catch {

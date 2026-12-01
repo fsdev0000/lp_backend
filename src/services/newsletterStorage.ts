@@ -2,15 +2,45 @@ import { getSupabaseClient } from './supabaseStorageService';
 
 export const NEWSLETTER_BUCKET = 'news-letter';
 
+/** A campaign key / issue month: YYYY-MM. */
+export const NEWSLETTER_MONTH_PATTERN = /^\d{4}-(0[1-9]|1[0-2])$/;
+
+/**
+ * The PDF source of a campaign: its pdfPath, or its month key when the path is empty or only a month folder
+ * ('2027/01'), which can't be signed.
+ */
+export function normalizeNewsletterPdfSource(pdfPath: string | null | undefined, campaignKey: string): string {
+  const path = (pdfPath || '').trim();
+  return !path || /^(news-letter\/)?\d{4}\/\d{2}\/?$/.test(path) ? campaignKey : path;
+}
+
+/**
+ * Permanent link to a month's issue. The API redirects it to a fresh signed URL on every click, so links in
+ * emails never expire (signed URLs last 30 days).
+ */
+export function getNewsletterIssueLink(month: string): string {
+  const apiBase = (process.env.API_URL || process.env.FRONTEND_URL || '').replace(/\/$/, '');
+  return `${apiBase}/api/v1/newsletter/pdf?month=${encodeURIComponent(month)}`;
+}
+
+/** The issue new subscribers get with the welcome and Issue #1 emails: NEWSLETTER_WELCOME_ISSUE (YYYY-MM). */
+export function getWelcomeIssueMonth(): string {
+  const configured = (process.env.NEWSLETTER_WELCOME_ISSUE || '').trim();
+  return NEWSLETTER_MONTH_PATTERN.test(configured) ? configured : '2026-10';
+}
+
 /**
  * Resolves the Supabase Storage PDF path and generates a signed URL.
  * Automatically handles:
  * - Direct relative path (e.g. '2026/10/NEWSLETTER_DESKTOP_FINAL_REVISED.pdf')
  * - Bucket-prefixed path (e.g. 'news-letter/2026/10/NEWSLETTER_DESKTOP_FINAL_REVISED.pdf')
  * - Campaign key derivation (e.g. '2026-10' -> searches '2026/10')
+ * With `exactMonth`, a campaign key resolves only to that month's own PDF: no earlier month, no default file
+ * (a send or a month link must never get another issue).
  */
 export async function getNewsletterPdfAttachmentUrl(
-  pathOrCampaignKey?: string | null
+  pathOrCampaignKey?: string | null,
+  options: { exactMonth?: boolean } = {}
 ): Promise<string | null> {
   try {
     const supabase = await getSupabaseClient();
@@ -34,6 +64,9 @@ export async function getNewsletterPdfAttachmentUrl(
 
     // If path is empty or a campaign key format like '2026-10'
     if (!targetPath || /^20\d\d-\d\d$/.test(targetPath)) {
+      if (options.exactMonth && !targetPath) {
+        return null;
+      }
       const now = new Date();
       const defaultYear = now.getUTCFullYear();
       const defaultMonth = now.getUTCMonth() + 1;
@@ -43,7 +76,8 @@ export async function getNewsletterPdfAttachmentUrl(
       let resolvedFile: string | null = null;
 
       // Check target month; if empty, fall back to the latest available preceding month (up to 12 months)
-      for (let i = 0; i < 12; i++) {
+      const monthsToSearch = options.exactMonth ? 1 : 12;
+      for (let i = 0; i < monthsToSearch; i++) {
         const folderPath = `${targetYear}/${String(targetMonth).padStart(2, '0')}`;
         try {
           const { data: files, error } = await supabase.storage.from(NEWSLETTER_BUCKET).list(folderPath);
@@ -71,6 +105,8 @@ export async function getNewsletterPdfAttachmentUrl(
 
       if (resolvedFile) {
         targetPath = resolvedFile;
+      } else if (options.exactMonth) {
+        return null;
       } else {
         // Fallback default convention
         targetPath = '2026/11/NEWSLETTER NOVEMBER.pdf';

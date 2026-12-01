@@ -1,4 +1,5 @@
 import dotenv from 'dotenv';
+import { AsyncLocalStorage } from 'async_hooks';
 import { getSecret } from './secrets';
 dotenv.config();
 
@@ -17,6 +18,43 @@ async function ghlHeaders() {
   };
 }
 
+/**
+ * The contact GHL holds for this email, or null when there is none (the same search as the Unmasked duplicate
+ * check). Throws when GHL doesn't answer, so nothing is written without knowing.
+ */
+async function findContactByEmail(email: string, locationId: string, headers: Record<string, string>): Promise<any | null> {
+  const wanted = email.trim().toLowerCase();
+  const res = await fetch(
+    `${GHL_BASE}/contacts/?locationId=${encodeURIComponent(locationId)}&query=${encodeURIComponent(wanted)}`,
+    { headers }
+  );
+  if (!res.ok) {
+    throw new Error(`Contact lookup failed (${res.status}): ${(await res.text().catch(() => '')).slice(0, 300)}`);
+  }
+  const data: any = await res.json();
+  const contacts: any[] = Array.isArray(data?.contacts) ? data.contacts : [];
+  return contacts.find((c) => String(c?.email || '').trim().toLowerCase() === wanted) || null;
+}
+
+/** Adds tags to a contact and keeps the tags it has. */
+export async function addContactTags(contactId: string, tags: string[]): Promise<void> {
+  const headers = await ghlHeaders();
+  const res = await fetch(`${GHL_BASE}/contacts/${encodeURIComponent(contactId)}/tags`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ tags }),
+  });
+  if (!res.ok) {
+    throw new Error(`Adding contact tags failed (${res.status}): ${(await res.text().catch(() => '')).slice(0, 300)}`);
+  }
+}
+
+/**
+ * Public forms send whatever a visitor typed, and anyone can type anyone's email. So an existing contact's name,
+ * phone and company are only filled in where GHL has none, and tags are added with the add-tag call
+ * (POST /contacts/{id}/tags): nothing here shows whether upsert merges a `tags` list or replaces the contact's tags,
+ * which would wipe tags such as Newsletter or unmasked-private.
+ */
 export async function upsertContact(payload: {
   email: string;
   firstName?: string;
@@ -27,7 +65,7 @@ export async function upsertContact(payload: {
   tags?: string[];
   howDidYouHear?: string;
   attribution?: Record<string, any>;
-  customFields?: { id?: string; key?: string; name?: string; value: any }[];
+  customFields?: { id?: string; key?: string; name?: string; value?: any; field_value?: any }[];
 }) {
   const locationId = await getSecret('GHL_LOCATION_ID');
   if (!locationId) throw new Error('GHL_LOCATION_ID not configured in Vault or env');
@@ -60,22 +98,27 @@ export async function upsertContact(payload: {
     if (ltLanding) formattedCustomFields.push({ name: 'Latest Landing Page', value: ltLanding });
   }
 
+  const headers = await ghlHeaders();
+  const existing = await findContactByEmail(payload.email, locationId, headers);
+  const isEmpty = (value: unknown) => value === undefined || value === null || String(value).trim() === '';
+
   const body: any = {
     locationId,
     email: payload.email,
-    firstName: payload.firstName,
-    lastName: payload.lastName,
-    phone: payload.phone,
-    companyName: payload.companyName,
     source: payload.source || 'Leaders Performance Website',
-    tags: payload.tags || ['Scan Lead'],
   };
+  // The name as a whole, so a stored first name never gets someone else's last name.
+  if (!existing || (isEmpty(existing.firstName) && isEmpty(existing.lastName))) {
+    if (payload.firstName) body.firstName = payload.firstName;
+    if (payload.lastName) body.lastName = payload.lastName;
+  }
+  if (payload.phone && (!existing || isEmpty(existing.phone))) body.phone = payload.phone;
+  if (payload.companyName && (!existing || isEmpty(existing.companyName))) body.companyName = payload.companyName;
 
   if (formattedCustomFields.length > 0) {
     body.customFields = formattedCustomFields;
   }
 
-  const headers = await ghlHeaders();
   const res = await fetch(`${GHL_BASE}/contacts/upsert`, {
     method: 'POST',
     headers,
@@ -88,7 +131,22 @@ export async function upsertContact(payload: {
   }
   
   const data: any = await res.json();
-  return data.contact?.id;
+  const contactId = data.contact?.id;
+  const tags = payload.tags || ['Scan Lead'];
+  if (contactId && tags.length > 0) {
+    await addContactTags(contactId, tags);
+  }
+  return contactId;
+}
+
+// Lets a caller see which sends GHL accepted inside a helper that only logs its errors (the email.ts senders).
+const emailSendWatch = new AsyncLocalStorage<{ sentTo: string[]; failures: string[] }>();
+
+/** Runs `run` and returns the contact ids GHL accepted an email for during it, and the send errors. */
+export async function watchEmailSends(run: () => Promise<unknown>): Promise<{ sentTo: string[]; failures: string[] }> {
+  const watch = { sentTo: [] as string[], failures: [] as string[] };
+  await emailSendWatch.run(watch, run);
+  return watch;
 }
 
 export async function sendEmail(
@@ -96,7 +154,27 @@ export async function sendEmail(
   subject: string,
   html: string,
   emailHeaders?: Record<string, string>,
-  attachments?: string[]
+  attachments?: string[],
+  emailFrom?: string
+) {
+  const watch = emailSendWatch.getStore();
+  try {
+    const result = await deliverEmail(contactId, subject, html, emailHeaders, attachments, emailFrom);
+    watch?.sentTo.push(contactId);
+    return result;
+  } catch (err: any) {
+    watch?.failures.push(String(err?.message || err));
+    throw err;
+  }
+}
+
+async function deliverEmail(
+  contactId: string,
+  subject: string,
+  html: string,
+  emailHeaders?: Record<string, string>,
+  attachments?: string[],
+  emailFrom?: string
 ) {
   // ─── IRONCLAD DEV/TEST SAFEGUARD ───────────────────────────────────────────
   // Strictly prevent automated test emails from spamming Lionel or real inboxes
@@ -127,6 +205,9 @@ export async function sendEmail(
   }
   if (attachments && attachments.length > 0) {
     payload.attachments = attachments;
+  }
+  if (emailFrom) {
+    payload.emailFrom = emailFrom;
   }
   const res = await fetch(`${GHL_BASE}/conversations/messages`, {
     method: 'POST',
@@ -299,20 +380,35 @@ export async function bookAppointment(
   const data: any = await res.json();
   if (!res.ok) throw new Error(`Appointment creation failed: ${JSON.stringify(data)}`);
   
-  // Move to booked stage
+  // Move to booked stage: the contact's open opportunity in this pipeline (the scan's "New Lead") is moved; a new
+  // one is created only when there is none.
   try {
-    await fetch(`${GHL_BASE}/opportunities/`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({
-        pipelineId: PIPELINE_ID,
-        locationId,
-        pipelineStageId: STAGE_CALL_BOOKED,
-        contactId,
-        name: title,
-        status: 'open',
-      }),
-    });
+    const openOpps = await getOpenOpportunitiesForContact(contactId);
+    const existing = openOpps.find((o: any) => o?.pipelineId === PIPELINE_ID && o?.id);
+    const oppRes = existing
+      ? await fetch(`${GHL_BASE}/opportunities/${encodeURIComponent(existing.id)}`, {
+          method: 'PUT',
+          headers,
+          body: JSON.stringify({
+            pipelineId: PIPELINE_ID,
+            pipelineStageId: STAGE_CALL_BOOKED,
+          }),
+        })
+      : await fetch(`${GHL_BASE}/opportunities/`, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({
+            pipelineId: PIPELINE_ID,
+            locationId,
+            pipelineStageId: STAGE_CALL_BOOKED,
+            contactId,
+            name: title,
+            status: 'open',
+          }),
+        });
+    if (!oppRes.ok) {
+      console.error(`Failed to move opportunity to booked stage (${oppRes.status}):`, await oppRes.text().catch(() => ''));
+    }
   } catch (e) {
     console.error('Failed to move opportunity to booked stage:', e);
   }
@@ -349,6 +445,23 @@ export async function updateAppointment(
 
   const data: any = await res.json();
   if (!res.ok) throw new Error(`Appointment update failed: ${JSON.stringify(data)}`);
+  return data;
+}
+
+export async function cancelAppointment(appointmentId: string) {
+  const calendarId = await getSecret('GHL_CALENDAR_ID');
+  const headers = await ghlHeaders();
+  const res = await fetch(`${GHL_BASE}/calendars/events/appointments/${encodeURIComponent(appointmentId)}`, {
+    method: 'PUT',
+    headers,
+    body: JSON.stringify({
+      calendarId,
+      appointmentStatus: 'cancelled',
+    }),
+  });
+
+  const data: any = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(`Appointment cancellation failed: ${JSON.stringify(data)}`);
   return data;
 }
 
@@ -407,6 +520,10 @@ export async function createOpportunityWithDedup(contactId: string, title: strin
             }),
         });
         const oppData = await res.json().catch(() => ({}));
+        if (!res.ok) {
+            console.error(`Failed to create opportunity (${res.status}):`, JSON.stringify(oppData).slice(0, 300));
+            return null;
+        }
         return { duplicated: false, createdId: (oppData as any)?.opportunity?.id };
     } catch (e) {
         console.error('Failed to create opportunity with dedup:', e);
@@ -418,7 +535,7 @@ export async function createOpportunity(contactId: string, title: string) {
     const locationId = await getSecret('GHL_LOCATION_ID');
     const headers = await ghlHeaders();
     try {
-        await fetch(`${GHL_BASE}/opportunities/`, {
+        const res = await fetch(`${GHL_BASE}/opportunities/`, {
             method: 'POST',
             headers,
             body: JSON.stringify({
@@ -430,6 +547,9 @@ export async function createOpportunity(contactId: string, title: string) {
                 status: 'open',
             }),
         });
+        if (!res.ok) {
+            console.error(`Failed to create opportunity (${res.status}):`, await res.text().catch(() => ''));
+        }
     } catch (e) {
         console.error('Failed to create opportunity:', e);
     }

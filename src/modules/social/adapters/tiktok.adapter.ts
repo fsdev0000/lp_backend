@@ -1,6 +1,6 @@
 import { createHash, randomBytes } from 'crypto';
 import { socialPrisma } from './linkedin.adapter';
-import { safeEncryptToken, safeDecryptToken } from '../../automation/crypto/tokenCrypto';
+import { safeEncryptToken, safeDecryptToken, TokenDecryptError } from '../../automation/crypto/tokenCrypto';
 
 export const TIKTOK_PLATFORM = 'TIKTOK';
 export const TIKTOK_DEFAULT_SCOPES = [
@@ -54,7 +54,21 @@ export interface TikTokVideoItem {
   shares: number | null;
 }
 
+function tiktokApiError(message: string, statusCode: number): Error & { statusCode: number } {
+  const err = new Error(message) as Error & { statusCode: number };
+  err.statusCode = statusCode;
+  return err;
+}
+
+type TikTokConnectionWithTokens = Awaited<ReturnType<typeof socialPrisma.socialAccountConnection.update>> & {
+  accessToken: string;
+  refreshToken: string | null;
+};
+
 export class TikTokAdapter {
+  // One token refresh at a time: TikTok invalidates the old refresh token, so parallel refreshes can save a dead one.
+  private static refreshInFlight: Promise<TikTokConnectionWithTokens> | null = null;
+
   private getCredentials() {
     return {
       clientKey:
@@ -216,7 +230,7 @@ export class TikTokAdapter {
 
     if (!res.ok) {
       const errText = await res.text();
-      throw new Error(`TikTok UserInfo error ${res.status}: ${errText}`);
+      throw tiktokApiError(`TikTok UserInfo error ${res.status}: ${errText}`, res.status);
     }
 
     const json = (await res.json()) as any;
@@ -268,8 +282,10 @@ export class TikTokAdapter {
       }),
     });
 
+    // A failed list (e.g. a missing video.list scope) is an error, not "no videos".
     if (!res.ok) {
-      return [];
+      const errText = await res.text().catch(() => '');
+      throw tiktokApiError(`TikTok video list error ${res.status}: ${errText}`, res.status);
     }
 
     const json = (await res.json()) as any;
@@ -306,7 +322,7 @@ export class TikTokAdapter {
       privacyLevel?: string;
       mode?: 'DIRECT' | 'DRAFT';
     }
-  ): Promise<{ publishId: string | null; mode: 'DIRECT' | 'DRAFT' }> {
+  ): Promise<{ publishId: string | null; mode: 'DIRECT' | 'DRAFT'; isDraft: boolean }> {
     if (!isTikTokPublishingEnabled()) {
       const err: any = new Error(
         'TikTok publishing is currently disabled (TIKTOK_PUBLISHING_ENABLED=false).'
@@ -321,6 +337,8 @@ export class TikTokAdapter {
         ? 'https://open.tiktokapis.com/v2/post/publish/inbox/video/init/'
         : 'https://open.tiktokapis.com/v2/post/publish/video/init/';
 
+    // DRAFT goes to the creator's TikTok inbox: TikTok's inbox API takes no caption, and the video is not public
+    // until it is finished in the app. Callers must not treat it as published (isDraft).
     const body =
       mode === 'DRAFT'
         ? {
@@ -364,6 +382,7 @@ export class TikTokAdapter {
     return {
       publishId: json?.data?.publish_id || null,
       mode,
+      isDraft: mode === 'DRAFT',
     };
   }
 
@@ -387,28 +406,7 @@ export class TikTokAdapter {
         if (expiresInMs < 60 * 60 * 1000) {
           try {
             console.log('[TikTokAdapter] Proactively refreshing expiring TikTok access token...');
-            const refreshed = await this.refreshAccessToken(conn.refreshToken);
-            const expiresAt = new Date(Date.now() + (refreshed.expires_in || 86400) * 1000);
-            const encAccess = safeEncryptToken(refreshed.access_token) || refreshed.access_token;
-            const encRefresh = (refreshed.refresh_token || conn.refreshToken)
-              ? (safeEncryptToken(refreshed.refresh_token || conn.refreshToken) || (refreshed.refresh_token || conn.refreshToken))
-              : null;
-
-            const updated = await socialPrisma.socialAccountConnection.update({
-              where: { platform: TIKTOK_PLATFORM },
-              data: {
-                accessToken: encAccess,
-                refreshToken: encRefresh,
-                tokenExpiresAt: expiresAt,
-                status: 'HEALTHY',
-                lastSyncAt: new Date(),
-              },
-            });
-            return {
-              ...updated,
-              accessToken: refreshed.access_token,
-              refreshToken: refreshed.refresh_token || conn.refreshToken,
-            };
+            return await this.refreshConnection(conn.accessToken);
           } catch (refErr: any) {
             console.warn('[TikTokAdapter] Proactive token refresh failed:', refErr?.message);
           }
@@ -416,9 +414,58 @@ export class TikTokAdapter {
       }
 
       return conn;
-    } catch {
+    } catch (err) {
+      if (err instanceof TokenDecryptError) throw err;
       return null;
     }
+  }
+
+  /**
+   * Refreshes the stored TikTok token, one refresh at a time per process. Re-reads the row first: if another
+   * process or environment already refreshed it, that token is used instead of refreshing again. Only the token
+   * fields change, so scopes, avatar and metadata are kept.
+   */
+  public async refreshConnection(currentAccessToken: string): Promise<TikTokConnectionWithTokens> {
+    if (!TikTokAdapter.refreshInFlight) {
+      TikTokAdapter.refreshInFlight = this.refreshStoredToken(currentAccessToken).finally(() => {
+        TikTokAdapter.refreshInFlight = null;
+      });
+    }
+    return TikTokAdapter.refreshInFlight;
+  }
+
+  private async refreshStoredToken(currentAccessToken: string): Promise<TikTokConnectionWithTokens> {
+    const row = await socialPrisma.socialAccountConnection.findUnique({
+      where: { platform: TIKTOK_PLATFORM },
+    });
+    if (!row) {
+      throw new Error('TikTok account is not connected');
+    }
+
+    const storedAccess = safeDecryptToken(row.accessToken) || '';
+    const storedRefresh = row.refreshToken ? safeDecryptToken(row.refreshToken) || null : null;
+    const storedValidMs = row.tokenExpiresAt ? new Date(row.tokenExpiresAt).getTime() - Date.now() : 0;
+    if (storedAccess && storedAccess !== currentAccessToken && storedValidMs > 60 * 60 * 1000) {
+      return { ...row, accessToken: storedAccess, refreshToken: storedRefresh };
+    }
+
+    if (!storedRefresh) {
+      throw new Error('TikTok connection has no refresh token; reconnect TikTok.');
+    }
+
+    const refreshed = await this.refreshAccessToken(storedRefresh);
+    const nextRefresh = refreshed.refresh_token || storedRefresh;
+    const updated = await socialPrisma.socialAccountConnection.update({
+      where: { platform: TIKTOK_PLATFORM },
+      data: {
+        accessToken: safeEncryptToken(refreshed.access_token) || refreshed.access_token,
+        refreshToken: safeEncryptToken(nextRefresh) || nextRefresh,
+        tokenExpiresAt: new Date(Date.now() + (refreshed.expires_in || 86400) * 1000),
+        status: 'HEALTHY',
+        lastSyncAt: new Date(),
+      },
+    });
+    return { ...updated, accessToken: refreshed.access_token, refreshToken: nextRefresh };
   }
 
   public async saveConnection(data: {

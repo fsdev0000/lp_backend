@@ -1,9 +1,7 @@
 import { Request } from 'express';
-import { PrismaClient } from '@prisma/client';
-import { randomUUID } from 'crypto';
+import { prisma } from '../utils/prisma';
+import { randomUUID, createHmac } from 'crypto';
 import { upsertContact } from './ghl';
-
-const prisma = new PrismaClient();
 
 export const HOW_DID_YOU_HEAR_OPTIONS = [
   'Google / Search',
@@ -60,6 +58,8 @@ export interface VisitorAttributionPayload {
   device?: string;
   first_touch?: any;
   latest_touch?: any;
+  // The website's consent record (consent log); when given, the visit is stored only with analytics consent.
+  consentId?: string;
 }
 
 export interface LeadConversionAttributionPayload {
@@ -106,6 +106,7 @@ export async function ensureAttributionTable(): Promise<void> {
           lead_form TEXT,
           how_did_you_hear TEXT,
           ghl_contact_id TEXT,
+          host TEXT,
           created_at TIMESTAMP WITH TIME ZONE DEFAULT NOW(),
           updated_at TIMESTAMP WITH TIME ZONE DEFAULT NOW()
         )
@@ -143,6 +144,56 @@ export function extractClientIp(req: Request): string {
   }
   if (realIp) return realIp.trim();
   return req.socket?.remoteAddress || req.ip || 'unknown';
+}
+
+/**
+ * Pseudonymous IP for storage: HMAC-SHA256 with IP_HASH_SECRET, first 16 hex characters. Without the secret no
+ * IP is stored at all (an unsalted hash of an IPv4 address can be reversed by trying them all).
+ */
+export function pseudonymizeIp(ip?: string | null): string | null {
+  const secret = (process.env.IP_HASH_SECRET || '').trim();
+  const clean = (ip || '').trim();
+  if (!secret || !clean || clean === 'unknown') return null;
+  return createHmac('sha256', secret).update(clean).digest('hex').substring(0, 16);
+}
+
+/**
+ * The website host a request came from (Origin, else Referer), for example 'leadersperformance.ae' or
+ * 'staging.leadersperformance.ae'. Null without either header (server-side posts and syncs).
+ */
+export function siteHostFromRequest(req?: Request): string | null {
+  if (!req) return null;
+  for (const name of ['origin', 'referer']) {
+    const raw = req.headers[name];
+    const value = Array.isArray(raw) ? raw[0] : raw;
+    if (!value || value === 'null') continue;
+    try {
+      const host = new URL(value).host.toLowerCase();
+      if (host && host.length <= 255) return host;
+    } catch {
+      // not a URL: try the next header
+    }
+  }
+  return null;
+}
+
+/**
+ * Whether a consent record allows analytics now. `consentRef` is the website's consent id, or the id the consent
+ * log returned for one of its entries; the latest logged choice decides, so a later withdrawal wins.
+ */
+export async function hasAnalyticsConsent(consentRef: string): Promise<boolean> {
+  try {
+    const entry = await prisma.consentAuditLog.findUnique({ where: { id: consentRef }, select: { consentId: true } });
+    const latest = await prisma.consentAuditLog.findFirst({
+      where: { consentId: entry?.consentId || consentRef },
+      orderBy: { createdAt: 'desc' },
+      select: { analytics: true, eventType: true },
+    });
+    return Boolean(latest?.analytics) && latest?.eventType !== 'WITHDRAW';
+  } catch (err: any) {
+    console.warn('[Attribution] Consent lookup notice:', err?.message || err);
+    return false;
+  }
 }
 
 export function extractClientLocation(req: Request): {
@@ -216,9 +267,11 @@ export async function recordVisitorAttribution(
   await ensureAttributionTable();
 
   const id = randomUUID();
-  const ipAddress = extractClientIp(req);
+  // Only a visit with a consent record (checked by the route) keeps a pseudonymised IP; others are stored without one.
+  const ipAddress = payload.consentId ? pseudonymizeIp(extractClientIp(req)) || undefined : undefined;
   const location = extractClientLocation(req);
   const userAgent = (req.headers['user-agent'] as string) || undefined;
+  const host = siteHostFromRequest(req) || undefined;
 
   // Item 2.1: Skip recording visits from automated link-checker bots, scanners, and crawlers
   if (isBotUserAgent(userAgent)) {
@@ -258,6 +311,7 @@ export async function recordVisitorAttribution(
           timezone,
           userAgent,
           device,
+          host,
         },
       });
     } else {
@@ -266,12 +320,12 @@ export async function recordVisitorAttribution(
         INSERT INTO attribution_visits (
           id, anonymous_id, module, landing_page, referrer,
           utm_source, utm_medium, utm_campaign, utm_term, utm_content,
-          ip_address, country, city, region, timezone, user_agent, device,
+          ip_address, country, city, region, timezone, user_agent, device, host,
           created_at, updated_at
         ) VALUES (
           $1, $2, $3, $4, $5,
           $6, $7, $8, $9, $10,
-          $11, $12, $13, $14, $15, $16, $17,
+          $11, $12, $13, $14, $15, $16, $17, $18,
           NOW(), NOW()
         )
       `,
@@ -291,7 +345,8 @@ export async function recordVisitorAttribution(
         location.region || null,
         timezone || null,
         userAgent || null,
-        device || null
+        device || null,
+        host || null
       );
     }
   } catch (err: any) {
@@ -340,77 +395,67 @@ export async function syncLeadAttribution(
     console.warn('[Attribution] Warning syncing to GoHighLevel CRM:', ghlErr?.message || ghlErr);
   }
 
-  // 2. Link/Update PostgreSQL Attribution Record
+  // 2. Store the inquiry as its own row, dated when it was sent. The visitor's earlier arrival row keeps its own
+  //    date and is never overwritten; attribution the payload lacks is taken from that latest arrival.
   try {
-    const ipAddress = req ? extractClientIp(req) : null;
+    const ipAddress = req ? pseudonymizeIp(extractClientIp(req)) : null;
     const location = req ? extractClientLocation(req) : {};
     const userAgent = req ? (req.headers['user-agent'] as string) : null;
 
-    // First attempt to update existing session matching anonymousId (Item 2.9: only update single converting visit)
-    let updatedCount = 0;
+    let arrival: Record<string, string | null> = {};
     if (anonymousId) {
-      const res = await prisma.$executeRawUnsafe(
+      const rows = await prisma.$queryRawUnsafe<any[]>(
         `
-        UPDATE attribution_visits
-        SET email = $1, lead_name = $2, lead_form = $3, how_did_you_hear = $4, ghl_contact_id = $5, updated_at = NOW()
-        WHERE id = (
-          SELECT id FROM attribution_visits
-          WHERE anonymous_id = $6
-          ORDER BY created_at DESC
-          LIMIT 1
-        )
+        SELECT landing_page, referrer, utm_source, utm_medium, utm_campaign, utm_term, utm_content
+        FROM attribution_visits
+        WHERE anonymous_id = $1
+        ORDER BY created_at DESC
+        LIMIT 1
       `,
-        normalizedEmail,
-        payload.leadName || null,
-        payload.leadForm,
-        howDidYouHear || null,
-        ghlContactId || null,
         anonymousId
       );
-      updatedCount = typeof res === 'number' ? res : 0;
+      arrival = rows?.[0] || {};
     }
 
-    // If no row was updated, insert a new record for this lead conversion
-    if (updatedCount === 0) {
-      const id = randomUUID();
-      await prisma.$executeRawUnsafe(
-        `
-        INSERT INTO attribution_visits (
-          id, anonymous_id, module, landing_page, referrer,
-          utm_source, utm_medium, utm_campaign, utm_term, utm_content,
-          ip_address, country, city, region, user_agent,
-          email, lead_name, lead_form, how_did_you_hear, ghl_contact_id,
-          created_at, updated_at
-        ) VALUES (
-          $1, $2, $3, $4, $5,
-          $6, $7, $8, $9, $10,
-          $11, $12, $13, $14, $15,
-          $16, $17, $18, $19, $20,
-          NOW(), NOW()
-        )
-      `,
-        id,
-        anonymousId || null,
-        payload.leadForm,
-        attr.landing_page || '/',
-        attr.referrer || null,
-        attr.utm_source || null,
-        attr.utm_medium || null,
-        attr.utm_campaign || null,
-        attr.utm_term || null,
-        attr.utm_content || null,
-        ipAddress || null,
-        location.country || null,
-        location.city || null,
-        location.region || null,
-        userAgent || null,
-        normalizedEmail,
-        payload.leadName || null,
-        payload.leadForm,
-        howDidYouHear || null,
-        ghlContactId || null
-      );
-    }
+    const id = randomUUID();
+    await prisma.$executeRawUnsafe(
+      `
+      INSERT INTO attribution_visits (
+        id, anonymous_id, module, landing_page, referrer,
+        utm_source, utm_medium, utm_campaign, utm_term, utm_content,
+        ip_address, country, city, region, user_agent,
+        email, lead_name, lead_form, how_did_you_hear, ghl_contact_id, host,
+        created_at, updated_at
+      ) VALUES (
+        $1, $2, $3, $4, $5,
+        $6, $7, $8, $9, $10,
+        $11, $12, $13, $14, $15,
+        $16, $17, $18, $19, $20, $21,
+        NOW(), NOW()
+      )
+    `,
+      id,
+      anonymousId || null,
+      payload.leadForm,
+      attr.landing_page || arrival.landing_page || '/',
+      attr.referrer || arrival.referrer || null,
+      attr.utm_source || arrival.utm_source || null,
+      attr.utm_medium || arrival.utm_medium || null,
+      attr.utm_campaign || arrival.utm_campaign || null,
+      attr.utm_term || arrival.utm_term || null,
+      attr.utm_content || arrival.utm_content || null,
+      ipAddress || null,
+      location.country || null,
+      location.city || null,
+      location.region || null,
+      userAgent || null,
+      normalizedEmail,
+      payload.leadName || null,
+      payload.leadForm,
+      howDidYouHear || null,
+      ghlContactId || null,
+      siteHostFromRequest(req)
+    );
   } catch (dbErr: any) {
     console.error('[Attribution] Notice saving lead attribution to DB:', dbErr?.message || dbErr);
   }

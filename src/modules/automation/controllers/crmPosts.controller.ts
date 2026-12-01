@@ -1,9 +1,20 @@
+import fs from 'fs';
 import { Request, Response } from 'express';
+import multer from 'multer';
 import { crmPostsService } from '../review/crmPosts.service';
 import { publisherService } from '../publisher/publisher.service';
 import { InvalidTransitionError } from '../state/transition';
 import { FatalError } from '../publisher/adapters/base.adapter';
 import { normalizeWorkspace } from '../../../middleware/crmRoleAuth';
+
+/**
+ * Multipart upload for POST /posts/:id/media: the file is written to a temp file (in the OS temp folder) while it
+ * arrives instead of being held in memory (B89). One file of up to 100 MB, and a few text fields.
+ */
+export const crmMediaUpload = multer({
+  storage: multer.diskStorage({}),
+  limits: { fileSize: 100 * 1024 * 1024, files: 1, fields: 10 },
+});
 
 function handleControllerError(res: Response, err: any, fallbackMessage: string): void {
   if (err?.statusCode === 401) {
@@ -68,6 +79,17 @@ export class CrmPostsController {
           workspace = norm;
         } else if (allowed.length === 1) {
           workspace = allowed[0];
+        } else if (allowed.length === 0) {
+          // No brand assigned: nothing to see (never every brand's posts).
+          const limit = Math.min(Math.max(Number(req.query.limit) || 25, 1), 100);
+          res.status(200).json({
+            success: true,
+            data: {
+              items: [],
+              pagination: { page: Math.max(Number(req.query.page) || 1, 1), limit, total: 0, totalPages: 1 },
+            },
+          });
+          return;
         }
       }
 
@@ -142,17 +164,19 @@ export class CrmPostsController {
   };
 
   public uploadMedia = async (req: Request, res: Response): Promise<void> => {
+    const file = (req as any).file;
     try {
       const postId = String(req.params.id || '').trim();
-      const file = (req as any).file;
 
       const fileName = file?.originalname || req.body?.fileName;
       const mimeType = file?.mimetype || req.body?.mimeType || 'application/octet-stream';
-      const base64Data = file?.buffer
-        ? file.buffer.toString('base64')
-        : req.body?.base64Data;
+      // A multipart file is passed as is (no base64 copy of up to 100 MB in memory); one on disk (crmMediaUpload)
+      // is passed by its path, so a MAIN file is streamed from disk instead of read into memory (B89).
+      const data: Buffer | undefined = file?.buffer;
+      const filePath: string | undefined = data ? undefined : file?.path;
+      const base64Data = data || filePath ? undefined : req.body?.base64Data;
 
-      if (!fileName || !base64Data) {
+      if (!fileName || (!data && !filePath && !base64Data)) {
         res.status(400).json({
           success: false,
           code: 'VALIDATION_ERROR',
@@ -166,10 +190,11 @@ export class CrmPostsController {
         {
           fileName,
           mimeType,
+          data,
+          filePath,
           base64Data,
           role: req.body?.role,
           position: req.body?.position !== undefined ? Number(req.body.position) : 0,
-          skipStoragePut: req.body?.skipStoragePut,
         },
         req.crmUser!
       );
@@ -180,6 +205,10 @@ export class CrmPostsController {
       });
     } catch (err) {
       handleControllerError(res, err, 'Failed to replace post media');
+    } finally {
+      if (file?.path) {
+        fs.promises.unlink(file.path).catch(() => undefined);
+      }
     }
   };
 
@@ -203,10 +232,23 @@ export class CrmPostsController {
   public approvePost = async (req: Request, res: Response): Promise<void> => {
     try {
       const postId = String(req.params.id || '').trim();
+      // The revision the approver saw (optional for older clients): approving fails if the post changed since.
+      const rawRevision = req.body?.revision;
+      const expectedRevision =
+        rawRevision !== undefined && rawRevision !== null && rawRevision !== '' ? Number(rawRevision) : undefined;
+      if (expectedRevision !== undefined && !Number.isInteger(expectedRevision)) {
+        res.status(400).json({
+          success: false,
+          code: 'VALIDATION_ERROR',
+          error: 'revision must be a whole number.',
+        });
+        return;
+      }
       const updated = await crmPostsService.approvePost(
         postId,
         req.crmUser!,
-        req.body?.comment
+        req.body?.comment,
+        expectedRevision
       );
       res.status(200).json({
         success: true,

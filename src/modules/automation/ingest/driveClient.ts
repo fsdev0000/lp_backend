@@ -1,5 +1,7 @@
 import path from 'path';
 import fs from 'fs';
+import { Readable } from 'stream';
+import type { ReadableStream as WebReadableStream } from 'stream/web';
 import { google, drive_v3 } from 'googleapis';
 import { parseXlsxBuffer, ParsedXlsxSheet } from './fileParsers';
 import { parseCalendarDateToYmd, parseCalendarTimeToHhMm } from './calendarParser';
@@ -140,50 +142,76 @@ export function parseAllCalendarSections(
 }
 
 /**
+ * Lists every child of a Drive folder, following `nextPageToken` (B124). Errors are thrown, never read as an
+ * empty folder.
+ */
+async function listAllChildren(
+  drive: drive_v3.Drive,
+  folderId: string,
+  fields: string
+): Promise<drive_v3.Schema$File[]> {
+  const files: drive_v3.Schema$File[] = [];
+  let pageToken: string | undefined;
+  let pages = 0;
+  do {
+    const res = await drive.files.list({
+      q: `'${folderId}' in parents and trashed = false`,
+      fields: `nextPageToken, files(${fields})`,
+      supportsAllDrives: true,
+      includeItemsFromAllDrives: true,
+      pageSize: 1000,
+      pageToken,
+    });
+    files.push(...(res.data.files || []));
+    pageToken = res.data.nextPageToken || undefined;
+    pages++;
+  } while (pageToken && pages < 100);
+  return files;
+}
+
+/**
  * Scans the Google Drive 07_Social_media directory structure and returns folder listings with file details.
+ * A folder whose listing fails is not returned as missing or empty: its path is added to `failedPaths`
+ * (with and without the social folder prefix) so callers leave the posts under it alone (B124).
  */
 export async function scanSocialMediaDriveFolders(
   drive: drive_v3.Drive,
   rootFolderId: string = process.env.DRIVE_ROOT_FOLDER_ID || '177ptcsSWKiBveriapQmPo1KQwFhsi44C',
-  options?: { fromDate?: string; toDate?: string }
+  options?: { fromDate?: string; toDate?: string; failedPaths?: string[] }
 ): Promise<DriveFolderListing[]> {
   const folderListings: DriveFolderListing[] = [];
+  const failedPaths = options?.failedPaths || [];
 
-  const rootChildren = await drive.files.list({
-    q: `'${rootFolderId}' in parents and trashed = false`,
-    fields: 'files(id, name, mimeType)',
-    supportsAllDrives: true,
-    includeItemsFromAllDrives: true,
-  });
+  const rootChildren = await listAllChildren(drive, rootFolderId, 'id, name, mimeType');
 
-  const socialFolder = (rootChildren.data.files || []).find(
+  const socialFolder = rootChildren.find(
     (f) => f.name && (f.name.includes('07_Social_media') || f.name.includes('Social'))
   );
 
   if (!socialFolder || !socialFolder.id) {
-    console.warn(`[GoogleDriveClient] Root social folder not found under ${rootFolderId}`);
-    return folderListings;
+    // Every post would read as "folder missing"; treat it as a failed listing instead
+    throw new Error(`Root social folder not found under ${rootFolderId}`);
   }
 
-  const platformFolders = await drive.files.list({
-    q: `'${socialFolder.id}' in parents and trashed = false`,
-    fields: 'files(id, name, mimeType)',
-    supportsAllDrives: true,
-    includeItemsFromAllDrives: true,
-  });
+  const recordFailure = (shortPath: string, err: any) => {
+    console.warn(`[GoogleDriveClient] Failed to list ${shortPath}:`, err?.message);
+    failedPaths.push(shortPath, `${socialFolder.name}/${shortPath}`);
+  };
 
-  for (const plat of platformFolders.data.files || []) {
+  const platformFolders = await listAllChildren(drive, socialFolder.id, 'id, name, mimeType');
+
+  for (const plat of platformFolders) {
     if (!plat.id || !plat.name) continue;
 
-    const subList = await drive.files.list({
-      q: `'${plat.id}' in parents and trashed = false`,
-      fields: 'files(id, name, mimeType)',
-      supportsAllDrives: true,
-      includeItemsFromAllDrives: true,
-      pageSize: 50,
-    });
+    let subList: drive_v3.Schema$File[];
+    try {
+      subList = await listAllChildren(drive, plat.id, 'id, name, mimeType');
+    } catch (err: any) {
+      recordFailure(plat.name, err);
+      continue;
+    }
 
-    for (const item of subList.data.files || []) {
+    for (const item of subList) {
       if (!item.id || !item.name) continue;
 
       if (/^\d{4}-\d{2}-\d{2}$/.test(item.name)) {
@@ -191,7 +219,14 @@ export async function scanSocialMediaDriveFolders(
         if (options?.toDate && item.name > options.toDate) continue;
 
         // Direct date folder (e.g. 03_Youtube/2026-11-05 or 04_Tiktok/2026-11-05)
-        const { files, subfolders } = await listDateFolderContents(drive, item.id);
+        let contents: { files: DriveFileInput[]; subfolders: DriveSubfolderInput[] };
+        try {
+          contents = await listDateFolderContents(drive, item.id);
+        } catch (err: any) {
+          recordFailure(`${plat.name}/${item.name}`, err);
+          continue;
+        }
+        const { files, subfolders } = contents;
 
         folderListings.push({
           drivePath: `${plat.name}/${item.name}`,
@@ -207,20 +242,27 @@ export async function scanSocialMediaDriveFolders(
         });
       } else {
         // Category subfolder (e.g. 01_Linkedin/01_Quotes, 02_Instagram/02_Photo)
-        const dateFolders = await drive.files.list({
-          q: `'${item.id}' in parents and trashed = false`,
-          fields: 'files(id, name, mimeType)',
-          supportsAllDrives: true,
-          includeItemsFromAllDrives: true,
-          pageSize: 50,
-        });
+        let dateFolders: drive_v3.Schema$File[];
+        try {
+          dateFolders = await listAllChildren(drive, item.id, 'id, name, mimeType');
+        } catch (err: any) {
+          recordFailure(`${plat.name}/${item.name}`, err);
+          continue;
+        }
 
-        for (const df of dateFolders.data.files || []) {
+        for (const df of dateFolders) {
           if (df.id && df.name && /^\d{4}-\d{2}-\d{2}$/.test(df.name)) {
             if (options?.fromDate && df.name < options.fromDate) continue;
             if (options?.toDate && df.name > options.toDate) continue;
 
-            const { files, subfolders } = await listDateFolderContents(drive, df.id);
+            let contents: { files: DriveFileInput[]; subfolders: DriveSubfolderInput[] };
+            try {
+              contents = await listDateFolderContents(drive, df.id);
+            } catch (err: any) {
+              recordFailure(`${plat.name}/${item.name}/${df.name}`, err);
+              continue;
+            }
+            const { files, subfolders } = contents;
 
             folderListings.push({
               drivePath: `${plat.name}/${item.name}/${df.name}`,
@@ -245,6 +287,7 @@ export async function scanSocialMediaDriveFolders(
 
 /**
  * Lists all files and any carousel subfolders inside a specific date folder.
+ * Throws when a listing fails, so a Drive error is never read as an empty folder (B124).
  */
 async function listDateFolderContents(
   drive: drive_v3.Drive,
@@ -252,88 +295,65 @@ async function listDateFolderContents(
 ): Promise<{ files: DriveFileInput[]; subfolders: DriveSubfolderInput[] }> {
   const files: DriveFileInput[] = [];
   const subfolders: DriveSubfolderInput[] = [];
+  const fileFields = 'id, name, mimeType, size, md5Checksum, modifiedTime';
 
-  try {
-    const res = await drive.files.list({
-      q: `'${folderId}' in parents and trashed = false`,
-      fields: 'files(id, name, mimeType, size, md5Checksum, modifiedTime)',
-      supportsAllDrives: true,
-      includeItemsFromAllDrives: true,
-      pageSize: 100,
-    });
+  for (const f of await listAllChildren(drive, folderId, fileFields)) {
+    if (!f.id || !f.name) continue;
 
-    for (const f of res.data.files || []) {
-      if (!f.id || !f.name) continue;
-
-      if (f.mimeType === 'application/vnd.google-apps.folder') {
-        // Subfolder (e.g. Carousel subfolder)
-        try {
-          const subRes = await drive.files.list({
-            q: `'${f.id}' in parents and trashed = false`,
-            fields: 'files(id, name, mimeType, size, md5Checksum, modifiedTime)',
-            supportsAllDrives: true,
-            includeItemsFromAllDrives: true,
-            pageSize: 50,
-          });
-          const subFiles: DriveFileInput[] = (subRes.data.files || []).map((sf) => ({
-            id: sf.id || 'drive_file',
-            name: sf.name || '',
-            mimeType: sf.mimeType || 'application/octet-stream',
-            size: Number(sf.size || 0),
-            md5Checksum: sf.md5Checksum || undefined,
-            modifiedTime: sf.modifiedTime || undefined,
-          }));
-          subfolders.push({
-            id: f.id,
-            name: f.name,
-            files: subFiles,
-          });
-        } catch (subErr: any) {
-          console.warn(`[GoogleDriveClient] Failed to list carousel subfolder ${f.name}:`, subErr?.message);
-        }
-      } else {
-        files.push({
-          id: f.id,
-          name: f.name,
-          mimeType: f.mimeType || 'application/octet-stream',
-          size: Number(f.size || 0),
-          md5Checksum: f.md5Checksum || undefined,
-          modifiedTime: f.modifiedTime || undefined,
-        });
-      }
+    if (f.mimeType === 'application/vnd.google-apps.folder') {
+      // Subfolder (e.g. Carousel subfolder)
+      const subFiles: DriveFileInput[] = (await listAllChildren(drive, f.id, fileFields)).map((sf) => ({
+        id: sf.id || 'drive_file',
+        name: sf.name || '',
+        mimeType: sf.mimeType || 'application/octet-stream',
+        size: Number(sf.size || 0),
+        md5Checksum: sf.md5Checksum || undefined,
+        modifiedTime: sf.modifiedTime || undefined,
+      }));
+      subfolders.push({
+        id: f.id,
+        name: f.name,
+        files: subFiles,
+      });
+    } else {
+      files.push({
+        id: f.id,
+        name: f.name,
+        mimeType: f.mimeType || 'application/octet-stream',
+        size: Number(f.size || 0),
+        md5Checksum: f.md5Checksum || undefined,
+        modifiedTime: f.modifiedTime || undefined,
+      });
     }
-  } catch (err: any) {
-    console.warn(`[GoogleDriveClient] Failed to list date folder contents for ${folderId}:`, err?.message);
   }
 
   return { files, subfolders };
 }
 
 /**
- * Downloads a file buffer from Google Drive.
+ * Opens a file on Google Drive as a stream, so it can go to storage without being held in memory whole (B128).
  * Handles binary files and exports Google Docs to DOCX format.
  */
-export async function downloadDriveFileBuffer(
+export async function openDriveFileStream(
   drive: drive_v3.Drive,
   fileId: string,
   mimeType?: string
-): Promise<Buffer> {
-  if (mimeType === 'application/vnd.google-apps.document') {
-    const exportRes = await drive.files.export(
-      {
-        fileId,
-        mimeType:
-          'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      },
-      { responseType: 'arraybuffer' }
-    );
-    return Buffer.from(exportRes.data as ArrayBuffer);
-  }
-
-  const getRes = await drive.files.get(
-    { fileId, alt: 'media', supportsAllDrives: true },
-    { responseType: 'arraybuffer' }
-  );
-  return Buffer.from(getRes.data as ArrayBuffer);
+): Promise<Readable> {
+  const res =
+    mimeType === 'application/vnd.google-apps.document'
+      ? await drive.files.export(
+        {
+          fileId,
+          mimeType:
+            'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        },
+        { responseType: 'stream' }
+      )
+      : await drive.files.get(
+        { fileId, alt: 'media', supportsAllDrives: true },
+        { responseType: 'stream' }
+      );
+  const data: unknown = res.data;
+  return data instanceof Readable ? data : Readable.fromWeb(data as WebReadableStream<Uint8Array>);
 }
 

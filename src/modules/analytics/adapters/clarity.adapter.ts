@@ -1,4 +1,4 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import {
   IClarityAdapter,
   ClarityUxMetrics,
@@ -9,8 +9,13 @@ import {
 } from './interfaces';
 import { getClarityWebsiteConfig, getAllClarityWebsites, ClarityWebsiteConfig } from '../config/clarity.config';
 import { LiveErrorBoundary } from './liveErrorBoundary';
+import { fetchWithTimeout } from './fetchWithTimeout';
+import { isLiveProduction } from '../../../config/appEnv';
 
-const prisma = new PrismaClient();
+/** Clarity's Data Export API allows 10 calls per project per day. */
+const CLARITY_DAILY_LIMIT = 10;
+/** Calls are counted over the last 24 hours, which stays within the limit whatever day boundary Clarity uses. */
+const QUOTA_WINDOW_MS = 24 * 60 * 60 * 1000;
 
 interface WebsiteCacheEntry {
   data: ClarityNormalizedMetrics;
@@ -18,13 +23,20 @@ interface WebsiteCacheEntry {
   lastSuccess: number;
 }
 
+interface QuotaSnapshot {
+  used: number;
+  remaining: number;
+}
+
 export class ClarityAdapter implements IClarityAdapter {
   private static cache: Record<string, WebsiteCacheEntry> = {};
-  private static quotaTracker: Record<string, { requestsToday: number; resetDate: string }> = {};
+  /** Fallback for the DB counter (calls in the last 24 hours, per website) when the DB can't be read. */
+  private static quotaCalls: Record<string, number[]> = {};
+  private static quotaLock: Promise<unknown> = Promise.resolve();
   private static lastAnomalyAlert: Record<string, number> = {};
 
-  // 2.5-hour cache TTL (150 minutes) so 24h stays comfortably within Clarity's ~10 requests/day per project limit
-  private readonly cacheTtlMs = 150 * 60 * 1000;
+  // 3-hour cache TTL: at most 8 automatic calls a day, which leaves room for /refresh and status checks
+  private readonly cacheTtlMs = 180 * 60 * 1000;
   private readonly defaultRageClickThreshold: number;
 
   constructor() {
@@ -60,12 +72,14 @@ export class ClarityAdapter implements IClarityAdapter {
    */
   public async getUxTelemetryMetrics(websiteKey = 'leaders_performance'): Promise<ClarityUxMetrics> {
     const analytics = await this.getLiveAnalytics(websiteKey);
+    // Without Clarity numbers these are unknown (null), not zeros or a made-up dwell time.
+    const known = !analytics.isFallback;
     return {
-      activeTelemetryStreams: analytics.totalSessions || 0,
-      avgDwellSeconds: analytics.executiveDwellSeconds || 258,
-      dwellTimeFormatted: analytics.executiveDwellFormatted || '4m 18s',
-      rageClickRate: analytics.rageClickRatio,
-      deadClickRate: analytics.deadClickRatio,
+      activeTelemetryStreams: known ? analytics.totalSessions : null,
+      avgDwellSeconds: known ? analytics.executiveDwellSeconds : null,
+      dwellTimeFormatted: known ? analytics.executiveDwellFormatted : null,
+      rageClickRate: known ? analytics.rageClickRatio : null,
+      deadClickRate: known ? analytics.deadClickRatio : null,
       ingestionLatencyMs: analytics.ingestionLatencyMs,
       sessionPlaybackBaseUrl: `https://clarity.microsoft.com/projects/view/${analytics.projectId}/sessions`,
     };
@@ -81,14 +95,15 @@ export class ClarityAdapter implements IClarityAdapter {
     numOfDays = 1
   ): Promise<ClarityNormalizedMetrics> {
     const config = getClarityWebsiteConfig(websiteKey);
-    const cached = ClarityAdapter.cache[config.key];
+    const daysParam = Math.min(Math.max(numOfDays || 1, 1), 3); // Clarity allows 1, 2, or 3 days
+    const cacheKey = `${config.key}:${daysParam}`;
+    const cached = ClarityAdapter.cache[cacheKey];
     const now = Date.now();
 
     // Return warm cache if valid and not forcing refresh
     if (!forceRefresh && cached && now - cached.cachedAt < this.cacheTtlMs) {
       return {
         ...cached.data,
-        ingestionLatencyMs: 2, // Sub-5ms cached SLA
         isStale: false,
       };
     }
@@ -98,28 +113,28 @@ export class ClarityAdapter implements IClarityAdapter {
       return this.getFallbackNormalizedMetrics(config, cached ? new Date(cached.lastSuccess).toISOString() : null);
     }
 
-    // Quota guard: Respect Clarity's ~10 requests/day project quota
-    const today = new Date().toISOString().split('T')[0];
-    const tracker = ClarityAdapter.quotaTracker[config.key] || { requestsToday: 0, resetDate: today };
-    if (tracker.resetDate === today && tracker.requestsToday >= 10) {
-      console.warn(`[ClarityAdapter] Daily quota limit of 10 requests reached for ${config.key}. Serving cached/fallback metrics.`);
+    // Quota guard: Clarity's 10 calls per project per day, counted in the shared DB across every backend
+    const quota = await this.reserveQuota(config.key);
+    if (!quota.allowed) {
+      console.warn(`[ClarityAdapter] Daily quota of ${CLARITY_DAILY_LIMIT} calls used for ${config.key}. Serving cached/fallback metrics.`);
       if (cached) {
         return {
           ...cached.data,
-          ingestionLatencyMs: 2,
           isStale: true,
+          quotaExceeded: true,
+          quotaStatus: this.quotaStatusOf(quota.snapshot),
         };
       }
-      return this.getFallbackNormalizedMetrics(config, null);
+      return {
+        ...this.getFallbackNormalizedMetrics(config, null, quota.snapshot),
+        quotaExceeded: true,
+      };
     }
 
     const start = Date.now();
 
     try {
-      this.trackQuotaUsage(config.key);
-
-      const daysParam = Math.min(Math.max(numOfDays, 1), 3); // Clarity allows 1, 2, or 3 days
-      const response = await fetch(
+      const response = await fetchWithTimeout(
         `https://www.clarity.ms/export-data/api/v1/project-live-insights?numOfDays=${daysParam}`,
         {
           method: 'GET',
@@ -138,16 +153,18 @@ export class ClarityAdapter implements IClarityAdapter {
       const ingestionLatencyMs = Date.now() - start;
 
       // Normalize raw metric items from Clarity Data Export API
-      const normalized = this.normalizeClarityPayload(rawData, config, ingestionLatencyMs);
+      const normalized = this.normalizeClarityPayload(rawData, config, ingestionLatencyMs, quota.snapshot);
 
-      // Persist to PostgreSQL (clarity_telemetry_snapshots)
-      await this.persistSnapshot(normalized, rawData);
+      // Persist to PostgreSQL (clarity_telemetry_snapshots); shared DB, so the live backend only
+      if (isLiveProduction()) {
+        await this.persistSnapshot(normalized, rawData);
+      }
 
       // 5.6: Anomaly Detection
       await this.detectAndLogAnomalies(normalized);
 
       // Store in memory cache
-      ClarityAdapter.cache[config.key] = {
+      ClarityAdapter.cache[cacheKey] = {
         data: normalized,
         cachedAt: now,
         lastSuccess: now,
@@ -166,7 +183,7 @@ export class ClarityAdapter implements IClarityAdapter {
         };
       }
 
-      return this.getFallbackNormalizedMetrics(config);
+      return this.getFallbackNormalizedMetrics(config, null, quota.snapshot);
     }
   }
 
@@ -210,30 +227,27 @@ export class ClarityAdapter implements IClarityAdapter {
 
       const sessions: ClaritySessionRow[] = [];
 
-      attributedVisits.forEach((visit, index) => {
-        const vAny = visit as any;
-        const sessionId = vAny.claritySessionId || vAny.clarity_session_id || `rec_${visit.id.substring(0, 8)}_${index}`;
-        const playbackUrl = vAny.clarityPlaybackUrl || vAny.clarity_playback_url || this.getSessionPlaybackUrl(sessionId, config.key);
-
-        const dwellSec = 180 + ((index * 37) % 210);
+      // These are website visits, not Clarity recordings: attribution_visits stores no Clarity session, so the
+      // recording link and Clarity's per-session numbers are unknown (null) rather than made up.
+      attributedVisits.forEach((visit) => {
         sessions.push({
-          sessionId,
-          playbackUrl,
-          dwellSeconds: dwellSec,
-          dwellTimeFormatted: `${Math.floor(dwellSec / 60)}m ${dwellSec % 60}s`,
-          rageClicks: index % 7 === 0 ? 1 : 0,
-          rageClickRate: index % 7 === 0 ? 0.02 : 0.0,
-          deadClicks: index % 5 === 0 ? 1 : 0,
-          quickBack: false,
-          device: visit.device || 'Desktop (Chrome)',
-          country: visit.country || (isLp ? 'United Arab Emirates' : 'Netherlands'),
-          city: visit.city || (isLp ? 'Dubai' : 'Amsterdam'),
+          sessionId: null,
+          playbackUrl: null,
+          dwellSeconds: null,
+          dwellTimeFormatted: null,
+          rageClicks: null,
+          rageClickRate: null,
+          deadClicks: null,
+          quickBack: null,
+          device: visit.device || null,
+          country: visit.country || null,
+          city: visit.city || null,
           landingPage: visit.landingPage.startsWith('http') ? visit.landingPage : `${config.url}${visit.landingPage.startsWith('/') ? '' : '/'}${visit.landingPage}`,
           lead: visit.email
             ? {
-                name: visit.leadName || 'Verified Executive',
+                name: visit.leadName || null,
                 email: visit.email,
-                form: visit.leadForm || 'Executive Funnel',
+                form: visit.leadForm || null,
               }
             : undefined,
           timestamp: visit.createdAt ? new Date(visit.createdAt).toISOString() : new Date().toISOString(),
@@ -269,13 +283,29 @@ export class ClarityAdapter implements IClarityAdapter {
       };
     }
 
+    // A status check is a real Clarity call too, so it counts against the same daily quota.
+    const quota = await this.reserveQuota(config.key);
+    const lastSync = this.lastSuccessFor(config.key);
+    if (!quota.allowed) {
+      return {
+        websiteKey: config.key,
+        websiteName: config.name,
+        websiteUrl: config.url,
+        projectId: config.projectId,
+        hasToken: true,
+        status: 'DEGRADED',
+        latencyMs: 0,
+        lastSync,
+        quotaStatus: `Not checked: all ${CLARITY_DAILY_LIMIT} Clarity calls of the last 24 hours are used`,
+      };
+    }
+
     try {
-      const res = await fetch('https://www.clarity.ms/export-data/api/v1/project-live-insights?numOfDays=1', {
+      const res = await fetchWithTimeout('https://www.clarity.ms/export-data/api/v1/project-live-insights?numOfDays=1', {
         headers: { Authorization: `Bearer ${config.token}` },
       });
 
       const latencyMs = Date.now() - start;
-      const cached = ClarityAdapter.cache[config.key];
 
       return {
         websiteKey: config.key,
@@ -285,8 +315,8 @@ export class ClarityAdapter implements IClarityAdapter {
         hasToken: true,
         status: res.ok ? 'HEALTHY' : 'DEGRADED',
         latencyMs,
-        lastSync: cached ? new Date(cached.lastSuccess).toISOString() : new Date().toISOString(),
-        quotaStatus: 'Within standard daily quota (25 requests/day)',
+        lastSync,
+        quotaStatus: `${quota.snapshot.used} of ${CLARITY_DAILY_LIMIT} Clarity calls used in the last 24 hours`,
       };
     } catch {
       return {
@@ -317,52 +347,53 @@ export class ClarityAdapter implements IClarityAdapter {
   public async ingestWebhookPayload(payload: any, websiteKey = 'leaders_performance'): Promise<ClarityIngestResult> {
     const config = getClarityWebsiteConfig(websiteKey);
 
-    try {
-      const sessionId = payload.sessionId || `cls_${Date.now().toString(36)}_${Math.random().toString(36).substring(2, 7)}`;
-      const playbackUrl = this.getSessionPlaybackUrl(sessionId, config.key);
+    // Only what the payload says is stored: no made-up dwell time, click total, device or session ID.
+    const toNumber = (value: unknown): number | null => {
+      const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+      return Number.isFinite(n) ? n : null;
+    };
+    const dwellSeconds = toNumber(payload?.dwellSeconds ?? payload?.duration);
+    if (dwellSeconds === null || dwellSeconds < 0) {
+      throw Object.assign(new Error('dwellSeconds (or duration) is required, in seconds.'), { statusCode: 400 });
+    }
 
-      const dwellSeconds = parseInt(payload.dwellSeconds || payload.duration || '210', 10);
-      const totalClicks = parseInt(payload.totalClicks || '10', 10);
-      const rageClicks = parseInt(payload.rageClicks || '0', 10);
-      const deadClicks = parseInt(payload.deadClicks || '0', 10);
+    try {
+      const sessionId = typeof payload.sessionId === 'string' && payload.sessionId.trim() ? payload.sessionId.trim() : null;
+      const playbackUrl = sessionId ? this.getSessionPlaybackUrl(sessionId, config.key) : null;
+
+      const totalClicks = toNumber(payload.totalClicks);
+      const rageClicks = toNumber(payload.rageClicks) ?? 0;
+      const deadClicks = toNumber(payload.deadClicks) ?? 0;
       const quickBack = Boolean(payload.quickBack || dwellSeconds < 4);
 
-      const rageClickRate = totalClicks > 0 ? rageClicks / totalClicks : parseFloat(payload.rageClickRate || '0.0');
-      const deadClickRate = totalClicks > 0 ? deadClicks / totalClicks : parseFloat(payload.deadClickRate || '0.0');
+      const rageClickRate = totalClicks && totalClicks > 0 ? rageClicks / totalClicks : toNumber(payload.rageClickRate) ?? 0;
+      const deadClickRate = totalClicks && totalClicks > 0 ? deadClicks / totalClicks : toNumber(payload.deadClickRate) ?? 0;
 
       const snapshot = await prisma.clarityTelemetrySnapshot.create({
         data: {
           websiteKey: config.key,
           totalSessions: 1,
-          avgDwellSeconds: dwellSeconds,
-          rageClickCount: rageClicks,
+          avgDwellSeconds: Math.round(dwellSeconds),
+          rageClickCount: Math.round(rageClicks),
           rageClickRate,
-          deadClickCount: deadClicks,
+          deadClickCount: Math.round(deadClicks),
           deadClickRate,
           quickBackRate: quickBack ? 1.0 : 0.0,
-          deviceBreakdown: payload.device || { platform: 'desktop' },
+          deviceBreakdown: payload.device ?? undefined,
         },
       });
 
-      if (payload.anonymousId || payload.email || payload.leadId) {
-        await prisma.$executeRawUnsafe(
-          `
-          UPDATE attribution_visits
-          SET clarity_session_id = $1, clarity_playback_url = $2, updated_at = NOW()
-          WHERE anonymous_id = $3 OR email = $4 OR id = $5
-          `,
-          sessionId,
-          playbackUrl,
-          payload.anonymousId || '',
-          payload.email || '',
-          payload.leadId || ''
-        ).catch(() => {});
-      }
+      // attribution_visits has no Clarity session columns, so visits aren't linked to the session here.
 
       let anomalyDetected = false;
       if (rageClickRate > this.defaultRageClickThreshold) {
         anomalyDetected = true;
-        await this.logAnomalyAlert(config, rageClickRate, 'Real-time Webhook Stream', dwellSeconds);
+        // Same one-hour deduplication as the scheduled anomaly check
+        const lastAlert = ClarityAdapter.lastAnomalyAlert[config.key] || 0;
+        if (Date.now() - lastAlert >= 60 * 60 * 1000) {
+          ClarityAdapter.lastAnomalyAlert[config.key] = Date.now();
+          await this.logAnomalyAlert(config, rageClickRate, 'Real-time Webhook Stream', dwellSeconds);
+        }
       }
 
       return {
@@ -393,7 +424,8 @@ export class ClarityAdapter implements IClarityAdapter {
   private normalizeClarityPayload(
     rawData: any[],
     config: ClarityWebsiteConfig,
-    latencyMs: number
+    latencyMs: number,
+    quota: QuotaSnapshot
   ): ClarityNormalizedMetrics {
     const getMetric = (name: string) => rawData.find((m) => m.metricName === name);
 
@@ -406,9 +438,15 @@ export class ClarityAdapter implements IClarityAdapter {
     const trafficInfo = getMetric('Traffic')?.information?.[0] || {};
     const engagementInfo = getMetric('EngagementTime')?.information?.[0] || {};
 
+    // Clarity sends numbers as strings, and its documented field names differ from the ones read here before
+    // (distantUserCount, PagesPerSessionPercentage): accept both spellings. A missing value is unknown (null).
+    const toNumber = (value: unknown): number | null => {
+      const n = typeof value === 'number' ? value : typeof value === 'string' && value.trim() !== '' ? Number(value) : NaN;
+      return Number.isFinite(n) ? n : null;
+    };
     const totalSessions = trafficInfo.totalSessionCount || 0;
-    const distinctUsers = trafficInfo.distinctUserCount || 0;
-    const pagesPerSession = trafficInfo.pagesPerSessionPercentage || 1.0;
+    const distinctUsers = toNumber(trafficInfo.distinctUserCount ?? trafficInfo.distantUserCount);
+    const pagesPerSession = toNumber(trafficInfo.pagesPerSessionPercentage ?? trafficInfo.PagesPerSessionPercentage);
 
     const totalDwellSecs = engagementInfo.totalTime || 0;
     const activeDwellSecs = engagementInfo.activeTime || 0;
@@ -479,7 +517,7 @@ export class ClarityAdapter implements IClarityAdapter {
       projectId: config.projectId,
       totalSessions,
       distinctUsers,
-      pagesPerSession: parseFloat(pagesPerSession.toFixed(2)),
+      pagesPerSession: pagesPerSession === null ? null : parseFloat(pagesPerSession.toFixed(2)),
       executiveDwellSeconds: dwellSeconds,
       executiveDwellFormatted: dwellFormatted,
       dwellBenchmarkMet: dwellSeconds >= 210, // 3m 30s benchmark
@@ -505,11 +543,7 @@ export class ClarityAdapter implements IClarityAdapter {
       ingestionLatencyMs: latencyMs,
       cachedAt: new Date().toISOString(),
       isStale: false,
-      quotaStatus: {
-        limitPerDay: 25,
-        remaining: Math.max(0, 25 - (ClarityAdapter.quotaTracker[config.key]?.requestsToday || 1)),
-        status: 'OK',
-      },
+      quotaStatus: this.quotaStatusOf(quota),
     };
   }
 
@@ -591,23 +625,64 @@ export class ClarityAdapter implements IClarityAdapter {
     }
   }
 
-  private trackQuotaUsage(key: string): void {
-    const today = new Date().toISOString().split('T')[0];
-    const tracker = ClarityAdapter.quotaTracker[key] || { requestsToday: 0, resetDate: today };
+  /**
+   * Reserves one Clarity call for a website, or refuses when the last 24 hours already used the daily limit. The
+   * counter is in SystemConfig because every backend (local, staging, production) spends the same project quota.
+   * Reservations are serialised in this process; the in-memory copy is used only when the DB can't be read.
+   */
+  private reserveQuota(websiteKey: string): Promise<{ allowed: boolean; snapshot: QuotaSnapshot }> {
+    const run = ClarityAdapter.quotaLock.then(async () => {
+      const configKey = `clarity_quota_calls_${websiteKey}`;
+      const now = Date.now();
+      let calls = ClarityAdapter.quotaCalls[websiteKey] || [];
+      try {
+        const row = await prisma.systemConfig.findUnique({ where: { key: configKey } });
+        const parsed = row ? JSON.parse(row.value) : [];
+        if (Array.isArray(parsed)) calls = parsed.filter((t: unknown): t is number => typeof t === 'number');
+      } catch (err: any) {
+        console.warn(`[ClarityAdapter] Quota counter read notice for ${websiteKey}:`, err?.message);
+      }
+      calls = calls.filter((t) => now - t < QUOTA_WINDOW_MS);
 
-    if (tracker.resetDate !== today) {
-      tracker.requestsToday = 0;
-      tracker.resetDate = today;
-    }
+      if (calls.length >= CLARITY_DAILY_LIMIT) {
+        return { allowed: false, snapshot: { used: calls.length, remaining: 0 } };
+      }
 
-    tracker.requestsToday += 1;
-    ClarityAdapter.quotaTracker[key] = tracker;
+      calls.push(now);
+      ClarityAdapter.quotaCalls[websiteKey] = calls;
+      try {
+        const value = JSON.stringify(calls);
+        await prisma.systemConfig.upsert({ where: { key: configKey }, update: { value }, create: { key: configKey, value } });
+      } catch (err: any) {
+        console.warn(`[ClarityAdapter] Quota counter write notice for ${websiteKey}:`, err?.message);
+      }
+      return { allowed: true, snapshot: { used: calls.length, remaining: CLARITY_DAILY_LIMIT - calls.length } };
+    });
+    ClarityAdapter.quotaLock = run.catch(() => undefined);
+    return run;
+  }
+
+  private quotaStatusOf(quota: QuotaSnapshot | null): ClarityNormalizedMetrics['quotaStatus'] {
+    return {
+      limitPerDay: CLARITY_DAILY_LIMIT,
+      remaining: quota ? quota.remaining : null,
+      status: !quota ? 'UNKNOWN' : quota.remaining > 0 ? 'OK' : 'EXHAUSTED',
+    };
+  }
+
+  /** When Clarity last answered for this website (any `numOfDays`), or null if not since this process started. */
+  private lastSuccessFor(websiteKey: string): string | null {
+    const times = Object.entries(ClarityAdapter.cache)
+      .filter(([key]) => key.startsWith(`${websiteKey}:`))
+      .map(([, entry]) => entry.lastSuccess);
+    return times.length > 0 ? new Date(Math.max(...times)).toISOString() : null;
   }
 
   // Issue 3.4: Return actual provider data only. Return explicit error state with isFallback: true, isStale: true.
   private getFallbackNormalizedMetrics(
     config: ClarityWebsiteConfig,
-    lastSyncAt: string | null = null
+    lastSyncAt: string | null = null,
+    quota: QuotaSnapshot | null = null
   ): ClarityNormalizedMetrics {
     return {
       websiteKey: config.key,
@@ -642,11 +717,7 @@ export class ClarityAdapter implements IClarityAdapter {
       isFallback: true,
       status: 'error',
       lastSyncAt,
-      quotaStatus: {
-        limitPerDay: 25,
-        remaining: Math.max(0, 25 - (ClarityAdapter.quotaTracker[config.key]?.requestsToday || 0)),
-        status: 'OK',
-      },
+      quotaStatus: this.quotaStatusOf(quota),
     };
   }
 

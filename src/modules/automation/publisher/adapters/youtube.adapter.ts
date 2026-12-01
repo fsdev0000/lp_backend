@@ -9,8 +9,27 @@ import {
   TokenExpiredError,
   HttpFetchFn,
   buildFullPostCaption,
+  publishResultUnknownError,
+  StoredMediaReader,
 } from './base.adapter';
 import { safeDecryptToken } from '../../crypto/tokenCrypto';
+
+/** Piece size read from storage while the video streams into the upload request. */
+const UPLOAD_PIECE_BYTES = 1024 * 1024;
+
+/** Reads the whole stored video in pieces for a streamed request body; a read error also goes to `onError`. */
+async function* readVideoPieces(video: StoredMediaReader, onError: (err: unknown) => void): AsyncGenerator<Buffer> {
+  try {
+    for (let sent = 0; sent < video.totalBytes; ) {
+      const piece = await video.read(Math.min(UPLOAD_PIECE_BYTES, video.totalBytes - sent));
+      sent += piece.length;
+      yield piece;
+    }
+  } catch (err) {
+    onError(err);
+    throw err;
+  }
+}
 
 export class YouTubePublishAdapter implements IPublishAdapter {
   public readonly platform = 'YOUTUBE';
@@ -108,7 +127,25 @@ export class YouTubePublishAdapter implements IPublishAdapter {
       });
     }
 
-    const videoBuffer = await post.storage.get(mainVideo.objectKey, mainVideo.bucket);
+    // The video is streamed from storage into the upload, never held in memory whole (B89). A storage that can't
+    // stream, or a file with no size on record, is read whole as before.
+    const streamVideo = Boolean(post.storage.getStream) && mainVideo.sizeBytes > 0;
+    const videoBuffer = streamVideo ? null : await post.storage.get(mainVideo.objectKey, mainVideo.bucket);
+    const video = streamVideo ? await StoredMediaReader.open(post.storage, mainVideo) : null;
+    try {
+      return await this.uploadAndFinish(post, mainVideo, videoBuffer, video);
+    } finally {
+      video?.close();
+    }
+  }
+
+  private async uploadAndFinish(
+    post: PublishablePostContext,
+    mainVideo: PublishablePostContext['media'][number],
+    videoBuffer: Buffer | null,
+    video: StoredMediaReader | null
+  ): Promise<PublishAdapterResult> {
+    const videoSize = video ? video.totalBytes : videoBuffer!.length;
     const title = (post.title || post.caption || 'Leaders Performance').slice(0, 100).trim();
     const description = buildFullPostCaption(post.caption, post.hashtags).slice(0, 5000);
     const tags = (post.hashtags || []).map((t) => t.replace(/^#/, '')).filter(Boolean);
@@ -143,7 +180,7 @@ export class YouTubePublishAdapter implements IPublishAdapter {
       headers: {
         Authorization: `Bearer ${post.account.accessToken}`,
         'Content-Type': 'application/json; charset=UTF-8',
-        'X-Upload-Content-Length': String(videoBuffer.length),
+        'X-Upload-Content-Length': String(videoSize),
         'X-Upload-Content-Type': mainVideo.mimeType || 'video/mp4',
       },
       body: JSON.stringify(metadataBody),
@@ -161,20 +198,39 @@ export class YouTubePublishAdapter implements IPublishAdapter {
       });
     }
 
-    // Step 2: Upload binary video bytes
-    const putRes = await this.fetchWithTimeout(
-      uploadUrl,
-      {
-        method: 'PUT',
-        headers: {
-          Authorization: `Bearer ${post.account.accessToken}`,
-          'Content-Length': String(videoBuffer.length),
-          'Content-Type': mainVideo.mimeType || 'video/mp4',
-        },
-        body: new Uint8Array(videoBuffer),
-      },
-      120000
-    );
+    // Step 2: Upload binary video bytes (one PUT; a streamed body needs `duplex: 'half'` in Node's fetch)
+    let readError: unknown = null;
+    let putRes: Response;
+    try {
+      putRes = await this.fetchWithTimeout(
+        uploadUrl,
+        {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${post.account.accessToken}`,
+            'Content-Length': String(videoSize),
+            'Content-Type': mainVideo.mimeType || 'video/mp4',
+          },
+          ...(video
+            ? {
+              body: readVideoPieces(video, (err) => (readError = err)) as unknown as BodyInit,
+              duplex: 'half',
+            }
+            : { body: new Uint8Array(videoBuffer!) }),
+        } as RequestInit,
+        120000
+      );
+    } catch (err: any) {
+      // The stored file is not the size on record: YouTube got fewer bytes than announced, so no video was made
+      if (readError instanceof FatalError) {
+        throw readError;
+      }
+      // A timeout or lost connection on the final upload may come after YouTube created the video.
+      if (err instanceof RetryableError) {
+        throw publishResultUnknownError('YouTube', 'videos.insert.upload', err);
+      }
+      throw err;
+    }
 
     if (!putRes.ok) {
       await this.handleErrorResponse(putRes, 'videos.insert.upload', post.id);
@@ -190,61 +246,75 @@ export class YouTubePublishAdapter implements IPublishAdapter {
       });
     }
 
+    const processingStatus = videoData?.processingDetails?.processingStatus;
+    const liveUrl = `https://www.youtube.com/watch?v=${videoId}`;
+    // The video exists now: save its id before the optional steps (a PROCESSING result is saved as processingRef).
+    if (processingStatus !== 'processing') {
+      await post.onPlatformPostId?.(videoId, liveUrl);
+    }
+
+    // Steps 3-4 are optional extras on a video that already exists: their errors are logged, never thrown, so a
+    // retry can't upload the video again.
     // Step 3: Optional playlistItems.insert if options.playlistId is configured
     const playlistId = post.options?.playlistId ? String(post.options.playlistId).trim() : '';
     if (playlistId) {
-      const playlistRes = await this.fetchWithTimeout(
-        'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet',
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${post.account.accessToken}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            snippet: {
-              playlistId,
-              resourceId: {
-                kind: 'youtube#video',
-                videoId,
-              },
+      try {
+        const playlistRes = await this.fetchWithTimeout(
+          'https://www.googleapis.com/youtube/v3/playlistItems?part=snippet',
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${post.account.accessToken}`,
+              'Content-Type': 'application/json',
             },
-          }),
+            body: JSON.stringify({
+              snippet: {
+                playlistId,
+                resourceId: {
+                  kind: 'youtube#video',
+                  videoId,
+                },
+              },
+            }),
+          }
+        );
+        if (!playlistRes.ok && playlistRes.status >= 500) {
+          console.warn(`[YouTubeAdapter] postId=${post.id} playlistItems.insert warning HTTP ${playlistRes.status}`);
         }
-      );
-      if (!playlistRes.ok && playlistRes.status >= 500) {
-        console.warn(`[YouTubeAdapter] postId=${post.id} playlistItems.insert warning HTTP ${playlistRes.status}`);
+      } catch (err: any) {
+        console.warn(`[YouTubeAdapter] postId=${post.id} playlistItems.insert failed: ${err?.message}`);
       }
     }
 
     // Step 4: Optional thumbnails.set if a THUMBNAIL asset exists
     const thumbnailAsset = post.media.find((m) => m.role === 'THUMBNAIL');
     if (thumbnailAsset) {
-      const thumbBuffer = await post.storage.get(
-        thumbnailAsset.objectKey,
-        thumbnailAsset.bucket
-      );
-      const thumbRes = await this.fetchWithTimeout(
-        `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(
-          videoId
-        )}&uploadType=media`,
-        {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${post.account.accessToken}`,
-            'Content-Type': thumbnailAsset.mimeType || 'image/jpeg',
-            'Content-Length': String(thumbBuffer.length),
-          },
-          body: new Uint8Array(thumbBuffer),
+      try {
+        const thumbBuffer = await post.storage.get(
+          thumbnailAsset.objectKey,
+          thumbnailAsset.bucket
+        );
+        const thumbRes = await this.fetchWithTimeout(
+          `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(
+            videoId
+          )}&uploadType=media`,
+          {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${post.account.accessToken}`,
+              'Content-Type': thumbnailAsset.mimeType || 'image/jpeg',
+              'Content-Length': String(thumbBuffer.length),
+            },
+            body: new Uint8Array(thumbBuffer),
+          }
+        );
+        if (!thumbRes.ok && thumbRes.status >= 500) {
+          console.warn(`[YouTubeAdapter] postId=${post.id} thumbnails.set warning HTTP ${thumbRes.status}`);
         }
-      );
-      if (!thumbRes.ok && thumbRes.status >= 500) {
-        console.warn(`[YouTubeAdapter] postId=${post.id} thumbnails.set warning HTTP ${thumbRes.status}`);
+      } catch (err: any) {
+        console.warn(`[YouTubeAdapter] postId=${post.id} thumbnails.set failed: ${err?.message}`);
       }
     }
-
-    const processingStatus = videoData?.processingDetails?.processingStatus;
-    const liveUrl = `https://www.youtube.com/watch?v=${videoId}`;
 
     if (processingStatus && processingStatus === 'processing') {
       return {

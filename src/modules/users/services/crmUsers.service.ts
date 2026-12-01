@@ -1,4 +1,4 @@
-import { createHash } from 'crypto';
+import { createHash, randomUUID } from 'crypto';
 import { createClient } from '@supabase/supabase-js';
 import {
   getSupabaseClient,
@@ -10,6 +10,7 @@ import {
   AuthenticatedCrmUser,
   CanonicalCrmRole,
   cleanWorkspacesForRole,
+  hasCrmRole,
   isSupabaseUserDeactivated,
   mapEmailAndRoleToCrmRole,
   setLiveUserOverride,
@@ -95,31 +96,69 @@ export function createCrmHttpError(
   return err;
 }
 
-const ALLOWED_CRM_ORIGINS = new Set([
-  'https://social.leadersperformance.ae',
-  'https://staging.leadersperformance.ae',
-  'https://leadersperformance.ae',
-  'https://www.leadersperformance.ae',
-  'http://localhost:3000',
-  'http://localhost:5173',
-  'http://localhost:5174',
-  'http://localhost:5175',
-  'http://localhost:4000',
-  'http://localhost:8080',
-]);
+/**
+ * Base of the invitation and password-reset links: always the configured CRM (CRM_BASE_URL), never the request's
+ * Origin, so a link can't be pointed at another site with the token in it. The argument is ignored.
+ */
+export function resolveCrmOrigin(_originHeader?: string): string {
+  return (process.env.CRM_BASE_URL || 'https://social.leadersperformance.ae').trim().replace(/\/$/, '');
+}
 
-export function resolveCrmOrigin(originHeader?: string): string {
-  const configuredBase = (process.env.CRM_BASE_URL || 'https://social.leadersperformance.ae').replace(/\/$/, '');
-  if (originHeader) {
-    const cleanOrigin = originHeader.trim().replace(/\/$/, '');
-    if (ALLOWED_CRM_ORIGINS.has(cleanOrigin) || cleanOrigin === configuredBase) {
-      return cleanOrigin;
+const USERS_CACHE_MS = 60_000;
+
+const SUPER_ADMIN_LOCK_KEY = 'crm_super_admin_change_lock';
+const SUPER_ADMIN_LOCK_TTL_MS = 30_000;
+const SUPER_ADMIN_LOCK_WAIT_MS = 10_000;
+
+/**
+ * Runs a change that can remove an active Super Admin while holding a lock row in the shared database, so the
+ * "at least one Super Admin" check and its write can't interleave with another such change on any instance.
+ */
+async function withSuperAdminChangeLock<T>(change: () => Promise<T>): Promise<T> {
+  if (process.env.NODE_ENV === 'test') return change();
+  const lockValue = `${Date.now() + SUPER_ADMIN_LOCK_TTL_MS}:${randomUUID()}`;
+  const deadline = Date.now() + SUPER_ADMIN_LOCK_WAIT_MS;
+  for (;;) {
+    try {
+      await contentPrisma.systemConfig.create({
+        data: { key: SUPER_ADMIN_LOCK_KEY, value: lockValue, updatedAt: new Date() },
+      });
+      break;
+    } catch (err: any) {
+      if (err?.code !== 'P2002') {
+        throw createCrmHttpError(503, 'Couldn’t check the Super Admins right now. Try again in a moment.');
+      }
+    }
+    // Held by another change: take over a lock whose holder died, else wait for it.
+    const held = await contentPrisma.systemConfig
+      .findUnique({ where: { key: SUPER_ADMIN_LOCK_KEY } })
+      .catch(() => null);
+    if (held && Number(held.value.split(':')[0]) < Date.now()) {
+      await contentPrisma.systemConfig
+        .deleteMany({ where: { key: SUPER_ADMIN_LOCK_KEY, value: held.value } })
+        .catch(() => {});
+    } else if (Date.now() > deadline) {
+      throw createCrmHttpError(409, 'Another access change is in progress. Try again in a moment.', 'CHANGE_IN_PROGRESS');
+    } else if (held) {
+      await new Promise((resolve) => setTimeout(resolve, 250));
     }
   }
-  return configuredBase;
+  try {
+    return await change();
+  } finally {
+    await contentPrisma.systemConfig
+      .deleteMany({ where: { key: SUPER_ADMIN_LOCK_KEY, value: lockValue } })
+      .catch(() => {});
+  }
 }
 
 export class CrmUsersService {
+  private usersCache: { at: number; users: CrmManagedUser[] } | null = null;
+
+  private forgetUsersCache(): void {
+    this.usersCache = null;
+  }
+
   /**
    * Maps a raw Supabase Auth user record into the CrmManagedUser contract.
    */
@@ -182,9 +221,13 @@ export class CrmUsersService {
   }
 
   /**
-   * Lists all CRM users across all Supabase Auth pages.
+   * Lists the CRM users (accounts with a CRM role) across all Supabase Auth pages. Read-only callers such as
+   * notifications get a list up to a minute old; `fresh` reads Supabase now.
    */
-  public async listUsers(): Promise<CrmManagedUser[]> {
+  public async listUsers(fresh = false): Promise<CrmManagedUser[]> {
+    if (!fresh && this.usersCache && Date.now() - this.usersCache.at < USERS_CACHE_MS) {
+      return [...this.usersCache.users];
+    }
     const supabase = await getSupabaseClient();
     const allRawUsers: VerifiedSupabaseUser[] = [];
     let page = 1;
@@ -201,8 +244,8 @@ export class CrmUsersService {
       page++;
     }
 
-    return allRawUsers
-      .filter((u) => Boolean(u.email))
+    const users = allRawUsers
+      .filter((u) => Boolean(u.email) && hasCrmRole(u))
       .map((u) => this.toManagedUser(u))
       .sort((a, b) => {
         const rank: Record<CanonicalCrmRole, number> = {
@@ -214,6 +257,8 @@ export class CrmUsersService {
         if (rank[b.role] !== rank[a.role]) return rank[b.role] - rank[a.role];
         return a.name.localeCompare(b.name);
       });
+    this.usersCache = { at: Date.now(), users };
+    return [...users];
   }
 
   /**
@@ -222,7 +267,8 @@ export class CrmUsersService {
   public async getUserById(id: string): Promise<{ raw: VerifiedSupabaseUser; managed: CrmManagedUser }> {
     const supabase = await getSupabaseClient();
     const { data, error } = await supabase.auth.admin.getUserById(id);
-    if (error || !data?.user) {
+    // Other accounts in the shared Supabase project aren't CRM users (B50).
+    if (error || !data?.user || !hasCrmRole(data.user as VerifiedSupabaseUser)) {
       throw createCrmHttpError(404, 'User not found.');
     }
     const raw = data.user as VerifiedSupabaseUser;
@@ -280,7 +326,7 @@ export class CrmUsersService {
   }
 
   private async countActiveSuperAdmins(): Promise<number> {
-    const users = await this.listUsers();
+    const users = await this.listUsers(true);
     return users.filter((u) => u.role === 'super_admin' && u.status === 'active').length;
   }
 
@@ -334,7 +380,7 @@ export class CrmUsersService {
     const workspaces = this.validateAndCleanWorkspaces(rawRole, input.workspaces);
     const name = (input.name || '').trim() || email.split('@')[0];
 
-    const existingUsers = await this.listUsers();
+    const existingUsers = await this.listUsers(true);
     if (existingUsers.some((u) => u.email.toLowerCase() === email)) {
       throw createCrmHttpError(409, `${email} already has an account.`, 'DUPLICATE_EMAIL');
     }
@@ -344,6 +390,7 @@ export class CrmUsersService {
     const nowIso = new Date().toISOString();
 
     let createdUser: VerifiedSupabaseUser | null = null;
+    let emailSent = false;
 
     // 1. Try inviteUserByEmail
     const inviteRes = await supabase.auth.admin.inviteUserByEmail(email, {
@@ -353,6 +400,7 @@ export class CrmUsersService {
 
     if (!inviteRes.error && inviteRes.data?.user) {
       createdUser = inviteRes.data.user as VerifiedSupabaseUser;
+      emailSent = true;
     } else {
       // Fallback: if Supabase's built-in email limit was hit, generate the invite link and send via SMTP
       const linkRes = await supabase.auth.admin.generateLink({
@@ -375,7 +423,7 @@ export class CrmUsersService {
       createdUser = linkRes.data.user as VerifiedSupabaseUser;
       const actionLink = linkRes.data.properties?.action_link;
       if (actionLink) {
-        await this.sendInviteEmailViaSmtp(email, name, rawRole, actionLink).catch(() => {});
+        emailSent = await this.sendInviteEmailViaSmtp(email, name, rawRole, actionLink).catch(() => false);
       }
     }
 
@@ -406,6 +454,7 @@ export class CrmUsersService {
       throw createCrmHttpError(500, updateErr?.message || 'Failed to save user role metadata');
     }
 
+    this.forgetUsersCache();
     const managed = this.toManagedUser(updatedData.user as VerifiedSupabaseUser);
 
     await this.logUserActivity({
@@ -421,6 +470,15 @@ export class CrmUsersService {
         workspaces: managed.workspaces,
       },
     });
+
+    // The account is saved as invited (so "Resend invitation" works), but say that no email went out (B49).
+    if (!emailSent) {
+      throw createCrmHttpError(
+        502,
+        `${managed.email} is saved as invited, but the invitation email couldn’t be sent. Try “Resend invitation” in a moment.`,
+        'INVITE_EMAIL_NOT_SENT'
+      );
+    }
 
     return managed;
   }
@@ -447,40 +505,49 @@ export class CrmUsersService {
 
     this.assertActorPermission(actor, target, newRole);
 
-    if (
+    const demotesActiveSuperAdmin =
       target.role === 'super_admin' &&
       newRole !== 'super_admin' &&
-      target.status === 'active'
-    ) {
-      const activeSupers = await this.countActiveSuperAdmins();
-      if (activeSupers <= 1) {
-        throw createCrmHttpError(
-          409,
-          'The CRM needs at least one active Super Admin.',
-          'LAST_SUPER_ADMIN'
-        );
+      target.status === 'active';
+
+    const writeAccess = async () => {
+      if (demotesActiveSuperAdmin) {
+        const activeSupers = await this.countActiveSuperAdmins();
+        if (activeSupers <= 1) {
+          throw createCrmHttpError(
+            409,
+            'The CRM needs at least one active Super Admin.',
+            'LAST_SUPER_ADMIN'
+          );
+        }
       }
-    }
 
-    const newWorkspaces = this.validateAndCleanWorkspaces(
-      newRole,
-      input.workspaces !== undefined ? input.workspaces : target.workspaces
-    );
+      const newWorkspaces = this.validateAndCleanWorkspaces(
+        newRole,
+        input.workspaces !== undefined ? input.workspaces : target.workspaces
+      );
 
-    const supabase = await getSupabaseClient();
-    const { data, error } = await supabase.auth.admin.updateUserById(target.id, {
-      app_metadata: {
-        ...(raw.app_metadata || {}),
-        role: newRole,
-        workspaces: newWorkspaces,
-        roleVersion: 2,
-      },
-    });
+      const supabase = await getSupabaseClient();
+      return supabase.auth.admin.updateUserById(target.id, {
+        app_metadata: {
+          ...(raw.app_metadata || {}),
+          role: newRole,
+          workspaces: newWorkspaces,
+          roleVersion: 2,
+        },
+      });
+    };
+
+    // The last-Super-Admin check and the write run under one lock (B61).
+    const { data, error } = demotesActiveSuperAdmin
+      ? await withSuperAdminChangeLock(writeAccess)
+      : await writeAccess();
 
     if (error || !data?.user) {
       throw createCrmHttpError(500, error?.message || 'Failed to update user access');
     }
 
+    this.forgetUsersCache();
     const updated = this.toManagedUser(data.user as VerifiedSupabaseUser);
 
     await this.logUserActivity({
@@ -513,35 +580,45 @@ export class CrmUsersService {
     const { raw, managed: target } = await this.getUserById(targetId);
     this.assertActorPermission(actor, target);
 
-    if (target.role === 'super_admin' && target.status === 'active') {
-      const activeSupers = await this.countActiveSuperAdmins();
-      if (activeSupers <= 1) {
-        throw createCrmHttpError(
-          409,
-          'The CRM needs at least one active Super Admin.',
-          'LAST_SUPER_ADMIN'
-        );
-      }
-    }
+    const deactivatesActiveSuperAdmin = target.role === 'super_admin' && target.status === 'active';
 
-    const supabase = await getSupabaseClient();
-    const { data, error } = await supabase.auth.admin.updateUserById(target.id, {
-      ban_duration: '876000h',
-      app_metadata: {
-        ...(raw.app_metadata || {}),
-        role: target.role,
-        workspaces: target.workspaces,
-        status: 'deactivated',
-        deactivated: true,
-        roleVersion: 2,
-      },
-    });
+    const writeDeactivation = async () => {
+      if (deactivatesActiveSuperAdmin) {
+        const activeSupers = await this.countActiveSuperAdmins();
+        if (activeSupers <= 1) {
+          throw createCrmHttpError(
+            409,
+            'The CRM needs at least one active Super Admin.',
+            'LAST_SUPER_ADMIN'
+          );
+        }
+      }
+
+      const supabase = await getSupabaseClient();
+      return supabase.auth.admin.updateUserById(target.id, {
+        ban_duration: '876000h',
+        app_metadata: {
+          ...(raw.app_metadata || {}),
+          role: target.role,
+          workspaces: target.workspaces,
+          status: 'deactivated',
+          deactivated: true,
+          roleVersion: 2,
+        },
+      });
+    };
+
+    // The last-Super-Admin check and the write run under one lock (B61).
+    const { data, error } = deactivatesActiveSuperAdmin
+      ? await withSuperAdminChangeLock(writeDeactivation)
+      : await writeDeactivation();
 
     if (error || !data?.user) {
       throw createCrmHttpError(500, error?.message || 'Failed to deactivate user');
     }
 
-    revokeUserSessions(target.id, target.email);
+    await revokeUserSessions(target.id, target.email);
+    this.forgetUsersCache();
     const updated = this.toManagedUser(data.user as VerifiedSupabaseUser);
 
     await this.logUserActivity({
@@ -574,16 +651,6 @@ export class CrmUsersService {
     const restoredStatus: CrmUserStatus =
       raw.last_sign_in_at || raw.app_metadata?.password_set ? 'active' : 'invited';
 
-    restoreUserSessions(target.id, target.email);
-    setLiveUserOverride({
-      id: target.id,
-      email: target.email,
-      name: target.name,
-      role: target.role,
-      workspaces: target.workspaces,
-      status: restoredStatus,
-    });
-
     const supabase = await getSupabaseClient();
     const { data, error } = await supabase.auth.admin.updateUserById(target.id, {
       ban_duration: 'none',
@@ -601,6 +668,9 @@ export class CrmUsersService {
       throw createCrmHttpError(500, error?.message || 'Failed to reactivate user');
     }
 
+    // Sessions come back only once Supabase has the account active again (B60).
+    await restoreUserSessions(target.id, target.email);
+    this.forgetUsersCache();
     const updated = this.toManagedUser(data.user as VerifiedSupabaseUser);
 
     await this.logUserActivity({
@@ -643,6 +713,7 @@ export class CrmUsersService {
       data: { name: target.name, full_name: target.name },
       redirectTo,
     });
+    let emailSent = !inviteRes.error;
 
     if (inviteRes.error) {
       // Generate fresh invite/magic link and send via SMTP
@@ -656,13 +727,22 @@ export class CrmUsersService {
       });
       const actionLink = linkRes.data?.properties?.action_link;
       if (actionLink) {
-        await this.sendInviteEmailViaSmtp(
+        emailSent = await this.sendInviteEmailViaSmtp(
           target.email,
           target.name,
           target.role,
           actionLink
-        ).catch(() => {});
+        ).catch(() => false);
       }
+    }
+
+    // No email went out: say so, and keep the previous invitation date (B49).
+    if (!emailSent) {
+      throw createCrmHttpError(
+        502,
+        `The invitation email to ${target.email} couldn’t be sent. Try again in a moment.`,
+        'INVITE_EMAIL_NOT_SENT'
+      );
     }
 
     const { data, error } = await supabase.auth.admin.updateUserById(target.id, {
@@ -678,6 +758,7 @@ export class CrmUsersService {
       throw createCrmHttpError(500, error?.message || 'Failed to update invitation timestamp');
     }
 
+    this.forgetUsersCache();
     const updated = this.toManagedUser(data.user as VerifiedSupabaseUser);
 
     await this.logUserActivity({
@@ -732,9 +813,11 @@ export class CrmUsersService {
           options: { redirectTo },
         });
         const actionLink = linkRes.data?.properties?.action_link;
-        if (actionLink) {
-          await this.sendResetEmailViaSmtp(cleanEmail, matched.name, actionLink).catch(() => {});
-        }
+        const sent = actionLink
+          ? await this.sendResetEmailViaSmtp(cleanEmail, matched.name, actionLink).catch(() => false)
+          : false;
+        // The caller always answers 200 (no account enumeration); log so a lost reset email can be traced.
+        if (!sent) console.warn('[CrmUsersService] Password reset email could not be sent.');
       }
     } catch {
       // Never leak errors to caller
@@ -815,6 +898,15 @@ export class CrmUsersService {
       );
     }
 
+    // Only people invited through Users & roles (a CRM role is set) may set a CRM password (B16).
+    if (!hasCrmRole(rawUser)) {
+      throw createCrmHttpError(
+        403,
+        'This account isn’t set up for the Social CRM. Ask an admin to invite you.',
+        'NOT_INVITED'
+      );
+    }
+
     // Allow set-password only for recovery or invite sessions (never normal login sessions)
     const parts = accessToken.split('.');
     if (parts.length === 3) {
@@ -876,6 +968,7 @@ export class CrmUsersService {
     }
 
     await markPasswordTokenUsed(tokenHash);
+    this.forgetUsersCache();
     const managed = this.toManagedUser(updatedData.user as VerifiedSupabaseUser);
 
     const sessionToken = generateCrmSessionToken({
@@ -917,9 +1010,9 @@ export class CrmUsersService {
     name: string,
     role: string,
     actionLink: string
-  ): Promise<void> {
+  ): Promise<boolean> {
     const safeName = escapeHtml(name);
-    await sendSmtpEmail({
+    return sendSmtpEmail({
       to: email,
       subject: 'You are invited to Leaders Performance Social CRM',
       html: `
@@ -942,9 +1035,9 @@ export class CrmUsersService {
     email: string,
     name: string,
     actionLink: string
-  ): Promise<void> {
+  ): Promise<boolean> {
     const safeName = escapeHtml(name);
-    await sendSmtpEmail({
+    return sendSmtpEmail({
       to: email,
       subject: 'Reset your Leaders Performance Social CRM password',
       html: `

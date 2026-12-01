@@ -6,6 +6,7 @@ import {
   crmUserFromSupabase,
   isSupabaseUserDeactivated,
   normalizeWorkspace,
+  refreshLiveUserState,
 } from './crmRoleAuth';
 
 export interface CmsAuthResult {
@@ -87,6 +88,7 @@ export async function authenticateCmsAdmin(req: Request): Promise<CmsAuthResult>
   if (token.startsWith('lp_sess.')) {
     const sessionUser = verifyCrmSessionToken(token);
     if (sessionUser) {
+      await refreshLiveUserState(sessionUser.id, sessionUser.email);
       const crmUser = crmUserFromSessionPayload(sessionUser);
       if (!crmUser) {
         return {

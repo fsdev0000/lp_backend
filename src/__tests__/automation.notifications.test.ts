@@ -25,6 +25,7 @@ describe('Social CRM Notifications & Reminders (Tasks 1, 2, 3, 4)', () => {
   const testRunSuffix = `notif_${Date.now()}`;
 
   let adminToken: string;
+  let superAdminToken: string;
   let testPostId: string;
 
   beforeAll(async () => {
@@ -39,6 +40,13 @@ describe('Social CRM Notifications & Reminders (Tasks 1, 2, 3, 4)', () => {
       email: 'asif@leadersperformance.ae',
       name: 'Asif',
       role: 'admin',
+    });
+    // Changing recipients or the email dry run is Super Admin only (P2a)
+    superAdminToken = generateCrmSessionToken({
+      id: 'super-admin-notif-id',
+      email: 'superadmin@leadersperformance.ae',
+      name: 'Super Admin',
+      role: 'super_admin',
     });
 
     // Create a dummy content item and post for testing
@@ -192,9 +200,15 @@ describe('Social CRM Notifications & Reminders (Tasks 1, 2, 3, 4)', () => {
     });
 
     it('PUT /api/v1/social-crm/settings/notifications updates configuration', async () => {
-      const res = await request(app)
+      const adminRes = await request(app)
         .put('/api/v1/social-crm/settings/notifications')
         .set('Authorization', `Bearer ${adminToken}`)
+        .send({ maxReminders: 2 });
+      expect(adminRes.status).toBe(403);
+
+      const res = await request(app)
+        .put('/api/v1/social-crm/settings/notifications')
+        .set('Authorization', `Bearer ${superAdminToken}`)
         .send({
           reminderIntervalHours: [24, 48],
           maxReminders: 2,
@@ -210,7 +224,7 @@ describe('Social CRM Notifications & Reminders (Tasks 1, 2, 3, 4)', () => {
     it('PUT /api/v1/social-crm/settings/notifications rejects empty approver list', async () => {
       const res = await request(app)
         .put('/api/v1/social-crm/settings/notifications')
-        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Authorization', `Bearer ${superAdminToken}`)
         .send({
           approverEmails: [],
         });
@@ -222,7 +236,7 @@ describe('Social CRM Notifications & Reminders (Tasks 1, 2, 3, 4)', () => {
     it('PUT /api/v1/social-crm/settings/notifications rejects invalid email strings', async () => {
       const res = await request(app)
         .put('/api/v1/social-crm/settings/notifications')
-        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Authorization', `Bearer ${superAdminToken}`)
         .send({
           reportCcEmails: ['not-an-email'],
         });
@@ -234,7 +248,7 @@ describe('Social CRM Notifications & Reminders (Tasks 1, 2, 3, 4)', () => {
     it('PUT /api/v1/social-crm/settings/notifications persists an empty CC list as empty array', async () => {
       const res = await request(app)
         .put('/api/v1/social-crm/settings/notifications')
-        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Authorization', `Bearer ${superAdminToken}`)
         .send({
           reportCcEmails: [],
         });
@@ -253,7 +267,7 @@ describe('Social CRM Notifications & Reminders (Tasks 1, 2, 3, 4)', () => {
       // Restore testing CC
       await request(app)
         .put('/api/v1/social-crm/settings/notifications')
-        .set('Authorization', `Bearer ${adminToken}`)
+        .set('Authorization', `Bearer ${superAdminToken}`)
         .send({
           reportCcEmails: ['asif@leadersperformance.ae'],
         });

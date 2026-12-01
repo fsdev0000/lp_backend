@@ -3,6 +3,8 @@ import { getSecret } from '../../services/secrets';
 import { contactRateLimiter } from '../../middleware/rateLimiter';
 import { syncLeadAttribution, TechnicalAttribution } from '../../services/attributionService';
 import { inboxService } from '../../modules/automation/notifications/inbox.service';
+import { sendEmail, upsertContact } from '../../services/ghl';
+import { escapeHtml } from '../../services/email';
 
 export const contactRouter = Router();
 
@@ -135,6 +137,10 @@ function validatePayload(payload: ContactPayload): string | null {
   if (message.length < 10) return 'Description must be at least 10 characters.';
   if (message.length > 1000) return 'Description cannot exceed 1,000 characters.';
 
+  if (payload.howDidYouHear && payload.howDidYouHear.length > 200) {
+    return 'How you heard about us cannot exceed 200 characters.';
+  }
+
   const validMethods = ['Email', 'Phone', 'WhatsApp', 'Phone or WhatsApp'];
   if (payload.preferred_contact_method && !validMethods.includes(payload.preferred_contact_method)) {
     return 'Please select a valid preferred contact method.';
@@ -143,8 +149,7 @@ function validatePayload(payload: ContactPayload): string | null {
   return null;
 }
 
-async function upsertGHLContact(payload: ContactPayload, config: GHLConfig): Promise<string | null> {
-  const locationId = config.ghlLocationId;
+async function upsertGHLContact(payload: ContactPayload): Promise<string | null> {
   const preferredMethod = payload.preferred_contact_method || 'email';
   const tags = [
     'Contact Us Form',
@@ -188,35 +193,20 @@ async function upsertGHLContact(payload: ContactPayload, config: GHLConfig): Pro
     if (ltLanding) customFields.push({ name: 'Latest Landing Page', value: ltLanding } as any);
   }
 
-  const body: Record<string, unknown> = {
-    locationId,
-    firstName: payload.first_name,
-    lastName: payload.last_name,
-    email: payload.email,
-    phone: payload.phone || undefined,
-    companyName: payload.company || undefined,
-    source: 'Leaders Performance Website Contact Form',
-    tags,
-  };
-
-  if (customFields.length > 0) {
-    body.customFields = customFields;
-  }
-
   console.log('[Contact Us] Upserting GHL Contact:', payload.email);
 
-  const res = await fetch(`${config.ghlBase}/contacts/upsert`, {
-    method: 'POST',
-    headers: getGHLHeaders(config.ghlApiKey),
-    body: JSON.stringify(body),
-  });
-
-  const data: any = await res.json();
-  if (!res.ok) {
-    throw new Error(`GHL Contact upsert failed (${res.status}): ${JSON.stringify(data).slice(0, 300)}`);
-  }
-
-  const contactId = data?.contact?.id || null;
+  // Through ghl.ts: an existing contact keeps its name, phone and company, and these tags are added to its own.
+  const contactId =
+    (await upsertContact({
+      email: payload.email,
+      firstName: payload.first_name,
+      lastName: payload.last_name,
+      phone: payload.phone || undefined,
+      companyName: payload.company || undefined,
+      source: 'Leaders Performance Website Contact Form',
+      tags,
+      customFields,
+    })) || null;
   console.log('[Contact Us] GHL Contact upserted successfully. Contact ID:', contactId);
   return contactId;
 }
@@ -225,6 +215,19 @@ async function sendInternalNotificationEmail(payload: ContactPayload, config: GH
   const locationId = config.ghlLocationId;
   const headers = getGHLHeaders(config.ghlApiKey);
   const submittedAt = new Date().toUTCString();
+
+  // Every visitor value is escaped before it goes into the staff email.
+  const firstName = escapeHtml(payload.first_name);
+  const lastName = escapeHtml(payload.last_name);
+  const email = escapeHtml(payload.email);
+  const emailHref = escapeHtml(payload.email);
+  const phone = escapeHtml(payload.phone);
+  const phoneHref = escapeHtml((payload.phone || '').replace(/[^0-9+]/g, ''));
+  const company = escapeHtml(payload.company);
+  const role = escapeHtml(payload.role);
+  const preferred = escapeHtml(payload.preferred_contact_method);
+  const howDidYouHear = escapeHtml(payload.howDidYouHear);
+  const message = escapeHtml(payload.message);
 
   const html = `
     <div style="font-family: Georgia, serif, sans-serif; color: #1a1a1a; max-width: 620px; line-height: 1.6; padding: 20px;">
@@ -238,35 +241,35 @@ async function sendInternalNotificationEmail(payload: ContactPayload, config: GH
       <table cellpadding="8" cellspacing="0" style="width: 100%; border-collapse: collapse; font-size: 14px;">
         <tr style="background: #F9F7F2;">
           <td style="font-weight: bold; width: 170px; color: #8B7355; border-bottom: 1px solid #E8E2D5;">Name:</td>
-          <td style="border-bottom: 1px solid #E8E2D5;"><strong>${payload.first_name} ${payload.last_name}</strong></td>
+          <td style="border-bottom: 1px solid #E8E2D5;"><strong>${firstName} ${lastName}</strong></td>
         </tr>
         <tr>
           <td style="font-weight: bold; color: #8B7355; border-bottom: 1px solid #E8E2D5;">Email:</td>
-          <td style="border-bottom: 1px solid #E8E2D5;"><a href="mailto:${payload.email}" style="color: #2C4A7C; font-weight: bold;">${payload.email}</a></td>
+          <td style="border-bottom: 1px solid #E8E2D5;"><a href="mailto:${emailHref}" style="color: #2C4A7C; font-weight: bold;">${email}</a></td>
         </tr>
         <tr style="background: #F9F7F2;">
           <td style="font-weight: bold; color: #8B7355; border-bottom: 1px solid #E8E2D5;">Phone / WhatsApp:</td>
-          <td style="border-bottom: 1px solid #E8E2D5;">${payload.phone ? `<a href="tel:${payload.phone}" style="color: #2C4A7C;">${payload.phone}</a>` : 'Not provided'}</td>
+          <td style="border-bottom: 1px solid #E8E2D5;">${payload.phone ? `<a href="tel:${phoneHref}" style="color: #2C4A7C;">${phone}</a>` : 'Not provided'}</td>
         </tr>
         <tr>
           <td style="font-weight: bold; color: #8B7355; border-bottom: 1px solid #E8E2D5;">Company:</td>
-          <td style="border-bottom: 1px solid #E8E2D5;">${payload.company || 'Not provided'}</td>
+          <td style="border-bottom: 1px solid #E8E2D5;">${company || 'Not provided'}</td>
         </tr>
         <tr style="background: #F9F7F2;">
           <td style="font-weight: bold; color: #8B7355; border-bottom: 1px solid #E8E2D5;">Role:</td>
-          <td style="border-bottom: 1px solid #E8E2D5;">${payload.role || 'Not provided'}</td>
+          <td style="border-bottom: 1px solid #E8E2D5;">${role || 'Not provided'}</td>
         </tr>
         <tr>
           <td style="font-weight: bold; color: #8B7355; border-bottom: 1px solid #E8E2D5;">Preferred Contact:</td>
           <td style="border-bottom: 1px solid #E8E2D5; font-weight: bold; color: #C49A45; text-transform: uppercase;">
-            ${payload.preferred_contact_method || 'Email'}
+            ${preferred || 'Email'}
           </td>
         </tr>
         ${payload.howDidYouHear ? `
         <tr style="background: #F9F7F2;">
           <td style="font-weight: bold; color: #8B7355; border-bottom: 1px solid #E8E2D5;">How Found Us:</td>
           <td style="border-bottom: 1px solid #E8E2D5; font-weight: bold; color: #1a1a1a;">
-            ${payload.howDidYouHear}
+            ${howDidYouHear}
           </td>
         </tr>
         ` : ''}
@@ -276,12 +279,12 @@ async function sendInternalNotificationEmail(payload: ContactPayload, config: GH
         <h4 style="margin: 0 0 10px; color: #1a1a1a; font-size: 13px; text-transform: uppercase; letter-spacing: 0.08em;">
           What are you preparing for?
         </h4>
-        <p style="margin: 0; font-size: 14px; white-space: pre-wrap; color: #222;">${payload.message || 'No description provided.'}</p>
+        <p style="margin: 0; font-size: 14px; white-space: pre-wrap; color: #222;">${message || 'No description provided.'}</p>
       </div>
 
       <div style="margin-top: 24px; text-align: center;">
-        <a href="mailto:${payload.email}?subject=Re:%20Strategic%20Conversation%20Enquiry" style="display: inline-block; background: #1a1a1a; color: #ffffff; padding: 12px 24px; text-decoration: none; font-weight: 600; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase;">
-          Reply Directly to ${payload.first_name} (${payload.email})
+        <a href="mailto:${emailHref}?subject=Re:%20Strategic%20Conversation%20Enquiry" style="display: inline-block; background: #1a1a1a; color: #ffffff; padding: 12px 24px; text-decoration: none; font-weight: 600; font-size: 13px; letter-spacing: 0.05em; text-transform: uppercase;">
+          Reply Directly to ${firstName} (${email})
         </a>
       </div>
 
@@ -315,40 +318,13 @@ async function sendInternalNotificationEmail(payload: ContactPayload, config: GH
         continue;
       }
 
-      let emailRes = await fetch(`${config.ghlBase}/conversations/messages`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({
-          type: 'Email',
-          contactId: adminContactId,
-          subject,
-          html,
-          emailFrom: 'Lionel Eersteling <info@leadersperformance.ae>',
-        }),
-      });
-
-      if (!emailRes.ok) {
-        const emailErr = await emailRes.text();
-        console.warn('[Contact Us] Sending via info@leadersperformance.ae failed in GHL, trying verified:', emailErr);
-
-        // Fallback to verified sender address in GHL
-        emailRes = await fetch(`${config.ghlBase}/conversations/messages`, {
-          method: 'POST',
-          headers,
-          body: JSON.stringify({
-            type: 'Email',
-            contactId: adminContactId,
-            subject,
-            html,
-            emailFrom: 'Lionel Eersteling <info@leadersperformance.ae>',
-          }),
-        });
-
-        if (!emailRes.ok) {
-          const fallbackErr = await emailRes.text();
-          console.error('[Contact Us] Failed sending email with fallback:', fallbackErr);
-          throw new Error(`Email notification failed: ${fallbackErr}`);
-        }
+      // Through ghl.ts sendEmail, so ENABLE_OUTBOUND_EMAILS keeps test and laptop backends from emailing staff.
+      try {
+        await sendEmail(adminContactId, subject, html, undefined, undefined, 'Lionel Eersteling <info@leadersperformance.ae>');
+      } catch (emailErr: any) {
+        console.warn('[Contact Us] Sending as info@leadersperformance.ae failed in GHL, retrying with the location default sender:', emailErr?.message || emailErr);
+        // Fallback: GHL's default (verified) sender for the location
+        await sendEmail(adminContactId, subject, html);
       }
 
       console.log('[Contact Us] Internal email notification sent successfully via GHL to:', recipient.email);
@@ -438,7 +414,7 @@ async function handleContact(req: Request, res: Response): Promise<void> {
     const config = await getGHLConfig();
 
     // 1. Upsert contact in GoHighLevel
-    const contactId = await upsertGHLContact(payload, config);
+    const contactId = await upsertGHLContact(payload);
 
     // 2. Send internal email notification
     try {
@@ -484,7 +460,8 @@ async function handleContact(req: Request, res: Response): Promise<void> {
   } catch (err: unknown) {
     const message = err instanceof Error ? err.message : String(err);
     console.error('[Contact Us] Submission error:', message);
-    res.status(500).json({ error: message || 'Failed to process contact submission' });
+    // GHL and configuration details stay in the log.
+    res.status(500).json({ error: 'Failed to process contact submission' });
   }
 }
 

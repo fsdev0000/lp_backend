@@ -22,6 +22,7 @@ describe('Step 5: Hardening (Digest, Maintenance, Flow 3 Inventory Check, Error 
   const testRunSuffix = `hardening_${Date.now()}`;
 
   let adminToken: string;
+  let superAdminToken: string;
   let testAccountId: string;
 
   beforeAll(async () => {
@@ -38,6 +39,13 @@ describe('Step 5: Hardening (Digest, Maintenance, Flow 3 Inventory Check, Error 
       email: 'asif@leadersperformance.ae',
       name: 'Asif',
       role: 'admin',
+    });
+    // Connecting accounts and aliases is Super Admin only (B86)
+    superAdminToken = generateCrmSessionToken({
+      id: 'super-admin-hardening-id',
+      email: 'superadmin@leadersperformance.ae',
+      name: 'Super Admin',
+      role: 'super_admin',
     });
 
     const account = await automationPrisma.socialAccount.create({
@@ -403,9 +411,17 @@ describe('Step 5: Hardening (Digest, Maintenance, Flow 3 Inventory Check, Error 
   });
 
   test('5. Accounts & Settings API (/api/v1/social-crm/accounts) encrypts tokens at rest and creates ChannelAlias', async () => {
-    const connectRes = await request(app)
+    // An Admin may list accounts but not change where approved posts publish
+    const adminConnectRes = await request(app)
       .post('/api/v1/social-crm/accounts')
       .set('Authorization', `Bearer ${adminToken}`)
+      .send({ alias: `LI Admin ${testRunSuffix}`, platform: 'LINKEDIN', mode: 'AUTO' });
+    expect(adminConnectRes.status).toBe(403);
+    expect(adminConnectRes.body.code).toBe('FORBIDDEN_ROLE');
+
+    const connectRes = await request(app)
+      .post('/api/v1/social-crm/accounts')
+      .set('Authorization', `Bearer ${superAdminToken}`)
       .send({
         platform: 'LINKEDIN',
         externalId: `urn:li:organization:${testRunSuffix}`,
@@ -430,7 +446,7 @@ describe('Step 5: Hardening (Digest, Maintenance, Flow 3 Inventory Check, Error 
     // Also create a ChannelAlias
     const aliasRes = await request(app)
       .post('/api/v1/social-crm/accounts')
-      .set('Authorization', `Bearer ${adminToken}`)
+      .set('Authorization', `Bearer ${superAdminToken}`)
       .send({
         alias: `LI Company ${testRunSuffix}`,
         platform: 'LINKEDIN',

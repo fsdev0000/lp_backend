@@ -18,7 +18,11 @@ export class LionelWebsiteController {
       console.error('[LionelWebsiteController] submitContact failed:', error?.message);
       res.status(status).json({
         success: false,
-        error: error?.message || 'Failed to process Lionel Eersteling website inquiry',
+        // Only our own validation messages (4xx) reach the visitor; anything else stays in the log.
+        error:
+          status < 500 && error?.message
+            ? error.message
+            : 'Failed to process Lionel Eersteling website inquiry',
       });
     }
   };

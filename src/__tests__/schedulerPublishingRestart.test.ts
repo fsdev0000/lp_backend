@@ -1,6 +1,12 @@
 import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import { LinkedInSchedulerJob } from '../modules/content/jobs/linkedinSchedulerJob';
 import { contentPrisma } from '../modules/content/services/content.service';
+import { crmHealthService, DEFAULT_PUBLISHING_FLAGS } from '../modules/automation/monitoring/crmHealth.service';
+import { inboxService } from '../modules/automation/notifications/inbox.service';
+import { getAppEnv } from '../config/appEnv';
+
+// The switch state is saved per environment (local, staging and production share the database)
+const linkedinSwitchKey = () => `linkedin_publishing_switch_state:${getAppEnv()}`;
 
 describe('LinkedInSchedulerJob - Publishing Switch & Restart Hardening', () => {
   const originalEnv = { ...process.env };
@@ -49,7 +55,25 @@ describe('LinkedInSchedulerJob - Publishing Switch & Restart Hardening', () => {
       return updated;
     }) as any);
 
+    jest.spyOn(contentPrisma.socialPost, 'updateMany').mockImplementation((async ({ where, data }: any) => {
+      const existing = mockPosts.get(where.id);
+      if (!existing || (where.status && existing.status !== where.status)) return { count: 0 };
+      mockPosts.set(where.id, { ...existing, ...data });
+      return { count: 1 };
+    }) as any);
+
+    jest.spyOn(contentPrisma.socialPost, 'findUnique').mockImplementation((async ({ where }: any) => {
+      return mockPosts.get(where.id) ?? null;
+    }) as any);
+
     jest.spyOn(contentPrisma.socialAuditLog, 'create').mockResolvedValue({ id: 'audit-1' } as any);
+
+    // Publishing also needs the CRM's global dry run off (P1); the flags live in the database and are read strictly
+    // (an unreadable flag skips the tick rather than counting as "off")
+    jest
+      .spyOn(crmHealthService, 'getPublishingFlagsStrict')
+      .mockResolvedValue({ ...DEFAULT_PUBLISHING_FLAGS, dryRunGlobal: false });
+    jest.spyOn(inboxService, 'notify').mockResolvedValue(undefined as any);
 
     // Mock ContentService.prototype.publishPostNow
     const { ContentService } = require('../modules/content/services/content.service');
@@ -66,17 +90,17 @@ describe('LinkedInSchedulerJob - Publishing Switch & Restart Hardening', () => {
   it('Done when 1: After a restart with publishing on, due approved posts are published, not marked FAILED', async () => {
     // 1. Prior state before restart: publishing was ON and active in SystemConfig
     const pastGoLiveTime = new Date(Date.now() - 3600_000); // went live 1 hour ago
-    mockSystemConfig.set('linkedin_publishing_switch_state', {
-      key: 'linkedin_publishing_switch_state',
+    process.env.LINKEDIN_PUBLISHING_ENABLED = 'true';
+    process.env.NODE_ENV = 'production';
+
+    mockSystemConfig.set(linkedinSwitchKey(), {
+      key: linkedinSwitchKey(),
       value: JSON.stringify({
         enabled: true,
         enabledAt: pastGoLiveTime.toISOString(),
         updatedAt: pastGoLiveTime.toISOString(),
       }),
     });
-
-    process.env.LINKEDIN_PUBLISHING_ENABLED = 'true';
-    process.env.NODE_ENV = 'production';
 
     // 2. An approved post became due 2 minutes ago (approved while publishing was already on)
     const duePost = {
@@ -107,7 +131,7 @@ describe('LinkedInSchedulerJob - Publishing Switch & Restart Hardening', () => {
 
     // 6. Post must be dispatched for publishing
     expect(publishPostNowSpy).toHaveBeenCalledTimes(1);
-    expect(publishPostNowSpy).toHaveBeenCalledWith(duePost.id, 'LinkedInSchedulerJob:Daemon');
+    expect(publishPostNowSpy).toHaveBeenCalledWith(duePost.id, undefined, 'LinkedInSchedulerDaemon');
   });
 
   it('Done when 2: Turning the switch from off to on still expires posts that became due while it was off', async () => {
@@ -117,7 +141,7 @@ describe('LinkedInSchedulerJob - Publishing Switch & Restart Hardening', () => {
 
     // 2. Scheduler runs while OFF, recording state in DB
     await LinkedInSchedulerJob.tick();
-    const recordedOff = mockSystemConfig.get('linkedin_publishing_switch_state');
+    const recordedOff = mockSystemConfig.get(linkedinSwitchKey());
     expect(recordedOff).toBeDefined();
     expect(JSON.parse(recordedOff.value).enabled).toBe(false);
 
@@ -146,13 +170,13 @@ describe('LinkedInSchedulerJob - Publishing Switch & Restart Hardening', () => {
     expect(evaluatedPost.status).toBe('FAILED');
     expect(evaluatedPost.approvalSignature).toBeNull();
     expect(evaluatedPost.approvedBy).toBeNull();
-    expect(evaluatedPost.rejectionReason).toContain('Scheduled time already passed while publishing was disabled');
+    expect(evaluatedPost.rejectionReason).toContain('scheduled time passed while publishing was off');
 
     // 7. publishPostNow must NOT have been called for the expired post
     expect(publishPostNowSpy).not.toHaveBeenCalled();
 
     // 8. SystemConfig must be updated to enabled: true
-    const recordedOn = mockSystemConfig.get('linkedin_publishing_switch_state');
+    const recordedOn = mockSystemConfig.get(linkedinSwitchKey());
     expect(recordedOn).toBeDefined();
     expect(JSON.parse(recordedOn.value).enabled).toBe(true);
   });
@@ -167,8 +191,9 @@ describe('LinkedInSchedulerJob - Publishing Switch & Restart Hardening', () => {
     process.env.NODE_ENV = 'production';
     LinkedInSchedulerJob.start();
 
-    // Internal state must retain wasPublishingEnabled === true, not reset to false
-    expect((LinkedInSchedulerJob as any).wasPublishingEnabled).toBe(true);
-    expect((LinkedInSchedulerJob as any).publishingEnabledAt).toEqual(new Date('2026-11-28T10:00:00Z'));
+    // Internal state (kept per platform) must retain wasPublishingEnabled === true, not reset to false
+    const linkedinState = (LinkedInSchedulerJob as any).switchState.LINKEDIN;
+    expect(linkedinState.wasPublishingEnabled).toBe(true);
+    expect(linkedinState.publishingEnabledAt).toEqual(new Date('2026-11-28T10:00:00Z'));
   });
 });

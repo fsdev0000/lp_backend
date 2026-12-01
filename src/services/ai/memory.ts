@@ -1,16 +1,15 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../utils/prisma';
 import OpenAI from 'openai';
 import { getSecret } from '../secrets';
 import { getDaisySystemPrompt, DaisyContext } from '../../config/daisyPrompt';
 import { runtimeManager } from './daisy/RuntimeManager';
 import { ContextBuilder } from './daisy/ContextBuilder';
 
-const prisma = new PrismaClient();
-
 let openaiClient: OpenAI | null = null;
 async function getOpenAI() {
   if (openaiClient) return openaiClient;
-  const key = await getSecret('OPENAI_API_KEY') || await getSecret('GEMINI_API_KEY') || process.env.GEMINI_API_KEY;
+  // The client points at Google's endpoint: only the Gemini key may be sent there.
+  const key = await getSecret('GEMINI_API_KEY') || process.env.GEMINI_API_KEY;
   if (key) {
       openaiClient = new OpenAI({ 
           apiKey: key,

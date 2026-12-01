@@ -1,8 +1,9 @@
 import { automationPrisma } from '../state/transition';
-import { sendSmtpEmail } from './smtpDispatcher';
+import { isSmtpConfigured, sendSmtpEmailWithResult } from './smtpDispatcher';
 import { notificationSettingsService } from './settings.service';
 import { reminderService } from './reminder.service';
 import { SseStreamManager } from '../../analytics/realtime/sseStreamManager';
+import { isLiveProduction } from '../../../config/appEnv';
 
 export interface DualTimezoneFormatted {
   amsterdam: string;
@@ -57,12 +58,24 @@ export function formatDualTimezone(date: Date): DualTimezoneFormatted {
   };
 }
 
+let warnedMissingCrmBaseUrl = false;
+
+/**
+ * Base URL for links into the Social CRM. CRM_BASE_URL must be set; it never falls back to FRONTEND_URL (the website).
+ * Without it, alerts still go out (with the production CRM address) and an error is logged once.
+ */
+export function getCrmBaseUrl(): string {
+  const configured = (process.env.CRM_BASE_URL || '').trim();
+  if (configured) return configured.replace(/\/+$/, '');
+  if (!warnedMissingCrmBaseUrl) {
+    warnedMissingCrmBaseUrl = true;
+    console.error('[Notification] CRM_BASE_URL is not set; email links use https://social.leadersperformance.ae. Set it in this environment.');
+  }
+  return 'https://social.leadersperformance.ae';
+}
+
 export function getCrmPostUrl(postId: string): string {
-  const base = (
-    process.env.CRM_BASE_URL ||
-    'https://social.leadersperformance.ae'
-  ).replace(/\/+$/, '');
-  return `${base}/approvals?post=${postId}`;
+  return `${getCrmBaseUrl()}/approvals?post=${postId}`;
 }
 
 export function getRecipientLists(): {
@@ -112,6 +125,12 @@ export function getRecipientLists(): {
         ? cfg.infoEmails
         : ['info@leadersperformance.ae'],
   };
+}
+
+/** getRecipientLists() after loading the saved settings, so a fresh process doesn't use the env defaults. */
+export async function loadRecipientLists(): Promise<ReturnType<typeof getRecipientLists>> {
+  await notificationSettingsService.getSettings();
+  return getRecipientLists();
 }
 
 const PLATFORM_DISPLAY: Record<string, string> = {
@@ -177,9 +196,13 @@ export class NotificationService {
       const meta = this.getInboxMetadataForType(input.type, input.postId);
       const recipientSet = new Set<string>();
       for (const r of input.recipients) recipientSet.add(r.toLowerCase());
-      if (meta.roles.includes('Approver')) {
+      if (meta.roles.includes('Approver') && !isLiveProduction()) {
         recipientSet.add('developer');
       }
+      // The post's brand, so the bell's workspace filter applies to these rows too
+      const post = input.postId
+        ? await automationPrisma.post.findUnique({ where: { id: input.postId }, select: { workspace: true } })
+        : null;
 
       for (const recipient of recipientSet) {
         await automationPrisma.crmInboxNotification.upsert({
@@ -196,6 +219,7 @@ export class NotificationService {
             title: meta.title,
             message: input.subject.replace(/^\[.*?\]\s*/, ''),
             link: meta.link,
+            workspace: post?.workspace ?? null,
             entityId: input.postId ?? null,
             dedupeKey: input.dedupeKey,
             readAt: null,
@@ -272,7 +296,7 @@ export class NotificationService {
     caption?: string | null;
     revision: number;
   }) {
-    const r = getRecipientLists();
+    const r = await loadRecipientLists();
     const tz = formatDualTimezone(post.scheduledAt);
     const platformLabel = formatPlatformDisplay(post.platform);
     const topic = post.title || (post.caption || '').slice(0, 48).trim() || 'Scheduled Post';
@@ -323,7 +347,7 @@ export class NotificationService {
     changeSummary: string;
   }) {
     const { post, editorActor, changeSummary } = params;
-    const r = getRecipientLists();
+    const r = await loadRecipientLists();
     const tz = formatDualTimezone(post.scheduledAt);
     const platformLabel = formatPlatformDisplay(post.platform);
     const topic = post.title || (post.caption || '').slice(0, 48).trim() || 'Scheduled Post';
@@ -374,7 +398,7 @@ export class NotificationService {
     comment: string;
   }) {
     const { type, post, comment } = params;
-    const r = getRecipientLists();
+    const r = await loadRecipientLists();
     const tz = formatDualTimezone(post.scheduledAt);
     const platformLabel = formatPlatformDisplay(post.platform);
     const topic = post.title || (post.caption || '').slice(0, 48).trim() || 'Scheduled Post';
@@ -412,7 +436,7 @@ export class NotificationService {
     caption?: string | null;
     revision: number;
   }) {
-    const r = getRecipientLists();
+    const r = await loadRecipientLists();
     const tz = formatDualTimezone(post.scheduledAt);
     const platformLabel = formatPlatformDisplay(post.platform);
     const topic = post.title || (post.caption || '').slice(0, 48).trim() || 'Scheduled Post';
@@ -456,7 +480,7 @@ export class NotificationService {
     hoursRemaining?: number;
   }) {
     const { post, windowLabel, reminderLevel, reminderLabel } = params;
-    const r = getRecipientLists();
+    const r = await loadRecipientLists();
     const tz = formatDualTimezone(post.scheduledAt);
     const platformLabel = formatPlatformDisplay(post.platform);
     const topic = post.title || (post.caption || '').slice(0, 48).trim() || 'Scheduled Post';
@@ -502,7 +526,7 @@ export class NotificationService {
     revision: number;
     platformUrl?: string | null;
   }) {
-    const r = getRecipientLists();
+    const r = await loadRecipientLists();
     const tz = formatDualTimezone(post.scheduledAt);
     const platformLabel = formatPlatformDisplay(post.platform);
     const topic = post.title || (post.caption || '').slice(0, 48).trim() || 'Scheduled Post';
@@ -544,7 +568,7 @@ export class NotificationService {
     reason: string;
   }) {
     const { type, post, reason } = params;
-    const r = getRecipientLists();
+    const r = await loadRecipientLists();
     const tz = formatDualTimezone(post.scheduledAt);
     const platformLabel = formatPlatformDisplay(post.platform);
     const topic = post.title || (post.caption || '').slice(0, 48).trim() || 'Scheduled Post';
@@ -590,7 +614,7 @@ export class NotificationService {
     windowLabel: 'INITIAL' | 'REMINDER_24H';
   }) {
     const { post, windowLabel } = params;
-    const r = getRecipientLists();
+    const r = await loadRecipientLists();
     const tz = formatDualTimezone(post.scheduledAt);
     const platformLabel = formatPlatformDisplay(post.platform);
     const topic = post.title || (post.caption || '').slice(0, 48).trim() || 'Manual Post';
@@ -631,13 +655,9 @@ export class NotificationService {
     dedupeSuffix: string;
   }) {
     const { type, account, reason, dedupeSuffix } = params;
-    const r = getRecipientLists();
+    const r = await loadRecipientLists();
     const platformLabel = formatPlatformDisplay(account.platform);
-    const base = (
-      process.env.CRM_BASE_URL ||
-      process.env.FRONTEND_URL ||
-      'https://social.leadersperformance.ae'
-    ).replace(/\/+$/, '');
+    const base = getCrmBaseUrl();
 
     const subject =
       type === 'ACCOUNT_DISCONNECTED'
@@ -647,7 +667,7 @@ export class NotificationService {
     const body = [
       `Social account "${account.label}" (${platformLabel}) requires admin attention.`,
       `Reason: ${reason}`,
-      `Reconnect account in Social CRM: ${base}/accounts`,
+      `Reconnect account in Social CRM: ${base}/integrations`,
     ].join('\n');
 
     return this.enqueue({
@@ -670,7 +690,7 @@ export class NotificationService {
     subject: string;
     body: string;
   }) {
-    const r = getRecipientLists();
+    const r = await loadRecipientLists();
     const recipients = Array.from(new Set([...r.editors, ...r.admin]));
 
     return this.enqueue({
@@ -693,7 +713,7 @@ export class NotificationService {
     subject: string;
     body: string;
   }) {
-    const r = getRecipientLists();
+    const r = await loadRecipientLists();
     const recipients = Array.from(new Set([...r.info, ...r.editors, ...r.admin]));
 
     return this.enqueue({
@@ -719,12 +739,8 @@ export class NotificationService {
     executionUrl?: string;
     isTest?: boolean;
   }) {
-    const r = getRecipientLists();
-    const base = (
-      process.env.CRM_BASE_URL ||
-      process.env.FRONTEND_URL ||
-      'https://social.leadersperformance.ae'
-    ).replace(/\/+$/, '');
+    const r = await loadRecipientLists();
+    const base = getCrmBaseUrl();
 
     const isTest =
       params.isTest ||
@@ -741,7 +757,7 @@ export class NotificationService {
       `Failed node: ${params.failedNode || 'unknown'}`,
       `Error: ${params.errorMessage}`,
       `Execution ID: ${params.executionId || 'none'}`,
-      `Inspect JobRuns in Social CRM: ${base}/accounts`,
+      `Inspect JobRuns in Social CRM: ${base}/integrations`,
     ].join('\n');
 
     const suffix = params.executionId || new Date().toISOString().slice(0, 16);
@@ -793,6 +809,19 @@ export class NotificationService {
   }
 
   /**
+   * Claims a PENDING row for sending (PENDING -> SENDING) with a conditional update, so other runs or
+   * environments on the shared DB don't send it too. False when someone else already has it.
+   * A row left in SENDING (process stopped mid-send) is not retried automatically: it may have been delivered.
+   */
+  public async claimForSending(id: string): Promise<boolean> {
+    const claim = await automationPrisma.notification.updateMany({
+      where: { id, status: 'PENDING' },
+      data: { status: 'SENDING' },
+    });
+    return claim.count > 0;
+  }
+
+  /**
    * Marks a notification as SENT.
    */
   public async markSent(id: string) {
@@ -819,15 +848,16 @@ export class NotificationService {
 
   /**
    * Marks a notification send attempt as failed (Edge Case #28: retried 3 times, then FAILED).
+   * `final` marks it FAILED at once (a send that may have been delivered is not retried).
    */
-  public async markFailed(id: string, errorMessage: string) {
+  public async markFailed(id: string, errorMessage: string, final = false) {
     const existing = await automationPrisma.notification.findUnique({ where: { id } });
     if (!existing) {
       throw new Error(`Notification ${id} not found`);
     }
 
     const nextAttempt = existing.attemptCount + 1;
-    const isFinalFailure = nextAttempt >= 3;
+    const isFinalFailure = final || nextAttempt >= 3;
     const nextStatus = isFinalFailure ? 'FAILED' : 'PENDING';
 
     const updated = await automationPrisma.notification.update({
@@ -852,6 +882,12 @@ export class NotificationService {
    * transmissions are safely suppressed or re-routed to the safety test mailbox (asif@leadersperformance.ae).
    */
   public async dispatchPendingOutbox(): Promise<{ sent: number; failed: number }> {
+    // Without SMTP_PASS nothing can be sent: leave the rows PENDING for an environment that can send them
+    if (!isSmtpConfigured()) {
+      console.error('[Notification] SMTP_PASS is not set; outbox not dispatched from this environment.');
+      return { sent: 0, failed: 0 };
+    }
+
     const pending = await automationPrisma.notification.findMany({
       where: { status: 'PENDING' },
       take: 50,
@@ -866,6 +902,8 @@ export class NotificationService {
     const safetyEmail = settings.testSafetyEmail || 'asif@leadersperformance.ae';
 
     for (const notif of pending) {
+      if (!(await this.claimForSending(notif.id))) continue;
+
       try {
         const rawRecipients = [...notif.recipients, ...(notif.cc || [])];
         let recipients: string[] = [];
@@ -939,17 +977,25 @@ export class NotificationService {
           html = dryRunBanner + html;
         }
 
-        const success = await sendSmtpEmail({
+        const result = await sendSmtpEmailWithResult({
           to: recipients,
           subject: subjectToSend,
           html,
         });
 
-        if (success) {
+        if (result.ok) {
           await this.markSent(notif.id);
           sent++;
+        } else if (result.uncertain) {
+          // The server may have accepted it before the connection was lost: don't resend automatically
+          await this.markFailed(
+            notif.id,
+            `No confirmation after the message was sent (${result.error || 'timeout'}); it may have been delivered. Not retried automatically.`,
+            true
+          );
+          failed++;
         } else {
-          await this.markFailed(notif.id, 'SMTP dispatcher returned false');
+          await this.markFailed(notif.id, result.error || 'SMTP dispatcher returned false');
           failed++;
         }
       } catch (err: any) {
@@ -979,9 +1025,7 @@ export function buildLeadersPerformanceNotificationHtml(params: {
   post?: any;
 }): string {
   const { subject, type, body, postId, post } = params;
-  const crmUrl = postId
-    ? getCrmPostUrl(postId)
-    : (process.env.CRM_BASE_URL || 'https://social.leadersperformance.ae').replace(/\/+$/, '') + '/approvals';
+  const crmUrl = postId ? getCrmPostUrl(postId) : `${getCrmBaseUrl()}/approvals`;
 
   let badgeText = 'EXECUTIVE NOTICE';
   let badgeBg = 'rgba(212, 175, 55, 0.15)';
@@ -1155,7 +1199,7 @@ export function buildLeadersPerformanceWorkflowErrorHtml(params: {
   isTest?: boolean;
 }): string {
   const { workflowName, failedNode, errorMessage, executionId, executionUrl, isTest } = params;
-  const crmUrl = (process.env.CRM_BASE_URL || 'https://social.leadersperformance.ae').replace(/\/+$/, '') + '/accounts';
+  const crmUrl = `${getCrmBaseUrl()}/integrations`;
   const now = new Date();
   const tz = formatDualTimezone(now);
 

@@ -1,3 +1,5 @@
+import { splitChannelsCell } from './ingest/calendarParser';
+
 /**
  * Which CRM workspace a content-calendar post belongs to:
  * - Instagram, TikTok, YouTube, and personal LinkedIn ("LinkedIn") belong to `lionel_eersteling`.
@@ -33,23 +35,31 @@ export function workspaceForPlatform(
   return 'leaders_performance';
 }
 
+/**
+ * The post's brand, from the same source the calendar import stores in `workspace` (B44): the post's own
+ * channel. A multi-channel row ("LinkedIn & LinkedIn Business") has one post per channel, so its row text
+ * can't decide the brand; then the stored workspace, which the import set from the post's channel, is used.
+ */
 export function resolvePostWorkspace(post: {
   workspace?: string | null;
   platform?: string | null;
   contentItem?: { channelRaw?: string | null } | null;
   options?: any;
 }): CrmWorkspace {
-  const channelRaw =
-    post.contentItem?.channelRaw ||
-    (typeof post.options === 'object' && post.options !== null ? post.options.rawChannel : null);
+  const opts = typeof post.options === 'object' && post.options !== null ? post.options : {};
+  const rowChannel = post.contentItem?.channelRaw || null;
+  const channel =
+    opts.channelToken ||
+    opts.rawChannel ||
+    (rowChannel && splitChannelsCell(rowChannel).length <= 1 ? rowChannel : null);
 
-  if (channelRaw) {
-    return workspaceForPlatform(post.platform, channelRaw);
+  if (channel) {
+    return workspaceForPlatform(post.platform, channel);
   }
 
   if (post.workspace === 'lionel_eersteling' || post.workspace === 'leaders_performance') {
     return post.workspace;
   }
 
-  return workspaceForPlatform(post.platform, null);
+  return workspaceForPlatform(post.platform, rowChannel);
 }

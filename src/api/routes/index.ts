@@ -1,18 +1,12 @@
-import { Router } from 'express';
-import { randomUUID } from 'crypto';
-import { PrismaClient } from '@prisma/client';
-import multer from 'multer';
-import { upsertContact, createOpportunity, createOpportunityWithDedup, bookAppointment, getFreeSlots, getMonthAvailability, getCalendarInfo } from '../../services/ghl';
-import { sendAdminBriefing, sendParticipantScanResultsEmail, sendCalendarBookingEmails } from '../../services/email';
-import { syncLeadAttribution } from '../../services/attributionService';
-import { ElevenLabsClient } from 'elevenlabs';
-import { handleConversationTurn } from '../../services/ai/memory';
-import OpenAI from 'openai';
-import { getSecret } from '../../services/secrets';
-import { buildDaisySystemPrompt, getDaisyWelcomeMessageVoice, extractDaisyRuntimeVariables } from '../../services/ai/daisy/PromptBuilder';
-import { runtimeManager } from '../../services/ai/daisy/RuntimeManager';
+import { Router, Request, Response, NextFunction } from 'express';
+import { randomUUID, timingSafeEqual } from 'crypto';
+import { prisma } from '../../utils/prisma';
+import { z } from 'zod';
+import { upsertContact, createOpportunity, createOpportunityWithDedup, bookAppointment, updateAppointment, cancelAppointment, getFreeSlots, getMonthAvailability, getCalendarInfo } from '../../services/ghl';
+import { sendCalendarBookingEmails } from '../../services/email';
+import { syncLeadAttribution, siteHostFromRequest } from '../../services/attributionService';
 import { consentRoutes } from './consent';
-import { assessmentRateLimiter } from '../../middleware/rateLimiter';
+import { assessmentRateLimiter, createRateLimiter } from '../../middleware/rateLimiter';
 import { getMasterclassMonthAvailability } from '../../services/masterclassService';
 import { sendNewsletterWelcomeEmail } from './newsletter';
 import { validateEmailBasic } from '../../services/emailValidation';
@@ -24,34 +18,123 @@ import {
   cancelAppointmentReminders,
   processScheduledEmails,
   formatDubaiDateTime,
+  sendScanStaffBriefing,
+  sendScanResultsEmail,
+  queueScanEmailRetry,
 } from '../../services/reminderService';
 import { inboxService } from '../../modules/automation/notifications/inbox.service';
-import { requireCrmAuth } from '../../middleware/crmRoleAuth';
+import {
+  requireCrmAuth,
+  requireWorkspaceAuth,
+  requireCrmRoles,
+  checkCanAccessPostWorkspace,
+} from '../../middleware/crmRoleAuth';
+import { requireInternalKey } from '../../middleware/internalKeyAuth';
+import { signBookingToken } from '../../utils/bookingToken';
 
-let elevenlabsClient: ElevenLabsClient | null = null;
-async function getElevenLabs() {
-  if (elevenlabsClient) return elevenlabsClient;
-  const key = await getSecret('ELEVENLABS_API_KEY');
-  if (key) elevenlabsClient = new ElevenLabsClient({ apiKey: key });
-  return elevenlabsClient;
-}
-
-let openaiClient: OpenAI | null = null;
-async function getOpenAI() {
-  if (openaiClient) return openaiClient;
-  const key = await getSecret('OPENAI_API_KEY') || await getSecret('GEMINI_API_KEY') || process.env.GEMINI_API_KEY;
-  if (key) {
-    openaiClient = new OpenAI({
-      apiKey: key,
-      baseURL: "https://generativelanguage.googleapis.com/v1beta/openai/"
+// Pressure Scans belong to Leaders Performance: their review routes are closed to users without that brand.
+function requireLeadersPerformanceBrand(req: Request, res: Response, next: NextFunction): void {
+  const check = checkCanAccessPostWorkspace(req.crmUser, 'leaders_performance');
+  if (!check.allowed) {
+    res.status(check.statusCode).json({
+      success: false,
+      code: check.code,
+      error: 'Access denied to workspace "leaders_performance".',
     });
+    return;
   }
-  return openaiClient;
+  next();
 }
 
-const upload = multer();
+// Public booking calls (schedule, reschedule, cancel): 10 per IP per hour.
+const bookingRateLimiter = createRateLimiter({ limit: 10 });
+// Public calendar reads, which call GHL: 120 per IP per hour.
+const availabilityRateLimiter = createRateLimiter({ limit: 120 });
 
-const prisma = new PrismaClient();
+function verifyBookingToken(key: string, token: string): boolean {
+  const expected = signBookingToken(key);
+  if (!expected) return false;
+  const a = Buffer.from(expected);
+  const b = Buffer.from(token);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+// Public booking bodies: plain strings of bounded length only (no objects reach Prisma filters).
+const optionalText = (max: number) => z.string().trim().max(max).optional();
+const bookingEmail = z.string().trim().toLowerCase().max(254).regex(/^[^\s@]+@[^\s@]+\.[^\s@]+$/);
+const bookingDate = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}$/);
+const bookingTime = z.string().trim().regex(/^\d{1,2}:\d{2}(\s*[AaPp][Mm])?$/);
+
+// A scan reference as the server generates it (LP-FPS-2026-123456); empty when the booking has no scan.
+const bookingReference = z.string().trim().max(60).regex(/^(LP-FPS-[A-Za-z0-9-]{1,40})?$/).optional();
+
+const BookingScheduleSchema = z.object({
+  email: bookingEmail,
+  date: bookingDate,
+  time: bookingTime,
+  timezone: optionalText(64),
+  name: optionalText(200),
+  phone: optionalText(50),
+  company: optionalText(200),
+  reference: bookingReference,
+  // The scan's bookingToken (from /assessments/submit or the email link's &t=)
+  token: optionalText(200),
+});
+
+const BookingRescheduleSchema = z.object({
+  reference: bookingReference,
+  appointmentId: optionalText(100),
+  token: z.string().trim().min(1).max(200),
+  date: bookingDate,
+  time: bookingTime,
+  reason: optionalText(500),
+  email: optionalText(254),
+  name: optionalText(200),
+  phone: optionalText(50),
+  company: optionalText(200),
+});
+
+const BookingCancelSchema = z.object({
+  reference: bookingReference,
+  appointmentId: optionalText(100),
+  token: z.string().trim().min(1).max(200),
+  reason: optionalText(500),
+  email: optionalText(254),
+});
+
+/**
+ * The booking a reschedule or cancel refers to, from our own records only (never matched by the caller's email).
+ * The token is checked against the scan reference, or against the appointment id when there is no scan.
+ */
+async function findVerifiedBooking(reference: string | undefined, appointmentId: string | undefined, token: string) {
+  const scan = reference
+    ? await prisma.pressureScanSubmission.findFirst({ where: { referenceNumber: reference } })
+    : null;
+  if (reference && !scan) return null;
+
+  const tokenKey = scan ? scan.referenceNumber : appointmentId;
+  if (!tokenKey || !verifyBookingToken(tokenKey, token)) return null;
+
+  const ledger = await prisma.scheduledEmail.findFirst({
+    where: {
+      appointmentId: appointmentId ? appointmentId : { not: null },
+      ...(scan ? { referenceNumber: scan.referenceNumber } : {}),
+    },
+    orderBy: { createdAt: 'desc' },
+  });
+  if (appointmentId && !ledger) return null;
+
+  const email = (scan?.email || ledger?.contactEmail || '').trim().toLowerCase();
+  if (!email) return null;
+
+  return {
+    scan,
+    email,
+    appointmentId: ledger?.appointmentId || undefined,
+    referenceNumber: scan?.referenceNumber,
+  };
+}
+
 const apiRoutes = Router();
 
 apiRoutes.use('/consent', consentRoutes);
@@ -86,53 +169,6 @@ setInterval(() => {
     }
   }
 }, 15 * 60 * 1000);
-
-// Voice AI endpoint excluded from production release
-// POST /voice/transcribe
-apiRoutes.post('/voice/transcribe', upload.single('audio'), async (req, res) => {
-  try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'No audio file provided' });
-    }
-
-    const audioBase64 = req.file.buffer.toString('base64');
-    const mimeType = req.file.mimetype || 'audio/webm';
-    const geminiKey = await getSecret('GEMINI_API_KEY') || await getSecret('OPENAI_API_KEY') || process.env.GEMINI_API_KEY;
-
-    const payload = {
-      contents: [{
-        parts: [
-          { text: 'Transcribe this audio accurately. Return ONLY the transcribed text without any conversational filler or quotes.' },
-          {
-            inline_data: {
-              mime_type: mimeType,
-              data: audioBase64
-            }
-          }
-        ]
-      }]
-    };
-
-    const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-latest:generateContent?key=${geminiKey}`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload)
-    });
-
-    const json = await response.json();
-
-    if (json.error) {
-      console.error('Gemini API Error:', json.error);
-      return res.status(500).json({ error: 'Transcription failed via Gemini' });
-    }
-
-    const transcript = json.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || '';
-    res.json({ transcript });
-  } catch (error) {
-    console.error('Error transcribing audio:', error);
-    res.status(500).json({ error: 'Internal Server Error' });
-  }
-});
 
 /**
  * @openapi
@@ -270,7 +306,8 @@ const CACHE_TTL = 30 * 1000; // 30 seconds
 apiRoutes.get('/scan/config', async (req, res) => {
   try {
     const now = Date.now();
-    if (cachedConfig && !req.query.refresh && now - cacheTime < CACHE_TTL) {
+    // No public cache bypass (?refresh): every call would cost 5 queries.
+    if (cachedConfig && now - cacheTime < CACHE_TTL) {
       return res.json(cachedConfig);
     }
 
@@ -360,6 +397,7 @@ apiRoutes.get('/assessments/session/:sessionId', async (req, res) => {
       },
     });
 
+    // Public: only what the website's results page reads (reference and the founder's own name, email, company).
     if (dbSub) {
       return res.json({
         id: dbSub.id,
@@ -371,8 +409,6 @@ apiRoutes.get('/assessments/session/:sessionId', async (req, res) => {
           email: dbSub.email,
           company: dbSub.companyName,
         },
-        scheduledReviewAt: dbSub.scheduledReviewAt,
-        zoomMeetingUrl: dbSub.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
       });
     }
 
@@ -389,8 +425,6 @@ apiRoutes.get('/assessments/session/:sessionId', async (req, res) => {
           email: session.founder?.email || '',
           company: session.founder?.company || '',
         },
-        scheduledReviewAt: null,
-        zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
       });
     }
 
@@ -501,7 +535,19 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
       founder.marketingOptional
     );
 
-    // 2.3 Email Validation
+    // 2.3 Founder text fields: plain strings of bounded length (they reach Prisma, GHL and staff emails)
+    for (const field of ['founder', 'name', 'company', 'email', 'phone', 'revenue', 'companyStage', 'stage', 'role', 'industry', 'initial_reason', 'reason', 'pressure', 'howDidYouHear']) {
+      const value = founder[field];
+      if (value !== undefined && value !== null && (typeof value !== 'string' || value.length > 500)) {
+        return res.status(400).json({ error: `Invalid value for ${field}.` });
+      }
+    }
+    // A phone GHL would refuse would otherwise skip the briefing, results email and follow-ups.
+    if (founder.phone && !/^\+?[0-9\s()\-]{5,30}$/.test(founder.phone.trim())) {
+      return res.status(400).json({ error: 'Please enter a valid phone number.' });
+    }
+
+    // 2.4 Email Validation
     const cleanEmail = (founder.email || '').trim().toLowerCase();
     if (!cleanEmail) {
       return res.status(400).json({ error: 'Business email is required.' });
@@ -509,6 +555,33 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
     const emailCheck = validateEmailBasic(cleanEmail);
     if (!emailCheck.valid) {
       return res.status(400).json({ error: emailCheck.error || 'Please enter a valid business email.' });
+    }
+
+    // 2.5 Idempotency: a retry of the same scan (the website sends one key per scan) returns the saved one.
+    const idempotencyKey =
+      typeof req.body.idempotencyKey === 'string' && /^[A-Za-z0-9-]{8,100}$/.test(req.body.idempotencyKey)
+        ? req.body.idempotencyKey
+        : null;
+    if (idempotencyKey) {
+      const saved = await prisma.pressureScanSubmission.findFirst({
+        where: { email: cleanEmail, submittedContext: { path: ['idempotencyKey'], equals: idempotencyKey } },
+        select: { id: true, referenceNumber: true },
+      });
+      if (saved) {
+        return res.status(201).json({
+          success: true,
+          referenceNumber: saved.referenceNumber,
+          humanReviewNotice:
+            "The automated outcome identifies directional signals based on your answers. Lionel Eersteling's Human Review will examine the context, interpretation, and deliberate control structures.",
+          nextSteps: {
+            title: 'Begin a Strategic Conversation',
+            actionUrl: '/connect',
+          },
+          id: saved.id,
+          sessionId: saved.id,
+          bookingToken: signBookingToken(saved.referenceNumber) || undefined,
+        });
+      }
     }
 
     // ─── Sub-Task 3: Deterministic Scoring & 5-Domain Engine ───────────────────
@@ -580,15 +653,8 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
     const primaryInsight = insights[firstPrimary] || insights['Founder Involvement'];
 
     // ─── Sub-Task 4: Reference Generation & PostgreSQL Persistence ───────────
-    const incomingRef = (
-      req.body.founder?.reference_number ||
-      req.body.founder?.reference ||
-      req.body.reference_number ||
-      req.body.referenceNumber
-    );
-    const referenceNumber = (incomingRef && typeof incomingRef === 'string' && incomingRef.startsWith('LP-FPS-'))
-      ? incomingRef
-      : await generateUniqueScanRef();
+    // Always generated here: a client-chosen reference would reach staff emails and links.
+    const referenceNumber = await generateUniqueScanRef();
 
     const structuredAnswers = validatedScores.map((score, i) => ({
       questionNumber: i + 1,
@@ -615,6 +681,7 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
           industry: founder.industry || null,
           initial_reason: founder.initial_reason || founder.reason || founder.pressure || null,
           howDidYouHear: founder.howDidYouHear || req.body.howDidYouHear || null,
+          ...(idempotencyKey ? { idempotencyKey } : {}),
         },
         answers: structuredAnswers,
         overallRawMean,
@@ -627,6 +694,8 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
         marketingConsent,
         reviewStatus: 'AWAITING_REVIEW',
         zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+        // The site the scan came from, so staging and laptop scans stay out of production numbers.
+        host: siteHostFromRequest(req),
       },
     });
 
@@ -672,7 +741,8 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
         ...(marketingConsent ? ['Newsletter'] : []),
       ];
 
-      const contactId = await upsertContact({
+      // A GHL failure no longer skips the emails below: whatever GHL doesn't accept is queued for a retry.
+      const contactId: string | undefined = await upsertContact({
         email: cleanEmail,
         firstName: participantName,
         phone: founder.phone,
@@ -684,6 +754,9 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
         ],
         howDidYouHear: founder.howDidYouHear || req.body.howDidYouHear,
         attribution: req.body.attribution,
+      }).catch((e: any) => {
+        console.error('[Pressure Scan] GHL contact upsert failed:', e?.message || e);
+        return undefined;
       });
 
       // Persist lead attribution to PostgreSQL
@@ -728,18 +801,8 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
               },
             });
           } else if (!existingSub.subscribed) {
-            shouldSendWelcome = true;
-            token = existingSub.unsubscribeToken || token;
-            await prisma.newsletterSubscriber.update({
-              where: { email: cleanEmail },
-              data: {
-                subscribed: true,
-                status: 'subscribed',
-                unsubscribedAt: null,
-                subscribedAt: new Date(),
-                ghlContactId: contactId || existingSub.ghlContactId,
-              },
-            });
+            // An unsubscribe is never undone from here: anyone can type any email into the scan.
+            console.log('[Pressure Scan] Newsletter: address previously unsubscribed; left unsubscribed.');
           } else {
             // Already an active subscriber (e.g. enrolled during calibrate step or prior) - do NOT re-send welcome email!
             token = existingSub.unsubscribeToken || token;
@@ -763,59 +826,26 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
           `Founder Pressure Scan - ${companyName || participantName}`,
           referenceNumber
         );
+      }
 
-        // Send alert email to Lionel & Staff with secure frontend review link ONLY
-        const frontendUrl = process.env.FRONTEND_URL || 'https://staging.leadersperformance.ae';
-        const secureReviewUrl = `${frontendUrl}/diagnostics?id=${referenceNumber}`;
-
-        const lionelContactId = await upsertContact({
-          email: 'lionel@leadersperformance.ae',
-          firstName: 'Lionel',
-          lastName: 'Eersteling',
-          tags: ['lp-staff'],
-        });
-        const infoContactId = await upsertContact({
-          email: 'info@leadersperformance.ae',
-          firstName: 'Leaders',
-          lastName: 'Performance',
-          tags: ['lp-staff'],
-        });
-
-        const adminRecipients = [lionelContactId, infoContactId].filter(Boolean);
-
-        // 1. Send Internal Advisor Briefing (Executive Dossier PDF) to Lionel & Staff
-        await sendAdminBriefing(
-          {
-            name: participantName,
-            participant_name: participantName,
-            email: cleanEmail,
-            company: companyName,
-            company_name: companyName,
-            phone: founder.phone,
-            revenue: founder.revenue,
-            stage: founder.companyStage || founder.stage,
-            signal_classification: signalClassification,
-            reference_number: referenceNumber,
-            initial_reason: founder.initial_reason || founder.reason || founder.pressure,
-            primary_focus: primaryJoined,
-            review_url: secureReviewUrl,
-          },
-          adminRecipients
-        );
-
-        // 2. Send Participant-Facing Results Report (Results PDF) to Founder
-        await sendParticipantScanResultsEmail({
-          participantName,
-          email: cleanEmail,
-          companyName,
+      // 1. Internal Advisor Briefing (Executive Dossier PDF) to Lionel & Staff; a staff address GHL didn't accept
+      //    it for is queued for a retry.
+      const missedStaff = await sendScanStaffBriefing(submission);
+      for (const staffEmail of missedStaff) {
+        await queueScanEmailRetry({
+          emailType: 'scan_briefing',
+          idempotencyKey: `scan_briefing:${referenceNumber}:${staffEmail}`,
+          contactEmail: staffEmail,
+          subject: `Staff briefing: Founder Pressure Scan (Ref: ${referenceNumber})`,
           referenceNumber,
-          primarySignalArea: primaryJoined,
-          signalClassification,
-          contactId,
+          reason: 'GHL did not accept the staff briefing',
         });
+      }
 
-        // 3. Record Immediate Assessment Received Email in scheduled_emails ledger
-        const resultsSubject = `[Founder Pressure Scan] Next Steps: Schedule Your Executive Review (Ref: ${referenceNumber})`;
+      // 2. Participant-Facing Results Email to Founder, and 3. its row in the scheduled_emails ledger: 'sent', or
+      //    queued for a retry when GHL didn't accept it.
+      const resultsSubject = `[Founder Pressure Scan] Next Steps: Schedule Your Executive Review (Ref: ${referenceNumber})`;
+      if (await sendScanResultsEmail(submission, contactId)) {
         await prisma.scheduledEmail.upsert({
           where: { idempotencyKey: `results:${referenceNumber}` },
           create: {
@@ -836,8 +866,21 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
             sentAt: new Date(),
           },
         }).catch((e: any) => console.warn('[Pressure Scan] Notice recording results email:', e.message || e));
+      } else {
+        await queueScanEmailRetry({
+          emailType: 'results',
+          idempotencyKey: `results:${referenceNumber}`,
+          contactEmail: cleanEmail,
+          contactId,
+          subject: resultsSubject,
+          referenceNumber,
+          reason: contactId ? 'GHL did not accept the results email' : 'The GHL contact could not be written',
+        });
+      }
 
-        // 4. Schedule First Follow-up (Day 2) and Final Follow-up (Day 5)
+      // 4. Schedule First Follow-up (Day 2) and Final Follow-up (Day 5): sales emails, only with marketing consent.
+      //    Without a GHL contact yet, the worker writes it when the follow-up is due.
+      if (marketingConsent) {
         await scheduleScanFollowups({
           contactId: contactId || '',
           email: cleanEmail,
@@ -865,6 +908,8 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
       },
       id: submission.id,
       sessionId: submission.id,
+      // Proves this browser owns the scan, for /booking/schedule, /reschedule and /cancel.
+      bookingToken: signBookingToken(referenceNumber) || undefined,
     });
   } catch (error) {
     console.error('Error submitting assessment:', error);
@@ -905,22 +950,10 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
  *                 referenceNumber:
  *                   type: string
  *                   example: LP-FPS-2026-1042
- *                 fullName:
- *                   type: string
- *                   example: David Kim
- *                 companyName:
- *                   type: string
- *                   example: Kim Logistics
- *                 scheduledReviewAt:
- *                   type: string
- *                   format: date-time
- *                   nullable: true
- *                 zoomMeetingUrl:
- *                   type: string
- *                   nullable: true
- *                 primarySignalArea:
- *                   type: string
- *                   example: Operational Resilience
+ *                   description: Only for a lookup by reference.
+ *                 submission:
+ *                   type: object
+ *                   description: Only for a lookup by reference (referenceNumber, fullName, companyName, email, scheduledReviewAt, zoomJoinUrl). A lookup by email returns found and status only.
  *       400:
  *         description: Valid business email is required
  *       500:
@@ -935,7 +968,8 @@ apiRoutes.get('/scan/lookup', async (req, res) => {
       return res.status(400).json({ error: 'Valid business email or reference number is required.' });
     }
 
-    // Direct lookup by reference number or ID
+    // Direct lookup by reference number or ID: a link from the founder's own email. Only what the website's
+    // booking screen reads (no signal, classification, score or scan id).
     if (rawRef) {
       const submission = await prisma.pressureScanSubmission.findFirst({
         where: {
@@ -947,113 +981,50 @@ apiRoutes.get('/scan/lookup', async (req, res) => {
         return res.json({ found: false, status: 'NOT_FOUND' });
       }
 
-      const primarySignal = Array.isArray(submission.primarySignalAreas) && submission.primarySignalAreas.length > 0
-        ? submission.primarySignalAreas[0]
-        : 'Operational Resilience';
       const zoomUrl = submission.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
-      const isScheduled = Boolean(submission.scheduledReviewAt);
+      // Only a review still ahead counts as scheduled (cancel clears the time; a past one can be booked again).
+      const isScheduled = Boolean(submission.scheduledReviewAt && submission.scheduledReviewAt.getTime() > Date.now());
 
       return res.json({
         found: true,
         status: isScheduled ? 'ALREADY_SCHEDULED' : 'AWAITING_SCHEDULE',
         submission: {
-          id: submission.id,
           referenceNumber: submission.referenceNumber,
           fullName: submission.fullName,
           companyName: submission.companyName,
           email: submission.email,
-          primarySignal,
           scheduledReviewAt: submission.scheduledReviewAt,
           zoomJoinUrl: isScheduled ? zoomUrl : null,
-          submittedAt: submission.createdAt,
         },
         referenceNumber: submission.referenceNumber,
-        fullName: submission.fullName,
-        companyName: submission.companyName,
-        scheduledReviewAt: submission.scheduledReviewAt,
-        zoomMeetingUrl: isScheduled ? zoomUrl : null,
-        primarySignalArea: primarySignal,
-        signalClassification: submission.signalClassification,
-        submittedAt: submission.createdAt,
       });
     }
 
+    // By email anyone can type any address: answer only whether a scan exists (all the website reads).
     // 1. Check if there is an active confirmed scheduled review for this email first
     const scheduledSubmission = await prisma.pressureScanSubmission.findFirst({
       where: {
         email: rawEmail,
-        scheduledReviewAt: { not: null },
+        scheduledReviewAt: { gt: new Date() },
       },
-      orderBy: { scheduledReviewAt: 'desc' },
+      select: { id: true },
     });
 
-    if (scheduledSubmission && scheduledSubmission.scheduledReviewAt) {
-      const primarySignal = Array.isArray(scheduledSubmission.primarySignalAreas) && scheduledSubmission.primarySignalAreas.length > 0
-        ? scheduledSubmission.primarySignalAreas[0]
-        : 'Operational Resilience';
-      const zoomUrl = scheduledSubmission.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
-
-      return res.json({
-        found: true,
-        status: 'ALREADY_SCHEDULED',
-        submission: {
-          id: scheduledSubmission.id,
-          referenceNumber: scheduledSubmission.referenceNumber,
-          fullName: scheduledSubmission.fullName,
-          companyName: scheduledSubmission.companyName,
-          email: scheduledSubmission.email,
-          primarySignal,
-          scheduledReviewAt: scheduledSubmission.scheduledReviewAt,
-          zoomJoinUrl: zoomUrl,
-          submittedAt: scheduledSubmission.createdAt,
-        },
-        referenceNumber: scheduledSubmission.referenceNumber,
-        fullName: scheduledSubmission.fullName,
-        companyName: scheduledSubmission.companyName,
-        scheduledReviewAt: scheduledSubmission.scheduledReviewAt,
-        zoomMeetingUrl: zoomUrl,
-        primarySignalArea: primarySignal,
-        signalClassification: scheduledSubmission.signalClassification,
-        submittedAt: scheduledSubmission.createdAt,
-      });
+    if (scheduledSubmission) {
+      return res.json({ found: true, status: 'ALREADY_SCHEDULED' });
     }
 
-    // 2. Otherwise find the latest scan submission awaiting review scheduling
+    // 2. Otherwise any scan submission awaiting review scheduling
     const latestSubmission = await prisma.pressureScanSubmission.findFirst({
       where: { email: rawEmail },
-      orderBy: { createdAt: 'desc' },
+      select: { id: true },
     });
 
     if (!latestSubmission) {
       return res.json({ found: false, status: 'NOT_FOUND' });
     }
 
-    const primarySignalLatest = Array.isArray(latestSubmission.primarySignalAreas) && latestSubmission.primarySignalAreas.length > 0
-      ? latestSubmission.primarySignalAreas[0]
-      : 'Operational Resilience';
-
-    return res.json({
-      found: true,
-      status: 'AWAITING_SCHEDULE',
-      submission: {
-        id: latestSubmission.id,
-        referenceNumber: latestSubmission.referenceNumber,
-        fullName: latestSubmission.fullName,
-        companyName: latestSubmission.companyName,
-        email: latestSubmission.email,
-        primarySignal: primarySignalLatest,
-        submittedAt: latestSubmission.createdAt,
-        scheduledReviewAt: null,
-        zoomJoinUrl: null,
-      },
-      referenceNumber: latestSubmission.referenceNumber,
-      fullName: latestSubmission.fullName,
-      companyName: latestSubmission.companyName,
-      primarySignalArea: primarySignalLatest,
-      signalClassification: latestSubmission.signalClassification,
-      submittedAt: latestSubmission.createdAt,
-      overallNormalised: latestSubmission.overallNormalised,
-    });
+    return res.json({ found: true, status: 'AWAITING_SCHEDULE' });
   } catch (error) {
     console.error('[Scan Lookup] Error checking email status:', error);
     return res.status(500).json({ error: 'Internal Server Error' });
@@ -1066,7 +1037,7 @@ apiRoutes.get('/scan/lookup', async (req, res) => {
  * GET /api/v1/scan/review/:referenceNumber
  * Protected dossier view for Mr. Lionel (Requires CRM Auth)
  */
-apiRoutes.get('/scan/review/:referenceNumber', requireCrmAuth, async (req, res) => {
+apiRoutes.get('/scan/review/:referenceNumber', requireCrmAuth, requireWorkspaceAuth, requireLeadersPerformanceBrand, async (req, res) => {
   try {
     const referenceNumber = String(req.params.referenceNumber);
     const submission = await prisma.pressureScanSubmission.findFirst({
@@ -1112,10 +1083,33 @@ apiRoutes.get('/scan/review/:referenceNumber', requireCrmAuth, async (req, res) 
  * PATCH /api/v1/scan/review/:referenceNumber
  * Allows Lionel to save reviewer notes, decision, and update reviewStatus (Requires CRM Auth)
  */
-apiRoutes.patch('/scan/review/:referenceNumber', requireCrmAuth, async (req, res) => {
+apiRoutes.patch('/scan/review/:referenceNumber', requireCrmAuth, requireWorkspaceAuth, requireLeadersPerformanceBrand, requireCrmRoles('super_admin', 'admin', 'manager'), async (req, res) => {
   try {
     const referenceNumber = String(req.params.referenceNumber);
-    const { reviewerNotes, reviewerDecision, reviewStatus, zoomMeetingUrl, scheduledReviewAt, reviewedBy } = req.body;
+    const { reviewerNotes, reviewerDecision, reviewStatus, zoomMeetingUrl, scheduledReviewAt } = req.body;
+
+    // Participants see this link on /scan/lookup: only https Zoom links (or the configured meeting host).
+    if (zoomMeetingUrl !== undefined && zoomMeetingUrl !== null && zoomMeetingUrl !== '') {
+      let allowed = false;
+      try {
+        const url = new URL(String(zoomMeetingUrl));
+        const host = url.hostname.toLowerCase();
+        let configuredHost = '';
+        try {
+          configuredHost = process.env.REVIEW_MEETING_URL ? new URL(process.env.REVIEW_MEETING_URL).hostname.toLowerCase() : '';
+        } catch (_) { }
+        allowed =
+          typeof zoomMeetingUrl === 'string' &&
+          zoomMeetingUrl.length <= 500 &&
+          url.protocol === 'https:' &&
+          (host === 'zoom.us' || host.endsWith('.zoom.us') || (!!configuredHost && host === configuredHost));
+      } catch (_) {
+        allowed = false;
+      }
+      if (!allowed) {
+        return res.status(400).json({ error: 'zoomMeetingUrl must be an https Zoom meeting link.' });
+      }
+    }
 
     const existing = await prisma.pressureScanSubmission.findFirst({
       where: {
@@ -1133,10 +1127,11 @@ apiRoutes.patch('/scan/review/:referenceNumber', requireCrmAuth, async (req, res
         reviewerNotes: reviewerNotes !== undefined ? reviewerNotes : existing.reviewerNotes,
         reviewerDecision: reviewerDecision !== undefined ? reviewerDecision : existing.reviewerDecision,
         reviewStatus: reviewStatus !== undefined ? reviewStatus : existing.reviewStatus,
-        zoomMeetingUrl: zoomMeetingUrl !== undefined ? zoomMeetingUrl : existing.zoomMeetingUrl,
+        zoomMeetingUrl: zoomMeetingUrl !== undefined ? zoomMeetingUrl || null : existing.zoomMeetingUrl,
         scheduledReviewAt: scheduledReviewAt ? new Date(scheduledReviewAt) : existing.scheduledReviewAt,
         reviewedAt: new Date(),
-        reviewedBy: reviewedBy || existing.reviewedBy || 'Lionel Eersteling',
+        // The signed-in reviewer, never a name from the request body.
+        reviewedBy: req.crmUser?.name || req.crmUser?.email || existing.reviewedBy || 'Lionel Eersteling',
       },
     });
 
@@ -1151,7 +1146,7 @@ apiRoutes.patch('/scan/review/:referenceNumber', requireCrmAuth, async (req, res
  * GET /api/v1/scan/review/:referenceNumber/pdf
  * Downloads standard PDF 1.4 Dossier (Requires CRM Auth)
  */
-apiRoutes.get('/scan/review/:referenceNumber/pdf', requireCrmAuth, async (req, res) => {
+apiRoutes.get('/scan/review/:referenceNumber/pdf', requireCrmAuth, requireWorkspaceAuth, requireLeadersPerformanceBrand, async (req, res) => {
   try {
     const referenceNumber = String(req.params.referenceNumber);
     const submission = await prisma.pressureScanSubmission.findFirst({
@@ -1209,200 +1204,8 @@ apiRoutes.get('/scan/review/:referenceNumber/pdf', requireCrmAuth, async (req, r
   }
 });
 
-// Voice AI endpoint excluded from production release
-// POST /voice/session
-apiRoutes.post('/chat/init', async (req, res) => {
-  try {
-    const sessionId = randomUUID();
-    res.status(200).json({ message: 'Session initialized', sessionId });
-  } catch (error) {
-    console.error(error);
-    res.status(500).json({ error: 'Failed to init session' });
-  }
-});
-
-// AI Chat endpoint excluded from production Swagger docs
-// POST /chat/message
-apiRoutes.post('/chat/message', async (req, res) => {
-  const { sessionId, message } = req.body;
-
-  if (!sessionId) {
-    return res.status(400).json({ error: 'sessionId is required' });
-  }
-
-  try {
-    const aiResponse = await handleConversationTurn(sessionId, message || req.body.text);
-
-    return res.json(aiResponse);
-  } catch (e) {
-    console.error('Chat Error:', e);
-    return res.status(500).json({ error: 'Failed to process message' });
-  }
-});
-
-apiRoutes.get('/voice/state', (req, res) => {
-  const sessionId = req.query.sessionId as string;
-  if (!sessionId) {
-    return res.status(400).json({ error: 'sessionId required' });
-  }
-
-  const sessionState = runtimeManager.getOrCreateSession(sessionId);
-  if (!sessionState) {
-    return res.status(404).json({ error: 'Session state not found' });
-  }
-
-  const ctaVisible = sessionState.memoryFlags.bookingRecommended || sessionState.memoryFlags.calendarOpened;
-  res.json({ ctaVisible });
-});
-
-// Voice AI endpoint excluded from production release
-// POST /voice/token
-apiRoutes.post('/voice/token', async (req, res) => {
-  try {
-    const apiKey = await getSecret('ELEVENLABS_API_KEY');
-    const agentId = process.env.ELEVENLABS_AGENT_ID || (await getSecret('ELEVENLABS_AGENT_ID')) || 'agent_0501kz5sjfqbfyevzt7kqkmd9gz4';
-
-    if (!apiKey) {
-      return res.status(500).json({ error: 'ElevenLabs API key not configured' });
-    }
-    if (!agentId) {
-      return res.status(500).json({ error: 'ElevenLabs Agent ID not configured' });
-    }
-
-    const response = await fetch(`https://api.elevenlabs.io/v1/convai/conversation/get_signed_url?agent_id=${agentId}`, {
-      method: 'GET',
-      headers: {
-        'xi-api-key': apiKey
-      }
-    });
-
-    if (!response.ok) {
-      const errorText = await response.text();
-      console.error('ElevenLabs token error:', errorText);
-      return res.status(500).json({ error: `Failed to get signed URL from ElevenLabs: ${errorText}` });
-    }
-
-    const data = await response.json();
-
-    // Generate prompt and runtime variables if sessionId is provided
-    let systemPrompt = "";
-    let firstMessage = "";
-    let dynamicVariables: any = {};
-    if (req.body && req.body.sessionId) {
-      try {
-        const transcript = await prisma.transcript.findUnique({
-          where: { id: req.body.sessionId },
-          include: {
-            founder: {
-              include: {
-                assessments: {
-                  orderBy: { createdAt: 'desc' },
-                  take: 1
-                }
-              }
-            }
-          }
-        });
-
-        if (transcript) {
-          const latestAssessment = (transcript.founder as any)?.assessments?.[0];
-          const primaryArea = latestAssessment?.primaryFocus || latestAssessment?.focusArea || 'Founder Dependency';
-          const scoreTier = latestAssessment?.tier || 'Critical';
-          const overallScore = latestAssessment?.overallScore !== null && latestAssessment?.overallScore !== undefined ? latestAssessment.overallScore : 78;
-
-          const context = {
-            lead_name: transcript.founder?.name || 'Founder',
-            founder: transcript.founder?.name || 'Founder',
-            company_name: transcript.founder?.companyName || 'your company',
-            company: transcript.founder?.companyName || 'your company',
-            revenue: transcript.founder?.revenueBand || undefined,
-            stage: (transcript.founder as any)?.companyStage || 'Growth Stage',
-            primaryPressureArea: primaryArea,
-            primary_pressure_area: primaryArea,
-            score_tier: scoreTier,
-            overallScore: overallScore
-          };
-          systemPrompt = buildDaisySystemPrompt(context, 'voice');
-          const baseVars = extractDaisyRuntimeVariables(context);
-          dynamicVariables = {
-            ...baseVars,
-            primary_pressure_area: primaryArea,
-            primaryPressureArea: primaryArea,
-            score_tier: String(scoreTier),
-            overall_score: String(overallScore),
-            founder_name: transcript.founder?.name || 'Founder',
-            company_name: transcript.founder?.companyName || 'your company'
-          };
-          firstMessage = getDaisyWelcomeMessageVoice(transcript.founder?.name, primaryArea, scoreTier);
-        }
-      } catch (err) {
-        console.error("Failed to generate custom prompt:", err);
-      }
-    }
-
-    // If no sessionId or error, fallback to un-guessed greeting and default variables
-    if (!systemPrompt) {
-      const fallbackCtx = {
-        lead_name: 'Founder',
-        company: 'your company',
-        primaryPressureArea: 'Founder Dependency',
-        primary_pressure_area: 'Founder Dependency',
-        score_tier: 'Critical',
-        overallScore: 78
-      };
-      systemPrompt = buildDaisySystemPrompt(fallbackCtx, 'voice');
-      const baseVars = extractDaisyRuntimeVariables(fallbackCtx);
-      dynamicVariables = {
-        ...baseVars,
-        primary_pressure_area: 'Founder Dependency',
-        primaryPressureArea: 'Founder Dependency',
-        score_tier: 'Critical',
-        overall_score: '78',
-        founder_name: 'Founder',
-        company_name: 'your company'
-      };
-      firstMessage = getDaisyWelcomeMessageVoice('Founder', dynamicVariables.primary_pressure_area, dynamicVariables.score_tier);
-    }
-
-    return res.json({ signedUrl: data.signed_url, prompt: systemPrompt, firstMessage, dynamicVariables });
-  } catch (e: any) {
-    console.error('Token Error:', e);
-    res.status(500).json({ error: 'Failed to generate token', details: e.message });
-  }
-});
-
-// Voice AI endpoint excluded from production release
-// POST /voice/tts
-apiRoutes.post('/voice/tts', async (req, res) => {
-  try {
-    const { text } = req.body;
-    if (!text) return res.status(400).json({ error: 'text is required' });
-
-    // Use voice ID from vault if available, otherwise default to a standard voice
-    const voiceId = await getSecret('ELEVENLABS_VOICE_ID') || process.env.ELEVENLABS_VOICE_ID || '21m00Tcm4TlvDq8ikWAM';
-
-    const elevenlabs = await getElevenLabs();
-    if (!elevenlabs) {
-      return res.status(500).json({ error: 'ElevenLabs API key not configured' });
-    }
-
-    const audioStream = await elevenlabs.textToSpeech.convert(voiceId, {
-      text,
-      model_id: "eleven_turbo_v2",
-      output_format: "mp3_44100_128"
-    });
-
-    // Write the audio stream to the response
-    res.setHeader('Content-Type', 'audio/mpeg');
-    for await (const chunk of audioStream) {
-      res.write(chunk);
-    }
-    res.end();
-  } catch (e: any) {
-    console.error('TTS Error:', e);
-    res.status(500).json({ error: 'Failed to generate audio', details: e.message, stack: e.stack });
-  }
-});
+// The Daisy chat and voice routes (/chat/init, /chat/message, /voice/state, /voice/token) were removed: no website
+// step leads to the Daisy screens any more, and they were public paid AI calls with unbounded in-memory sessions.
 
 /**
  * @openapi
@@ -1427,25 +1230,36 @@ apiRoutes.post('/voice/tts', async (req, res) => {
  *                 type: string
  *               timezone:
  *                 type: string
+ *               reference:
+ *                 type: string
+ *               token:
+ *                 type: string
+ *                 description: The scan's bookingToken; required with a reference when BOOKING_TOKEN_SECRET is set and BOOKING_TOKEN_REQUIRED_FOR_SCHEDULE=true.
  *     responses:
  *       200:
  *         description: Booking scheduled
+ *       403:
+ *         description: INVALID_BOOKING_TOKEN (the token doesn't match the scan reference)
  */
-apiRoutes.post('/booking/schedule', async (req, res) => {
-  const { email, date, time, timezone, name, phone, reference } = req.body;
-
-  if (!email || !date || !time) {
+apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
+  const parsed = BookingScheduleSchema.safeParse(req.body || {});
+  if (!parsed.success) {
     return res.status(400).json({ error: 'Missing required booking fields' });
+  }
+  const { email, date, time, name, phone } = parsed.data;
+  const reference = parsed.data.reference || undefined;
+
+  // Booking for a scan proves the browser owns that scan, once tokens are issued (BOOKING_TOKEN_SECRET set).
+  // Enforced only with BOOKING_TOKEN_REQUIRED_FOR_SCHEDULE=true, set once the website sends the token; until then a
+  // missing or wrong token is only logged, so setting the secret (needed for reschedule/cancel) can't break booking.
+  if (reference && signBookingToken(reference) && !verifyBookingToken(reference, parsed.data.token || '')) {
+    if (process.env.BOOKING_TOKEN_REQUIRED_FOR_SCHEDULE === 'true') {
+      return res.status(403).json({ error: 'This booking link is not valid.', code: 'INVALID_BOOKING_TOKEN' });
+    }
+    console.warn(`[booking/schedule] Missing or invalid booking token for ${reference}; allowed until BOOKING_TOKEN_REQUIRED_FOR_SCHEDULE=true`);
   }
 
   try {
-    const contactId = await upsertContact({
-      email,
-      firstName: name,
-      phone,
-      tags: ['Booking']
-    });
-
     // Convert '02:30 PM' to '14:30'
     let formattedTime = time;
     const timeMatch = time.match(/(\d+):(\d+)\s*(AM|PM)/i);
@@ -1458,6 +1272,7 @@ apiRoutes.post('/booking/schedule', async (req, res) => {
       formattedTime = `${hours.toString().padStart(2, '0')}:${minutes}`;
     }
 
+    // Checked before anything is written to GHL.
     if (formattedTime < '13:30' || formattedTime > '18:00') {
       return res.status(400).json({ error: 'Bookings are limited to 1:30 PM - 7:00 PM (Dubai time).' });
     }
@@ -1465,20 +1280,33 @@ apiRoutes.post('/booking/schedule', async (req, res) => {
     const rawDateTimeStr = `${date}T${formattedTime}:00`;
     const dateTimeWithTz = `${rawDateTimeStr}+04:00`;
     const appointmentDate = new Date(dateTimeWithTz);
+    if (isNaN(appointmentDate.getTime()) || appointmentDate.getTime() <= Date.now()) {
+      return res.status(400).json({ error: 'Please choose a future time slot.' });
+    }
+
+    const scan = reference
+      ? await prisma.pressureScanSubmission.findFirst({
+          where: { referenceNumber: reference },
+          select: { id: true, referenceNumber: true, fullName: true, companyName: true, phone: true },
+        })
+      : null;
+
+    const contactId = await upsertContact({
+      email,
+      firstName: name,
+      phone,
+      tags: ['Booking']
+    });
+
     const appointmentTitle = `Personal Review Conversation - ${name || email}${reference ? ` (${reference})` : ''}`;
     const appointmentData: any = await bookAppointment(contactId, dateTimeWithTz, appointmentTitle);
     const appointmentId = appointmentData?.id || appointmentData?.calendarEvent?.id || undefined;
 
     console.log(`[Booking Scheduled] Successfully booked for ${email} (${name || 'Founder'}) at ${dateTimeWithTz} [Ref: ${reference || 'N/A'}]`);
 
-    if (reference) {
-      await prisma.pressureScanSubmission.updateMany({
-        where: {
-          OR: [
-            { referenceNumber: reference },
-            { id: reference },
-          ],
-        },
+    if (scan) {
+      await prisma.pressureScanSubmission.update({
+        where: { id: scan.id },
         data: {
           scheduledReviewAt: appointmentDate,
           zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
@@ -1488,23 +1316,13 @@ apiRoutes.post('/booking/schedule', async (req, res) => {
 
     // Resolve founder name/company from scan submission if not directly provided in booking body
     let finalName = name;
-    let finalCompany = req.body.company;
+    let finalCompany = parsed.data.company;
     let finalPhone = phone;
 
-    if (reference && (!finalName || !finalCompany || !finalPhone)) {
-      try {
-        const existingSub = await prisma.pressureScanSubmission.findFirst({
-          where: {
-            OR: [{ referenceNumber: reference }, { id: reference }],
-          },
-          select: { fullName: true, companyName: true, phone: true },
-        });
-        if (existingSub) {
-          if (!finalName && existingSub.fullName) finalName = existingSub.fullName;
-          if (!finalCompany && existingSub.companyName) finalCompany = existingSub.companyName;
-          if (!finalPhone && existingSub.phone) finalPhone = existingSub.phone;
-        }
-      } catch (_) { }
+    if (scan) {
+      if (!finalName && scan.fullName) finalName = scan.fullName;
+      if (!finalCompany && scan.companyName) finalCompany = scan.companyName;
+      if (!finalPhone && scan.phone) finalPhone = scan.phone;
     }
 
     // Cancel pending follow-ups (Day 2 & Day 5) because participant booked a call
@@ -1585,6 +1403,8 @@ apiRoutes.post('/booking/schedule', async (req, res) => {
       message: 'Session successfully booked',
       scheduledReviewAt: appointmentDate.toISOString(),
       zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+      // Needed for /booking/reschedule and /booking/cancel of this booking.
+      bookingToken: signBookingToken(scan?.referenceNumber || appointmentId || '') || undefined,
     });
   } catch (error: any) {
     console.error('Error scheduling booking:', error);
@@ -1608,17 +1428,23 @@ apiRoutes.post('/booking/schedule', async (req, res) => {
  * /booking/reschedule:
  *   post:
  *     summary: Reschedule Consultation Slot
- *     description: Reschedules an existing consultation, updates reminder schedule, and sends notification.
+ *     description: Reschedules an existing consultation (moves the GHL appointment), updates reminder schedule, and sends notification. Needs the bookingToken returned by /booking/schedule and the scan reference (or the appointment id for a booking without a scan).
  *     tags:
  *       - Booking
  */
-apiRoutes.post('/booking/reschedule', async (req, res) => {
-  const { email, reference, appointmentId, date, time, reason } = req.body;
-  if (!email || !date || !time) {
-    return res.status(400).json({ error: 'Missing required fields (email, date, time)' });
+apiRoutes.post('/booking/reschedule', bookingRateLimiter, async (req, res) => {
+  const parsed = BookingRescheduleSchema.safeParse(req.body || {});
+  if (!parsed.success || (!parsed.data.reference && !parsed.data.appointmentId)) {
+    return res.status(400).json({ error: 'Missing required fields (reference or appointmentId, token, date, time)' });
   }
+  const { date, time, token } = parsed.data;
 
   try {
+    const booking = await findVerifiedBooking(parsed.data.reference || undefined, parsed.data.appointmentId || undefined, token);
+    if (!booking) {
+      return res.status(403).json({ error: 'This booking link is not valid.' });
+    }
+
     let formattedTime = time;
     const timeMatch = time.match(/(\d+):(\d+)\s*(AM|PM)/i);
     if (timeMatch) {
@@ -1630,54 +1456,72 @@ apiRoutes.post('/booking/reschedule', async (req, res) => {
       formattedTime = `${hours.toString().padStart(2, '0')}:${minutes}`;
     }
 
+    if (formattedTime < '13:30' || formattedTime > '18:00') {
+      return res.status(400).json({ error: 'Bookings are limited to 1:30 PM - 7:00 PM (Dubai time).' });
+    }
+
     const rawDateTimeStr = `${date}T${formattedTime}:00`;
     const dateTimeWithTz = `${rawDateTimeStr}+04:00`;
     const newAppointmentDate = new Date(dateTimeWithTz);
+    if (isNaN(newAppointmentDate.getTime()) || newAppointmentDate.getTime() <= Date.now()) {
+      return res.status(400).json({ error: 'Please choose a future time slot.' });
+    }
 
-    // Update PressureScanSubmission
-    if (reference || email) {
-      await prisma.pressureScanSubmission.updateMany({
-        where: {
-          OR: [
-            ...(reference ? [{ referenceNumber: reference }, { id: reference }] : []),
-            { email: email.toLowerCase().trim() },
-          ],
-        },
-        data: {
-          scheduledReviewAt: newAppointmentDate,
-        },
+    // Move the GHL appointment first: if the slot can't be had, nothing else changes.
+    if (booking.appointmentId) {
+      let duration = 30;
+      try {
+        const info = await getCalendarInfo();
+        if (info.duration) duration = info.duration;
+      } catch (_) { }
+      const title = `Personal Review Conversation - ${booking.scan?.fullName || booking.email}${booking.referenceNumber ? ` (${booking.referenceNumber})` : ''}`;
+      try {
+        await updateAppointment(booking.appointmentId, dateTimeWithTz, title, duration);
+      } catch (ghlErr: any) {
+        console.error('[Booking Reschedule] GHL appointment update failed:', ghlErr?.message || ghlErr);
+        return res.status(409).json({ error: 'This time slot is no longer available. Please select another time.' });
+      }
+    } else {
+      console.warn('[Booking Reschedule] No GHL appointment id on record; only the review time is updated.');
+    }
+
+    if (booking.scan) {
+      await prisma.pressureScanSubmission.update({
+        where: { id: booking.scan.id },
+        data: { scheduledReviewAt: newAppointmentDate },
       });
     }
 
     // Update pending reminders in scheduled_emails
     const reminderUpdate = await updateRescheduledAppointmentReminders({
-      appointmentId,
-      referenceNumber: reference,
-      email: email.toLowerCase().trim(),
+      appointmentId: booking.appointmentId,
+      referenceNumber: booking.referenceNumber,
+      email: booking.email,
       newAppointmentDate,
     });
 
-    // Send rescheduled booking confirmation
+    // Send rescheduled booking confirmation (details from our records, not the request)
     sendCalendarBookingEmails({
-      participantName: req.body.name || 'Founder',
-      email: email.toLowerCase().trim(),
-      phone: req.body.phone,
-      companyName: req.body.company,
+      participantName: booking.scan?.fullName || 'Founder',
+      email: booking.email,
+      phone: booking.scan?.phone || undefined,
+      companyName: booking.scan?.companyName || undefined,
       dateTimeStr: dateTimeWithTz,
-      referenceNumber: reference || 'FPS-2026-N/A',
+      referenceNumber: booking.referenceNumber || 'FPS-2026-N/A',
       zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
     }).catch((e) => console.error('[Booking Reschedule] Error sending confirmation:', e));
 
     // CRM in-app notification feed
+    const bookingKey = booking.referenceNumber || booking.appointmentId || booking.email;
     inboxService.notify({
       category: 'LEAD',
       type: 'BOOKING_RESCHEDULED',
       title: 'Strategy Call Rescheduled',
-      message: `${email} rescheduled consultation to ${date} at ${time}`,
+      message: `${booking.email} rescheduled consultation to ${date} at ${time}`,
       link: '/analytics',
       workspace: 'leaders_performance',
-      entityId: reference || appointmentId || email,
-      dedupeKey: `BOOKING_RESCHEDULED:${email}:${date}:${time}`,
+      entityId: bookingKey,
+      dedupeKey: `BOOKING_RESCHEDULED:${bookingKey}:${date}:${time}`,
       roles: ['Approver', 'Advisor'],
       }).catch((err) => console.warn('[Booking Reschedule] Inbox notify warning:', err?.message));
 
@@ -1698,48 +1542,59 @@ apiRoutes.post('/booking/reschedule', async (req, res) => {
  * /booking/cancel:
  *   post:
  *     summary: Cancel Consultation Slot
- *     description: Cancels an existing consultation and cancels all pending appointment reminders.
+ *     description: Cancels an existing consultation (cancels the GHL appointment) and cancels all pending appointment reminders. Needs the bookingToken returned by /booking/schedule and the scan reference (or the appointment id for a booking without a scan).
  *     tags:
  *       - Booking
  */
-apiRoutes.post('/booking/cancel', async (req, res) => {
-  const { email, reference, appointmentId, reason } = req.body;
-  if (!email && !reference && !appointmentId) {
-    return res.status(400).json({ error: 'Missing identifying field (email, reference, or appointmentId)' });
+apiRoutes.post('/booking/cancel', bookingRateLimiter, async (req, res) => {
+  const parsed = BookingCancelSchema.safeParse(req.body || {});
+  if (!parsed.success || (!parsed.data.reference && !parsed.data.appointmentId)) {
+    return res.status(400).json({ error: 'Missing identifying field (reference or appointmentId) and token' });
   }
+  const { token, reason } = parsed.data;
 
   try {
-    if (reference || email) {
-      await prisma.pressureScanSubmission.updateMany({
-        where: {
-          OR: [
-            ...(reference ? [{ referenceNumber: reference }, { id: reference }] : []),
-            ...(email ? [{ email: email.toLowerCase().trim() }] : []),
-          ],
-        },
-        data: {
-          scheduledReviewAt: null,
-        },
+    const booking = await findVerifiedBooking(parsed.data.reference || undefined, parsed.data.appointmentId || undefined, token);
+    if (!booking) {
+      return res.status(403).json({ error: 'This booking link is not valid.' });
+    }
+
+    if (booking.appointmentId) {
+      try {
+        await cancelAppointment(booking.appointmentId);
+      } catch (ghlErr: any) {
+        console.error('[Booking Cancel] GHL appointment cancel failed:', ghlErr?.message || ghlErr);
+        return res.status(502).json({ error: 'The appointment could not be cancelled. Please try again later.' });
+      }
+    } else {
+      console.warn('[Booking Cancel] No GHL appointment id on record; only the review time is cleared.');
+    }
+
+    const previousReviewAt = booking.scan?.scheduledReviewAt || null;
+    if (booking.scan) {
+      await prisma.pressureScanSubmission.update({
+        where: { id: booking.scan.id },
+        data: { scheduledReviewAt: null },
       });
     }
 
     const cancelledCount = await cancelAppointmentReminders({
-      appointmentId,
-      referenceNumber: reference,
-      email: email?.toLowerCase().trim(),
+      appointmentId: booking.appointmentId,
+      referenceNumber: booking.referenceNumber,
       reason: reason || 'Appointment cancelled by user request.',
     });
 
-    // CRM in-app notification feed
+    // CRM in-app notification feed (one per cancelled booking time)
+    const bookingKey = booking.referenceNumber || booking.appointmentId || booking.email;
     inboxService.notify({
       category: 'LEAD',
       type: 'BOOKING_CANCELLED',
       title: 'Strategy Call Cancelled',
-      message: `${email || reference} cancelled consultation session`,
+      message: `${booking.email} cancelled consultation session`,
       link: '/analytics',
       workspace: 'leaders_performance',
-      entityId: reference || appointmentId || email,
-      dedupeKey: `BOOKING_CANCELLED:${email || reference}:${Date.now()}`,
+      entityId: bookingKey,
+      dedupeKey: `BOOKING_CANCELLED:${bookingKey}:${previousReviewAt ? previousReviewAt.getTime() : 'none'}`,
       roles: ['Approver', 'Advisor'],
     }).catch((err) => console.warn('[Booking Cancel] Inbox notify warning:', err?.message));
 
@@ -1759,11 +1614,11 @@ apiRoutes.post('/booking/cancel', async (req, res) => {
  * /cron/process-scheduled-emails:
  *   post:
  *     summary: Process Scheduled Email Queue
- *     description: Triggers on-demand processing of due emails in scheduled_emails ledger.
+ *     description: Triggers on-demand processing of due emails in scheduled_emails ledger. Requires the X-Internal-Key header.
  *     tags:
  *       - Email
  */
-apiRoutes.post('/cron/process-scheduled-emails', async (_req, res) => {
+apiRoutes.post('/cron/process-scheduled-emails', requireInternalKey, async (_req, res) => {
   try {
     const result = await processScheduledEmails();
     return res.status(200).json({
@@ -1771,7 +1626,8 @@ apiRoutes.post('/cron/process-scheduled-emails', async (_req, res) => {
       result,
     });
   } catch (err: any) {
-    return res.status(500).json({ error: err.message || 'Processing failed' });
+    console.error('[Cron] process-scheduled-emails failed:', err?.message || err);
+    return res.status(500).json({ error: 'Processing failed' });
   }
 });
 
@@ -1794,9 +1650,12 @@ apiRoutes.post('/cron/process-scheduled-emails', async (_req, res) => {
  *                 type: string
  *                 format: date-time
  */
-apiRoutes.get('/bookings/availability', async (req, res) => {
+apiRoutes.get('/bookings/availability', availabilityRateLimiter, async (req, res) => {
   try {
-    const date = (req.query.date as string) || new Date().toISOString().split('T')[0];
+    const date = (typeof req.query.date === 'string' && req.query.date) || new Date().toISOString().split('T')[0];
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || Math.abs(Number(date.slice(0, 4)) - new Date().getFullYear()) > 1) {
+      return res.status(400).json({ error: 'A valid date (YYYY-MM-DD) is required' });
+    }
     const slots = await getFreeSlots(date);
     res.status(200).json(slots);
   } catch (error) {
@@ -1828,11 +1687,16 @@ apiRoutes.get('/bookings/availability', async (req, res) => {
  *       200:
  *         description: Dictionary mapping date strings to arrays of available time slots
  */
-apiRoutes.get('/bookings/availability/month', async (req, res) => {
+apiRoutes.get('/bookings/availability/month', availabilityRateLimiter, async (req, res) => {
   try {
     const year = parseInt(req.query.year as string);
     const month = parseInt(req.query.month as string); // 1-12
     if (!year || !month) return res.status(400).json({ error: 'Year and month required' });
+    // Bounded: every other year/month would be a new GHL call and a new cache entry.
+    const currentYear = new Date().getFullYear();
+    if (month < 1 || month > 12 || year < currentYear - 1 || year > currentYear + 1) {
+      return res.status(400).json({ error: 'Year and month out of range' });
+    }
 
     const availability = await getMasterclassMonthAvailability(year, month);
     res.status(200).json(availability);
@@ -1865,9 +1729,15 @@ apiRoutes.get('/bookings/availability/month', async (req, res) => {
  *                 sessionLabel:
  *                   type: string
  */
-apiRoutes.get('/bookings/calendar-info', async (_req, res) => {
+let calendarInfoCache: { value: { name: string; duration: number }; expiresAt: number } | null = null;
+
+apiRoutes.get('/bookings/calendar-info', availabilityRateLimiter, async (_req, res) => {
   try {
-    const info = await getCalendarInfo();
+    // The calendar's name and slot length rarely change: one GHL call per 10 minutes.
+    if (!calendarInfoCache || calendarInfoCache.expiresAt < Date.now()) {
+      calendarInfoCache = { value: await getCalendarInfo(), expiresAt: Date.now() + 10 * 60 * 1000 };
+    }
+    const info = calendarInfoCache.value;
     const duration = process.env.REVIEW_SESSION_DURATION ? parseInt(process.env.REVIEW_SESSION_DURATION, 10) : info.duration;
     res.status(200).json({
       name: info.name,

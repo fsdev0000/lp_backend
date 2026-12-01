@@ -1,11 +1,11 @@
 import fs from 'fs';
 import path from 'path';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../utils/prisma';
 import { getSecret } from './secrets';
 import { upsertContact, sendEmail } from './ghl';
 import { escapeHtml, formatOperationalSubmissionDate } from './email';
-
-const prisma = new PrismaClient();
+import { INVESTMENT_LABELS, normalizeInvestmentReadiness } from './unmaskedInvestment';
+import { isLiveProduction } from '../config/appEnv';
 
 export interface UnmaskedPrivatePayload {
   step1: {
@@ -55,42 +55,9 @@ export interface UnmaskedPrivatePayload {
   };
 }
 
-export interface RoutingResult {
-  outcome: 'PENDING_PERSONAL_REVIEW' | 'BELOW_INVESTMENT_THRESHOLD';
-  redirectUrl: string;
-  isQualified: boolean;
-}
-
-export const INVESTMENT_LABELS: Record<string, string> = {
-  UP_TO_5K: 'Up to AED 5,000',
-  FROM_5K_TO_10K: 'AED 5,001–9,999',
-  FROM_10K_TO_15K: 'AED 10,000–14,999',
-  FROM_15K_TO_20K: 'AED 15,000–19,999',
-  OVER_20K: 'AED 20,000 or more',
-};
-
-// Maps human strings or enum keys to canonical investment key
-export function normalizeInvestmentReadiness(val: string): string {
-  if (!val) return '';
-  const s = String(val).trim();
-  if (['UP_TO_5K', 'FROM_5K_TO_10K', 'FROM_10K_TO_15K', 'FROM_15K_TO_20K', 'OVER_20K', 'VALUE_DEPENDENT'].includes(s)) {
-    return s;
-  }
-  if (s.includes('Up to AED 5,000') || s.toLowerCase().includes('up to 5')) return 'UP_TO_5K';
-  if (s.includes('5,001–9,999') || s.includes('5,001') || s.includes('9,999')) return 'FROM_5K_TO_10K';
-  if (s.includes('10,000–14,999') || s.includes('10,000') || s.includes('14,999')) return 'FROM_10K_TO_15K';
-  if (s.includes('15,000–19,999') || s.includes('15,000') || s.includes('19,999')) return 'FROM_15K_TO_20K';
-  if (s.includes('20,000 or more') || s.toLowerCase().includes('20,000')) return 'OVER_20K';
-  if (
-    s.toLowerCase().includes('appropriate investment') ||
-    s.toLowerCase().includes('depends on the value') ||
-    s.toLowerCase().includes('proposed scope') ||
-    s.toLowerCase().includes('value')
-  ) {
-    return 'VALUE_DEPENDENT';
-  }
-  return s;
-}
+// The investment brackets live in ./unmaskedInvestment (pure, unit-tested); re-exported for existing imports.
+export { INVESTMENT_LABELS, normalizeInvestmentReadiness, evaluateInvestmentRouting } from './unmaskedInvestment';
+export type { RoutingResult } from './unmaskedInvestment';
 
 // Concise questionnaire definition stored in DB (SystemConfig key: unmasked_questionnaire)
 // Note: Step 1 (About You) is rendered directly by the frontend UI
@@ -226,32 +193,163 @@ export function clearQuestionnaireCache(): void {
   questionnaireCacheTime = 0;
 }
 
+/**
+ * Applications are kept in the database (SystemConfig `unmasked_application_<applicationId>`; the 4-digit reference
+ * isn't unique) before GHL is called, so an application survives a GHL outage. `ghlSync` says whether the contact
+ * reached GHL ('pending', 'synced', 'failed').
+ */
+export async function saveUnmaskedApplicationRecord(
+  applicationId: string,
+  record: Record<string, unknown>
+): Promise<boolean> {
+  try {
+    await prisma.systemConfig.upsert({
+      where: { key: `unmasked_application_${applicationId}` },
+      update: { value: JSON.stringify(record) },
+      create: { key: `unmasked_application_${applicationId}`, value: JSON.stringify(record) },
+    });
+    return true;
+  } catch (err: any) {
+    console.error('[Unmasked Private] Could not store application record:', err?.message || err);
+    return false;
+  }
+}
+
+/** The GHL contact of an application: the same call at submit and on a retry. */
+export function unmaskedGhlContact(payload: UnmaskedPrivatePayload, tags: string[]): Parameters<typeof upsertContact>[0] {
+  const nameParts = payload.step1.fullName.trim().split(/\s+/);
+  return {
+    email: payload.step1.email,
+    firstName: nameParts[0] || 'Applicant',
+    lastName: nameParts.slice(1).join(' ') || '',
+    phone: payload.step1.phone,
+    source: 'UNMASKED PRIVATE Application',
+    tags,
+    howDidYouHear: (payload.step1 as any).howDidYouHear,
+    attribution: payload.tracking,
+  };
+}
+
+// GHL retries of applications whose contact didn't reach GHL: SystemConfig `unmasked_ghl_retry_<applicationId>`,
+// written before the first GHL call (so a process that stops mid-call is covered too) and removed once synced.
+const GHL_RETRY_PREFIX = 'unmasked_ghl_retry_';
+const GHL_RETRY_FIRST_DELAY_MS = 10 * 60 * 1000;
+const GHL_RETRY_MAX_ATTEMPTS = 6; // about 10, 30, 70, 150, 310 and 630 minutes after the application
+
+/**
+ * Queues the GHL retry of an application. Only the live backend queues (and runs) retries: the database is shared,
+ * so a retry of a laptop's or staging's test application would write a real GHL contact.
+ */
+export async function queueUnmaskedGhlRetry(applicationId: string): Promise<void> {
+  if (!isLiveProduction()) return;
+  const value = JSON.stringify({
+    applicationId,
+    attempts: 0,
+    nextAttemptAt: new Date(Date.now() + GHL_RETRY_FIRST_DELAY_MS).toISOString(),
+  });
+  await prisma.systemConfig
+    .upsert({
+      where: { key: `${GHL_RETRY_PREFIX}${applicationId}` },
+      update: { value },
+      create: { key: `${GHL_RETRY_PREFIX}${applicationId}`, value },
+    })
+    .catch((err: any) => console.error('[Unmasked Private] Could not queue the GHL retry:', err?.message || err));
+}
+
+/** The application reached GHL: its retry is no longer needed. */
+export async function clearUnmaskedGhlRetry(applicationId: string): Promise<void> {
+  await prisma.systemConfig
+    .deleteMany({ where: { key: `${GHL_RETRY_PREFIX}${applicationId}` } })
+    .catch((err: any) => console.warn('[Unmasked Private] Could not clear the GHL retry:', err?.message || err));
+}
+
+/**
+ * Retries the GHL contact of applications that didn't reach GHL, with backoff, at most GHL_RETRY_MAX_ATTEMPTS times
+ * (the application then stays `ghlSync: 'failed'`). Runs from the email worker's loop, on the live backend only.
+ */
+export async function retryUnmaskedGhlSyncs(): Promise<{ attempted: number; synced: number }> {
+  const result = { attempted: 0, synced: 0 };
+  if (!isLiveProduction()) return result;
+
+  const entries = await prisma.systemConfig.findMany({
+    where: { key: { startsWith: GHL_RETRY_PREFIX } },
+    orderBy: { updatedAt: 'asc' },
+    take: 100,
+  });
+
+  for (const entry of entries) {
+    let retry: { applicationId?: string; attempts?: number; nextAttemptAt?: string };
+    try {
+      retry = JSON.parse(entry.value);
+    } catch {
+      retry = {};
+    }
+    const applicationId = retry.applicationId || entry.key.slice(GHL_RETRY_PREFIX.length);
+    const attempts = Number(retry.attempts) || 0;
+    if (retry.nextAttemptAt && Date.parse(retry.nextAttemptAt) > Date.now()) continue;
+
+    // Claim it: only a write that still finds the entry unchanged goes on (two processes never retry one entry).
+    const claimedValue = JSON.stringify({
+      applicationId,
+      attempts: attempts + 1,
+      nextAttemptAt: new Date(Date.now() + GHL_RETRY_FIRST_DELAY_MS * 2 ** (attempts + 1)).toISOString(),
+    });
+    const claim = await prisma.systemConfig.updateMany({
+      where: { key: entry.key, value: entry.value },
+      data: { value: claimedValue },
+    });
+    if (claim.count === 0) continue;
+
+    const stored = await prisma.systemConfig.findUnique({ where: { key: `unmasked_application_${applicationId}` } });
+    let record: Record<string, any> | null = null;
+    try {
+      record = stored ? JSON.parse(stored.value) : null;
+    } catch {
+      record = null;
+    }
+    if (!record?.application || record.ghlSync === 'synced') {
+      await clearUnmaskedGhlRetry(applicationId);
+      continue;
+    }
+
+    result.attempted++;
+    try {
+      const contactId = await upsertContact(unmaskedGhlContact(record.application, record.tags || ['unmasked-private']));
+      await saveUnmaskedApplicationRecord(applicationId, {
+        ...record,
+        ghlSync: 'synced',
+        ghlContactId: contactId || null,
+        ghlError: null,
+        ghlRetries: attempts + 1,
+      });
+      await clearUnmaskedGhlRetry(applicationId);
+      result.synced++;
+      console.log(`[Unmasked Private] GHL retry ${attempts + 1} synced application ${applicationId}.`);
+    } catch (err: any) {
+      const message = String(err?.message || err).slice(0, 500);
+      await saveUnmaskedApplicationRecord(applicationId, {
+        ...record,
+        ghlSync: 'failed',
+        ghlError: message,
+        ghlRetries: attempts + 1,
+      });
+      if (attempts + 1 >= GHL_RETRY_MAX_ATTEMPTS) {
+        await clearUnmaskedGhlRetry(applicationId);
+        console.error(`[Unmasked Private] Application ${applicationId} still not in GHL after ${attempts + 1} retries; left as failed:`, message);
+      } else {
+        console.warn(`[Unmasked Private] GHL retry ${attempts + 1} of application ${applicationId} failed:`, message);
+      }
+    }
+  }
+
+  return result;
+}
+
 // Generates unique reference number in format UNM-YYYY-XXXX
 export function generateUnmaskedReferenceNumber(): string {
   const year = new Date().getFullYear();
   const seq = String(Math.floor(1000 + Math.random() * 9000));
   return `UNM-${year}-${seq}`;
-}
-
-// Evaluates investment readiness threshold
-export function evaluateInvestmentRouting(investmentReadiness: string): RoutingResult {
-  const normalized = normalizeInvestmentReadiness(investmentReadiness);
-  const belowThresholdBrackets = ['UP_TO_5K', 'FROM_5K_TO_10K'];
-  const isQualified = !belowThresholdBrackets.includes(normalized);
-
-  if (isQualified) {
-    return {
-      outcome: 'PENDING_PERSONAL_REVIEW',
-      redirectUrl: '/unmasked-private/thank-you',
-      isQualified: true,
-    };
-  }
-
-  return {
-    outcome: 'BELOW_INVESTMENT_THRESHOLD',
-    redirectUrl: '/unmasked-private/not-ready-yet',
-    isQualified: false,
-  };
 }
 
 // In-memory duplicate lock cache (24 hours TTL per email)

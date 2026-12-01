@@ -180,27 +180,38 @@ describe('Contact Us API', () => {
   describe('Successful submission with GHL mocked', () => {
     const originalFetch = global.fetch;
 
+    // GHL as upsertContact calls it now: a lookup by email first (only empty fields of an existing contact are
+    // filled in), the upsert, then the add-tag call; plus the email send
+    const ghlFetchMock = (contactId: string, messageId: string) =>
+      jest.fn<any>().mockImplementation((url: any) => {
+        const urlStr = String(url);
+        if (urlStr.includes(`/contacts/${contactId}/tags`)) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({ tags: [] }) });
+        }
+        if (urlStr.includes('/contacts/upsert')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ contact: { id: contactId } }),
+          });
+        }
+        if (urlStr.includes('/contacts/?')) {
+          return Promise.resolve({ ok: true, json: () => Promise.resolve({ contacts: [] }) });
+        }
+        if (urlStr.includes('/conversations/messages')) {
+          return Promise.resolve({
+            ok: true,
+            json: () => Promise.resolve({ messageId }),
+          });
+        }
+        return Promise.reject(new Error('Unknown URL: ' + url));
+      });
+
     afterEach(() => {
       global.fetch = originalFetch;
     });
 
     it('should accept snake_case payload and process successfully', async () => {
-      const mockFetch = jest.fn<any>().mockImplementation((url: any) => {
-        const urlStr = String(url);
-        if (urlStr.includes('/contacts/upsert')) {
-          return Promise.resolve({
-            ok: true,
-            json: () => Promise.resolve({ contact: { id: 'mock-contact-123' } }),
-          });
-        }
-        if (url.includes('/conversations/messages')) {
-          return Promise.resolve({
-            ok: true,
-            json: () => Promise.resolve({ messageId: 'mock-msg-123' }),
-          });
-        }
-        return Promise.reject(new Error('Unknown URL: ' + url));
-      });
+      const mockFetch = ghlFetchMock('mock-contact-123', 'mock-msg-123');
 
       global.fetch = mockFetch as any;
 
@@ -219,26 +230,13 @@ describe('Contact Us API', () => {
 
       expect(res.status).toBe(200);
       expect(res.body).toEqual({ success: true, contactId: 'mock-contact-123' });
-      expect(mockFetch).toHaveBeenCalled();
+      const calledUrls = mockFetch.mock.calls.map(([url]: any[]) => String(url));
+      expect(calledUrls.some((u: string) => u.includes('/contacts/?'))).toBe(true);
+      expect(calledUrls.some((u: string) => u.includes('/contacts/mock-contact-123/tags'))).toBe(true);
     });
 
     it('should accept camelCase payload (from React frontend form) and process successfully', async () => {
-      const mockFetch = jest.fn<any>().mockImplementation((url: any) => {
-        const urlStr = String(url);
-        if (urlStr.includes('/contacts/upsert')) {
-          return Promise.resolve({
-            ok: true,
-            json: () => Promise.resolve({ contact: { id: 'mock-contact-456' } }),
-          });
-        }
-        if (url.includes('/conversations/messages')) {
-          return Promise.resolve({
-            ok: true,
-            json: () => Promise.resolve({ messageId: 'mock-msg-456' }),
-          });
-        }
-        return Promise.reject(new Error('Unknown URL: ' + url));
-      });
+      const mockFetch = ghlFetchMock('mock-contact-456', 'mock-msg-456');
 
       global.fetch = mockFetch as any;
 

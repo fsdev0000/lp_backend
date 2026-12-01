@@ -1,14 +1,14 @@
 import { google } from 'googleapis';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import { IGscAdapter, GscQueryRow, GscTotals, GscKeywordsResponse } from './interfaces';
 import { validateAnalyticsCredentials } from './credentialValidator';
 import { LiveErrorBoundary } from './liveErrorBoundary';
+import { ANALYTICS_FETCH_TIMEOUT_MS } from './fetchWithTimeout';
 import { resolveWindow } from '../utils/dateRange';
+import { isLiveProduction } from '../../../config/appEnv';
 
 import path from 'path';
 import fs from 'fs';
-
-const prisma = new PrismaClient();
 
 // Polyfill global.window with globalThis so Gaxios uses Node's native fetch
 // rather than attempting an experimental-vm dynamic import of node-fetch in Jest/Node environments.
@@ -138,7 +138,7 @@ export class GscAdapter implements IGscAdapter {
             startDate,
             endDate,
           },
-        }).catch((err: any) => {
+        }, { timeout: ANALYTICS_FETCH_TIMEOUT_MS }).catch((err: any) => {
           console.warn('[GscAdapter] Failed to query totals:', err.message || err);
           failure = failure || err?.message || 'Search Console totals query failed';
           return { data: { rows: [] } };
@@ -151,7 +151,7 @@ export class GscAdapter implements IGscAdapter {
             dimensions: ['query'],
             rowLimit: limit,
           },
-        }).catch((err: any) => {
+        }, { timeout: ANALYTICS_FETCH_TIMEOUT_MS }).catch((err: any) => {
           console.warn('[GscAdapter] Failed to query search queries:', err.message || err);
           failure = failure || err?.message || 'Search Console queries query failed';
           return { data: { rows: [] } };
@@ -225,6 +225,11 @@ export class GscAdapter implements IGscAdapter {
     const siteUrl = this.resolveSiteUrl(domain);
     const { startDate, endDate } = this.resolveDateRange(days);
 
+    // Keyword snapshots go to the shared DB, so only the live backend writes them.
+    if (!isLiveProduction()) {
+      return { upserted: 0, siteUrl };
+    }
+
     if (!this.searchconsole) {
       console.warn('[GscAdapter] Cannot sync keywords: client not initialized');
       return { upserted: 0, siteUrl };
@@ -239,7 +244,7 @@ export class GscAdapter implements IGscAdapter {
           dimensions: ['query', 'page'],
           rowLimit: limit,
         },
-      });
+      }, { timeout: ANALYTICS_FETCH_TIMEOUT_MS });
 
       const rows = queryRes.data?.rows || [];
       let upserted = 0;
@@ -254,15 +259,18 @@ export class GscAdapter implements IGscAdapter {
         const ctr = parseFloat(Number(row.ctr || 0).toFixed(4));
         const position = parseFloat(Number(row.position || 0).toFixed(1));
 
+        // Keyed by site too: both sites' rows for the same query and day used to overwrite each other (D27)
         await prisma.searchConsoleKeyword.upsert({
           where: {
-            query_snapshotDate_country: {
+            siteUrl_query_snapshotDate_country: {
+              siteUrl,
               query,
               snapshotDate: today,
               country: 'GLOBAL',
             },
           },
           create: {
+            siteUrl,
             query,
             targetPage,
             impressions,
@@ -297,7 +305,7 @@ export class GscAdapter implements IGscAdapter {
       return { status: 'DEGRADED', latencyMs: Date.now() - start };
     }
     try {
-      await this.searchconsole.sites.get({ siteUrl: this.defaultSiteUrl });
+      await this.searchconsole.sites.get({ siteUrl: this.defaultSiteUrl }, { timeout: ANALYTICS_FETCH_TIMEOUT_MS });
       return { status: 'HEALTHY', latencyMs: Date.now() - start };
     } catch {
       return { status: 'DOWN', latencyMs: Date.now() - start };

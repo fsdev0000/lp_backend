@@ -164,6 +164,9 @@ model NewsletterCampaign {
   title            String
   subject          String
   pdfPath          String?   @map("pdf_path")
+  previewText      String?   @map("preview_text")
+  bodyText         String?   @map("body_text")
+  subjectVariant   String?   @map("subject_variant")
   status           String    @default("draft")
   approvalStatus   String    @default("pending") @map("approval_status")
   scheduledAt      DateTime? @map("scheduled_at")
@@ -191,6 +194,7 @@ model NewsletterCampaignRecipient {
   failedAt          DateTime? @map("failed_at")
   providerMessageId String?   @map("provider_message_id")
   errorMessage      String?   @map("error_message")
+  subjectVariant    String?   @map("subject_variant")
   createdAt         DateTime  @default(now()) @map("created_at")
   updatedAt         DateTime  @default(now()) @updatedAt @map("updated_at")
 
@@ -330,6 +334,7 @@ model AttributionVisit {
   leadForm      String?   @map("lead_form") // e.g. 'contact', 'unmasked_private', 'scan', 'masterclass'
   howDidYouHear String?   @map("how_did_you_hear")
   ghlContactId  String?   @map("ghl_contact_id")
+  host          String?   // Website host the row came from (Origin, else Referer); null for older rows and syncs
   createdAt     DateTime  @default(now()) @map("created_at")
   updatedAt     DateTime  @updatedAt @map("updated_at")
 
@@ -365,6 +370,16 @@ model AudiobookPurchase {
   @@map("audiobook_purchases")
 }
 
+// Stripe webhook dedupe: one row per event, inserted before the event is processed.
+model StripeEvent {
+  eventId     String    @id @map("event_id")
+  eventType   String    @map("event_type")
+  createdAt   DateTime  @default(now()) @map("created_at")
+  processedAt DateTime? @map("processed_at")
+
+  @@map("stripe_events")
+}
+
 model PressureScanSubmission {
   id                      String    @id @default(uuid())
   referenceNumber         String    @unique @map("reference_number")
@@ -391,6 +406,7 @@ model PressureScanSubmission {
   reviewedBy              String?   @map("reviewed_by")
   zoomMeetingUrl          String?   @map("zoom_meeting_url")
   scheduledReviewAt       DateTime? @map("scheduled_review_at")
+  host                    String?   // Website host the scan was sent from; null for older rows
   createdAt               DateTime  @default(now()) @map("created_at")
   updatedAt               DateTime  @updatedAt @map("updated_at")
 
@@ -452,6 +468,7 @@ model AnalyticsDailyMetric {
 
 model SearchConsoleKeyword {
   id           String   @id @default(uuid())
+  siteUrl      String   @default("https://leadersperformance.ae/") @map("site_url")
   query        String
   impressions  Int      @default(0)
   clicks       Int      @default(0)
@@ -461,7 +478,7 @@ model SearchConsoleKeyword {
   country      String   @default("GLOBAL")
   snapshotDate DateTime @default(now()) @map("snapshot_date")
 
-  @@unique([query, snapshotDate, country], map: "uq_gsc_keyword_date_country")
+  @@unique([siteUrl, query, snapshotDate, country], map: "uq_gsc_keyword_date_country")
   @@index([query])
   @@index([snapshotDate])
   @@map("search_console_keywords")
@@ -897,6 +914,7 @@ model SocialAccount {
   createdAt        DateTime  @default(now()) @map("created_at")
   updatedAt        DateTime  @updatedAt @map("updated_at")
   posts            Post[]
+  channelAliases   ChannelAlias[]
 
   @@index([platform, isActive])
   @@index([platform, accountType])
@@ -911,6 +929,7 @@ model ChannelAlias {
   mode      PublishMode
   createdAt DateTime    @default(now()) @map("created_at")
   updatedAt DateTime    @updatedAt @map("updated_at")
+  account   SocialAccount? @relation(fields: [accountId], references: [id], onDelete: SetNull)
 
   @@map("crm_channel_aliases")
 }

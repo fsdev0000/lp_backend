@@ -154,10 +154,18 @@ describe('Newsletter Subscription API', () => {
         .set('x-test-rate-limit', 'bypass')
         .send({ email: unsubEmail, consent: true });
 
-      // Then unsubscribe
-      const res = await request(app)
+      // A bare email no longer unsubscribes (anyone could unsubscribe anyone): only the subscriber's own token does
+      const byEmail = await request(app)
         .post('/api/newsletter/unsubscribe')
         .send({ email: unsubEmail });
+      expect(byEmail.status).toBe(400);
+
+      // Then unsubscribe with the token from the subscriber's emails
+      const subscriber = await prisma.newsletterSubscriber.findUnique({ where: { email: unsubEmail } });
+      expect(subscriber?.unsubscribeToken).toBeTruthy();
+      const res = await request(app)
+        .post('/api/newsletter/unsubscribe')
+        .send({ token: subscriber?.unsubscribeToken });
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);

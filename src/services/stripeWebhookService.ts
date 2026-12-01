@@ -1,5 +1,5 @@
 import Stripe from 'stripe';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../utils/prisma';
 import {
   sendMasterclassPaymentInvoiceEmail,
   MasterclassPaymentInvoiceEmailData,
@@ -9,20 +9,13 @@ import { upsertContact } from './ghl';
 import { incrementReferralUsage } from './masterclassReferralService';
 import { handleAudiobookWebhookSession } from './audiobookService';
 import { handleTextBookWebhookSession } from './bookInvoiceEmailService';
-
-const prisma = new PrismaClient();
+import { isLiveStripeEnvironment, getEnvStripeSecretKey, createEnvStripeClient } from './stripeWebhookEnv';
 
 /**
  * Determine whether the current runtime environment is Production.
  */
 export function isProductionEnvironment(): boolean {
-  if (process.env.APP_ENV?.toLowerCase() === 'production') return true;
-  if (process.env.NODE_ENV?.toLowerCase() === 'production' && !process.env.APP_ENV) {
-    const key = process.env.STRIPE_SECRET_KEY || '';
-    if (key.startsWith('sk_live_')) return true;
-  }
-  const key = process.env.STRIPE_SECRET_KEY || '';
-  return key.startsWith('sk_live_');
+  return isLiveStripeEnvironment();
 }
 
 /**
@@ -30,15 +23,7 @@ export function isProductionEnvironment(): boolean {
  * Never hardcodes credentials or exposes secrets.
  */
 export function getStripeSecretKey(): string {
-  const isProd = isProductionEnvironment();
-  const key = isProd
-    ? process.env.STRIPE_SECRET_KEY_PRODUCTION || process.env.STRIPE_SECRET_KEY
-    : process.env.STRIPE_SECRET_KEY_STAGING || process.env.STRIPE_SECRET_KEY;
-
-  if (!key) {
-    throw new Error('STRIPE_SECRET_KEY is not configured for the active environment');
-  }
-  return key;
+  return getEnvStripeSecretKey();
 }
 
 /**
@@ -61,7 +46,7 @@ export function getStripeWebhookSecret(): string {
  * Get initialized Stripe client for the active environment.
  */
 export function getStripeClient(): Stripe {
-  return new Stripe(getStripeSecretKey());
+  return createEnvStripeClient();
 }
 
 /**
@@ -85,6 +70,47 @@ export function maskIdentifier(id: string | null | undefined): string {
 
 // In-memory set for active concurrent execution locking
 const activeProcessingLocks = new Set<string>();
+
+/**
+ * N8: claims the event in `stripe_events` (unique event id) before it is processed.
+ * 'claimed' = this delivery processes it; 'done' = processed already; 'busy' = another delivery is processing it
+ * right now; 'unavailable' = the table is not there yet (the SystemLog check alone applies).
+ * A claim older than 10 minutes that never finished (a crashed run) is taken over.
+ */
+async function claimStripeEvent(
+  eventId: string,
+  eventType: string
+): Promise<'claimed' | 'done' | 'busy' | 'unavailable'> {
+  try {
+    const inserted = await prisma.$executeRaw`INSERT INTO stripe_events (event_id, event_type) VALUES (${eventId}, ${eventType}) ON CONFLICT (event_id) DO NOTHING`;
+    if (inserted > 0) return 'claimed';
+    const takenOver = await prisma.$executeRaw`UPDATE stripe_events SET created_at = CURRENT_TIMESTAMP WHERE event_id = ${eventId} AND processed_at IS NULL AND created_at < CURRENT_TIMESTAMP - INTERVAL '10 minutes'`;
+    if (takenOver > 0) return 'claimed';
+    const rows = await prisma.$queryRaw<Array<{ processed_at: Date | null }>>`SELECT processed_at FROM stripe_events WHERE event_id = ${eventId}`;
+    return rows[0]?.processed_at ? 'done' : 'busy';
+  } catch (err: any) {
+    console.warn('[Stripe Webhook] stripe_events claim unavailable, using SystemLog dedupe only:', err.message);
+    return 'unavailable';
+  }
+}
+
+/** Marks a claimed event as processed. */
+async function completeStripeEvent(eventId: string): Promise<void> {
+  try {
+    await prisma.$executeRaw`UPDATE stripe_events SET processed_at = CURRENT_TIMESTAMP WHERE event_id = ${eventId}`;
+  } catch (err: any) {
+    console.warn('[Stripe Webhook] Could not mark stripe_events row processed:', err.message);
+  }
+}
+
+/** Frees a claimed event after a failed run, so Stripe's retry can process it. */
+async function releaseStripeEvent(eventId: string): Promise<void> {
+  try {
+    await prisma.$executeRaw`DELETE FROM stripe_events WHERE event_id = ${eventId}`;
+  } catch (err: any) {
+    console.warn('[Stripe Webhook] Could not release stripe_events claim:', err.message);
+  }
+}
 
 /**
  * Check whether an event has already been processed idempotently.
@@ -180,6 +206,33 @@ export async function processStripeWebhookEvent(
     return { success: true, message: 'Event already processed', duplicate: true };
   }
 
+  // A parallel delivery of the same event gets an error (Stripe retries it later), never a 200 that could
+  // hide a failure of the first run.
+  const claim = await claimStripeEvent(eventId, eventType);
+  if (claim === 'done') {
+    return { success: true, message: 'Event already processed', duplicate: true };
+  }
+  if (claim === 'busy') {
+    throw new Error(`Event ${eventId} is being processed by another delivery; retry later`);
+  }
+
+  try {
+    const result = await dispatchStripeWebhookEvent(stripe, event);
+    if (claim === 'claimed') await completeStripeEvent(eventId);
+    return result;
+  } catch (err) {
+    if (claim === 'claimed') await releaseStripeEvent(eventId);
+    throw err;
+  }
+}
+
+async function dispatchStripeWebhookEvent(
+  stripe: Stripe,
+  event: Stripe.Event
+): Promise<{ success: boolean; message: string; duplicate?: boolean }> {
+  const eventId = event.id;
+  const eventType = event.type;
+
   // 2. Event type dispatching
   switch (eventType) {
     case 'checkout.session.completed':
@@ -264,6 +317,17 @@ export async function processStripeWebhookEvent(
       return { success: true, message: 'Invoice failure recorded' };
     }
 
+    case 'charge.refunded': {
+      const charge = event.data.object as Stripe.Charge;
+      return await handleChargeRefunded(charge, eventId, eventType);
+    }
+
+    case 'charge.dispute.created':
+    case 'charge.dispute.closed': {
+      const dispute = event.data.object as Stripe.Dispute;
+      return await handleChargeDispute(dispute, eventId, eventType);
+    }
+
     default:
       console.log(`[Stripe Webhook] Acknowledged unhandled event type: ${eventType}`);
       await recordEventProcessed(eventId, eventType, { unhandled: true });
@@ -288,23 +352,22 @@ async function handleCheckoutSessionSuccess(
     return { success: true, message: 'Session is not paid' };
   }
 
-  // Concurrency lock
+  // Concurrency lock (a parallel run errors, so Stripe retries this delivery instead of counting it as done)
   if (activeProcessingLocks.has(sessionId)) {
-    console.log(`[Stripe Webhook] Concurrency lock active for session ${sessionId}. Skipping parallel run.`);
-    return { success: true, message: 'Concurrent run in progress', duplicate: true };
+    console.log(`[Stripe Webhook] Concurrency lock active for session ${maskIdentifier(sessionId)}. Asking Stripe to retry.`);
+    throw new Error(`Session ${maskIdentifier(sessionId)} is being processed by another delivery; retry later`);
   }
   activeProcessingLocks.add(sessionId);
 
   try {
-    // 1. Locate trusted enrollment record
+    // 1. Locate trusted enrollment record: by the stored session id or our enrollmentId only (N3). An `id: undefined`
+    // entry would match every row, and an email match would let another product's session pay for the masterclass.
+    const metadataEnrollmentId = session.metadata?.enrollmentId;
     const enrollment = await prisma.masterclassEnrollment.findFirst({
       where: {
-        OR: [
-          { stripeSessionId: sessionId },
-          { id: session.metadata?.enrollmentId },
-          { email: session.customer_email || session.metadata?.email },
-        ].filter(Boolean) as any,
+        OR: [{ stripeSessionId: sessionId }, ...(metadataEnrollmentId ? [{ id: metadataEnrollmentId }] : [])],
       },
+      orderBy: { createdAt: 'desc' },
     });
 
     if (!enrollment) {
@@ -338,6 +401,9 @@ async function handleCheckoutSessionSuccess(
         : session.payment_intent?.id;
 
     const actualAmountPaid = session.amount_total ?? enrollment.amount ?? 75000;
+    const wasPaid = enrollment.paymentStatus === 'paid';
+    // B104: test or live mode, as Stripe reported it.
+    parsedMetadata.livemode = session.livemode;
 
     await prisma.masterclassEnrollment.update({
       where: { id: enrollment.id },
@@ -348,11 +414,14 @@ async function handleCheckoutSessionSuccess(
         stripePaymentIntentId: paymentIntentId || enrollment.stripePaymentIntentId,
         stripeSessionId: sessionId,
         amount: actualAmountPaid,
+        // D37: the currency Stripe charged in.
+        currency: session.currency || enrollment.currency,
+        metadata: JSON.stringify(parsedMetadata),
       },
     });
 
-    // Increment referral usage count if referral code was used
-    if (session.metadata?.referralCode) {
+    // Increment referral usage count once, when the enrollment first becomes paid (N9: not on every retry)
+    if (session.metadata?.referralCode && !wasPaid) {
       await incrementReferralUsage(session.metadata.referralCode);
     }
 
@@ -398,7 +467,7 @@ async function handleCheckoutSessionSuccess(
         hostedInvoiceUrl,
         invoicePdf,
         amountPaid: actualAmountPaid,
-        currency: enrollment.currency || 'usd',
+        currency: session.currency || enrollment.currency || 'usd',
         paidAt: enrollment.paidAt || new Date(),
         stripeSessionId: sessionId,
       });
@@ -418,8 +487,21 @@ async function handleCheckoutSessionSuccess(
 
         console.log(`[Stripe Webhook] Invoice email delivery confirmed and persisted for ${maskEmail(trustedEmail)}`);
       } else {
+        // N9: the payment is recorded; a failed email no longer makes Stripe retry the whole event (which re-sent
+        // staff alerts each time). The sent flag stays off, so the success page (verify-payment) or an admin
+        // (/masterclass/send-invoice-email) sends it again.
         console.error(`[Stripe Webhook] Invoice email delivery failed for ${maskEmail(trustedEmail)} after retries.`);
-        throw new Error('Failed to deliver invoice email after retries');
+        try {
+          await prisma.systemLog.create({
+            data: {
+              level: 'error',
+              action: 'MASTERCLASS_INVOICE_EMAIL_FAILED',
+              details: JSON.stringify({ eventId, enrollmentId: enrollment.id, sessionId, failedAt: new Date().toISOString() }),
+            },
+          });
+        } catch (logErr: any) {
+          console.warn('[Stripe Webhook] Could not record the failed invoice email:', logErr.message);
+        }
       }
     } else {
       console.log(`[Stripe Webhook] Idempotency: Invoice email already sent for enrollment ${enrollment.id}. Skipping duplicate.`);
@@ -461,15 +543,14 @@ async function handlePaymentIntentSuccess(
 ): Promise<{ success: boolean; message: string; duplicate?: boolean }> {
   const paymentIntentId = paymentIntent.id;
 
-  // Find enrollment by paymentIntentId
+  // Find enrollment by paymentIntentId or our enrollmentId only (N3/N4): a PaymentIntent of another product with the
+  // same email is not a masterclass payment.
+  const piEnrollmentId = paymentIntent.metadata?.enrollmentId;
   const enrollment = await prisma.masterclassEnrollment.findFirst({
     where: {
-      OR: [
-        { stripePaymentIntentId: paymentIntentId },
-        { id: paymentIntent.metadata?.enrollmentId },
-        { email: paymentIntent.receipt_email || paymentIntent.metadata?.email },
-      ].filter(Boolean) as any,
+      OR: [{ stripePaymentIntentId: paymentIntentId }, ...(piEnrollmentId ? [{ id: piEnrollmentId }] : [])],
     },
+    orderBy: { createdAt: 'desc' },
   });
 
   if (!enrollment) {
@@ -493,6 +574,7 @@ async function handlePaymentIntentSuccess(
   }
 
   // Update enrollment
+  parsedMetadata.livemode = paymentIntent.livemode;
   await prisma.masterclassEnrollment.update({
     where: { id: enrollment.id },
     data: {
@@ -500,6 +582,8 @@ async function handlePaymentIntentSuccess(
       accessGranted: true,
       paidAt: enrollment.paidAt || new Date(),
       stripePaymentIntentId: paymentIntentId,
+      currency: paymentIntent.currency || enrollment.currency,
+      metadata: JSON.stringify(parsedMetadata),
     },
   });
 
@@ -569,16 +653,12 @@ async function handleInvoicePaymentSuccess(
 
   console.log(`[Stripe Webhook] Processing invoice payment for Invoice ${invoiceNumber} (${maskEmail(trustedEmail)})`);
 
-  // Check if enrollment exists for this customer/invoice
-  const enrollment = await prisma.masterclassEnrollment.findFirst({
-    where: {
-      OR: [
-        { email: trustedEmail },
-        { id: invoice.metadata?.enrollmentId },
-      ].filter(Boolean) as any,
-    },
-    orderBy: { createdAt: 'desc' },
-  });
+  // Only invoices of a masterclass checkout (they carry our enrollmentId) count (N3/N4); an audiobook or book
+  // invoice with the same email is not a masterclass payment.
+  const invoiceEnrollmentId = invoice.metadata?.enrollmentId;
+  const enrollment = invoiceEnrollmentId
+    ? await prisma.masterclassEnrollment.findFirst({ where: { id: invoiceEnrollmentId } })
+    : null;
 
   if (enrollment) {
     let parsedMetadata: Record<string, any> = {};
@@ -613,11 +693,99 @@ async function handleInvoicePaymentSuccess(
       parsedMetadata.invoiceId = invoiceId;
       await prisma.masterclassEnrollment.update({
         where: { id: enrollment.id },
-        data: { metadata: JSON.stringify(parsedMetadata), paymentStatus: 'paid', accessGranted: true },
+        data: {
+          metadata: JSON.stringify({ ...parsedMetadata, livemode: invoice.livemode }),
+          paymentStatus: 'paid',
+          accessGranted: true,
+          currency: invoice.currency || enrollment.currency,
+        },
       });
     }
   }
 
   await recordEventProcessed(eventId, 'invoice.payment_succeeded', { invoiceId, invoiceNumber });
   return { success: true, message: 'Invoice payment handled' };
+}
+
+/**
+ * charge.refunded (D11, N5): records the refunded amount on the masterclass enrollment (metadata.amountRefunded, in
+ * the charge currency's minor units) and, on a full refund, removes access to the masterclass and the audiobook.
+ */
+async function handleChargeRefunded(
+  charge: Stripe.Charge,
+  eventId: string,
+  eventType: string
+): Promise<{ success: boolean; message: string }> {
+  const paymentIntentId =
+    typeof charge.payment_intent === 'string' ? charge.payment_intent : charge.payment_intent?.id || null;
+  const fullyRefunded = Boolean(charge.refunded) || charge.amount_refunded >= charge.amount;
+
+  if (paymentIntentId) {
+    const enrollment = await prisma.masterclassEnrollment.findFirst({
+      where: { stripePaymentIntentId: paymentIntentId },
+    });
+    if (enrollment) {
+      let meta: Record<string, any> = {};
+      try {
+        meta = enrollment.metadata ? JSON.parse(enrollment.metadata) : {};
+      } catch {
+        meta = {};
+      }
+      meta.amountRefunded = charge.amount_refunded;
+      meta.refundCurrency = charge.currency;
+      meta.refundedAt = new Date().toISOString();
+      await prisma.masterclassEnrollment.update({
+        where: { id: enrollment.id },
+        data: {
+          metadata: JSON.stringify(meta),
+          ...(fullyRefunded ? { paymentStatus: 'refunded', accessGranted: false } : {}),
+        },
+      });
+    }
+
+    if (fullyRefunded) {
+      await prisma.audiobookPurchase.updateMany({
+        where: { stripePaymentIntentId: paymentIntentId },
+        data: { paymentStatus: 'refunded', accessGranted: false },
+      });
+    }
+  }
+
+  await recordEventProcessed(eventId, eventType, {
+    chargeId: charge.id,
+    paymentIntentId,
+    amountRefunded: charge.amount_refunded,
+    fullyRefunded,
+  });
+  return { success: true, message: fullyRefunded ? 'Refund recorded and access removed' : 'Partial refund recorded' };
+}
+
+/**
+ * charge.dispute.created / closed (N5): a disputed payment loses its access; a dispute closed in our favour ('won')
+ * gives it back.
+ */
+async function handleChargeDispute(
+  dispute: Stripe.Dispute,
+  eventId: string,
+  eventType: string
+): Promise<{ success: boolean; message: string }> {
+  const paymentIntentId =
+    typeof dispute.payment_intent === 'string' ? dispute.payment_intent : dispute.payment_intent?.id || null;
+  const restore = eventType === 'charge.dispute.closed' && dispute.status === 'won';
+  const revoke = eventType === 'charge.dispute.created';
+
+  if (paymentIntentId && (restore || revoke)) {
+    const data = restore
+      ? { paymentStatus: 'paid', accessGranted: true }
+      : { paymentStatus: 'disputed', accessGranted: false };
+    await prisma.masterclassEnrollment.updateMany({ where: { stripePaymentIntentId: paymentIntentId }, data });
+    await prisma.audiobookPurchase.updateMany({ where: { stripePaymentIntentId: paymentIntentId }, data });
+  }
+
+  await recordEventProcessed(eventId, eventType, {
+    disputeId: dispute.id,
+    paymentIntentId,
+    status: dispute.status,
+  });
+  return { success: true, message: restore ? 'Dispute won: access restored' : revoke ? 'Dispute opened: access removed' : 'Dispute recorded' };
 }

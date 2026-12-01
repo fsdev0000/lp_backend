@@ -8,6 +8,7 @@ import {
 import { isAllowedReturnToUrl } from '../config/linkedin.config';
 import { socialPrisma } from '../adapters/linkedin.adapter';
 import { verifyPostApprovalGuard } from '../../../utils/approvalSignature';
+import { crmHealthService } from '../../automation/monitoring/crmHealth.service';
 
 interface PendingTikTokOAuthState {
   codeVerifier: string;
@@ -53,12 +54,13 @@ export class TikTokService {
 
     TikTokService.pruneExpiredStates();
     const activeScopes = scopes && scopes.length > 0 ? scopes : TIKTOK_DEFAULT_SCOPES;
-    const authState = state?.trim() || `tt_${randomBytes(16).toString('hex')}`;
+    // Server values only: the state, client key and redirect URI are never taken from the caller
+    // (the redirectUri, state and clientKeyOverride arguments are ignored).
+    const authState = `tt_${randomBytes(16).toString('hex')}`;
     const { codeVerifier, codeChallenge } = this.adapter.generatePkcePair();
 
     const statePayload: PendingTikTokOAuthState = {
       codeVerifier,
-      redirectUri,
       returnTo,
       scopes: activeScopes,
       createdAt: Date.now(),
@@ -82,22 +84,12 @@ export class TikTokService {
       // Memory store fallback if DB is temporarily unreachable
     }
 
-    const url = this.adapter.getAuthorizationUrl(
-      redirectUri,
-      authState,
-      activeScopes,
-      codeChallenge,
-      clientKeyOverride
-    );
+    const url = this.adapter.getAuthorizationUrl(undefined, authState, activeScopes, codeChallenge);
     return {
       url,
       state: authState,
       platform: TIKTOK_PLATFORM,
-      clientKey:
-        clientKeyOverride?.trim() ||
-        process.env.TIKTOK_CLIENT_KEY?.trim() ||
-        process.env.TIKTOK_SANDBOX_CLIENT_KEY?.trim() ||
-        '',
+      clientKey: process.env.TIKTOK_CLIENT_KEY?.trim() || process.env.TIKTOK_SANDBOX_CLIENT_KEY?.trim() || '',
       scopes: activeScopes,
     };
   }
@@ -147,11 +139,8 @@ export class TikTokService {
       throw createHttpError('Invalid return_to URL. Open redirects are not permitted.', 400);
     }
 
-    const tokenRes = await this.adapter.exchangeCodeForToken(
-      code,
-      redirectUri || stateEntry.redirectUri,
-      stateEntry.codeVerifier
-    );
+    // The redirect URI is the server's (saved with older states), never one from the callback request.
+    const tokenRes = await this.adapter.exchangeCodeForToken(code, stateEntry.redirectUri, stateEntry.codeVerifier);
 
     const profile = await this.adapter.fetchUserProfile(tokenRes.access_token);
     const connection = await this.adapter.saveConnection({
@@ -179,6 +168,7 @@ export class TikTokService {
           action: 'TIKTOK_OAUTH_CONNECTED',
           entity: `TikTokAccount #@${profile.username}`,
           details: `Connected TikTok account @${profile.username} (${profile.openId}).`,
+          metadata: { workspace: 'lionel_eersteling' },
         },
       });
     } catch {
@@ -203,7 +193,10 @@ export class TikTokService {
   }
 
   public async getStatus() {
-    const publishingEnabled = isTikTokPublishingEnabled();
+    // Live only while the env switch is on and the CRM's global dry run is off; unreadable flags count as off.
+    const publishingEnabled =
+      isTikTokPublishingEnabled() &&
+      (await crmHealthService.getPublishingFlags().then((f) => !f.dryRunGlobal, () => false));
     const envUsername = process.env.TIKTOK_USERNAME?.trim() || null;
 
     try {
@@ -281,29 +274,21 @@ export class TikTokService {
         this.adapter.fetchVideos(conn.accessToken, 20),
       ]);
     } catch (apiErr: any) {
-      // Item 7: Reactive token refresh if API returned 401 / expired token
-      if (conn.refreshToken) {
-        try {
-          console.log('[TikTokService] API call failed, refreshing access token...');
-          const refreshed = await this.adapter.refreshAccessToken(conn.refreshToken);
-          const expiresAt = new Date(Date.now() + (refreshed.expires_in || 86400) * 1000);
-          await this.adapter.saveConnection({
-            accountName: conn.accountName || (envUsername ? `@${envUsername}` : 'tiktok_user'),
-            accountUrn: conn.accountUrn || (envUsername ? `tiktok:${envUsername}` : 'tiktok:unknown'),
-            accessToken: refreshed.access_token,
-            refreshToken: refreshed.refresh_token || conn.refreshToken,
-            expiresInSeconds: refreshed.expires_in,
-          });
-          [profile, videos] = await Promise.all([
-            this.adapter.fetchUserProfile(refreshed.access_token),
-            this.adapter.fetchVideos(refreshed.access_token, 20),
-          ]);
-        } catch {
-          throw apiErr;
-        }
-      } else {
+      // Item 7: Reactive token refresh only when TikTok says the token is invalid (401); other errors are reported.
+      if (apiErr?.statusCode !== 401 || !conn.refreshToken) {
         throw apiErr;
       }
+      let refreshed;
+      try {
+        console.log('[TikTokService] TikTok answered 401, refreshing access token...');
+        refreshed = await this.adapter.refreshConnection(conn.accessToken);
+      } catch {
+        throw apiErr;
+      }
+      [profile, videos] = await Promise.all([
+        this.adapter.fetchUserProfile(refreshed.accessToken),
+        this.adapter.fetchVideos(refreshed.accessToken, 20),
+      ]);
     }
 
     // Aggregate real 7-day video performance from public videos (Item 4: Never show fake numbers)

@@ -4,6 +4,10 @@ import { notificationService, getRecipientLists } from '../notifications/notific
 import { notificationSettingsService } from '../notifications/settings.service';
 import { isCrmAuthenticated } from '../../../middleware/crmRoleAuth';
 import { InstagramAdapter } from '../../social/adapters/instagram.adapter';
+import { LinkedInAdapter } from '../../social/adapters/linkedin.adapter';
+import { TikTokAdapter } from '../../social/adapters/tiktok.adapter';
+import { YouTubeAdapter } from '../../analytics/adapters/youtube.adapter';
+import { getAppEnv, isLiveProduction } from '../../../config/appEnv';
 
 export interface PlatformHealthStatus {
   status: 'CONNECTED' | 'TOKEN_EXPIRING' | 'DISCONNECTED' | 'AUDIT_PENDING' | 'APPROVAL_PENDING';
@@ -17,7 +21,8 @@ export interface PlatformHealthStatus {
 export interface FlowHealthStatus {
   name: string;
   lastRunAt: string | null;
-  lastStatus: 'SUCCESS' | 'FAILED' | 'NEVER_RUN';
+  /** RUNNING: started, not finished yet. UNKNOWN: the job table couldn't be read. */
+  lastStatus: 'SUCCESS' | 'FAILED' | 'RUNNING' | 'NEVER_RUN' | 'UNKNOWN';
   lastExecutionId?: string | null;
   durationMs?: number | null;
 }
@@ -59,6 +64,24 @@ export interface PublishingFlags {
 const PUBLISHING_FLAGS_KEY = 'publishing_flags';
 
 /**
+ * Local, staging and production share the database, so each environment keeps its own publishing flags.
+ * Production keeps the original key, so its current flags stay as they are.
+ */
+function publishingFlagsKey(): string {
+  return isLiveProduction() ? PUBLISHING_FLAGS_KEY : `${PUBLISHING_FLAGS_KEY}:${getAppEnv()}`;
+}
+
+/** Result of one cheap live call to a platform (cached, see LIVE_CHECK_TTL_MS). */
+interface LiveCheck {
+  connected: boolean;
+  ok: boolean;
+  message: string;
+  expiresAt?: Date | string | null;
+}
+
+type LivePlatform = 'youtube' | 'instagram' | 'tiktok' | 'linkedin';
+
+/**
  * Wraps a promise with a timeout in milliseconds.
  * Ensures long-running or stalled DB pooler requests reject cleanly.
  */
@@ -84,27 +107,39 @@ export class CrmHealthService {
   private daemonInterval: NodeJS.Timeout | null = null;
   private lastReportedStatus: Record<string, string> = {};
   private readonly CHECK_INTERVAL_MS = 5 * 60 * 1000; // 5 minutes
+  // Just under the daemon interval, so each daemon run checks again; CRM calls in between reuse the result.
+  private readonly LIVE_CHECK_TTL_MS = 4 * 60 * 1000;
+  private liveChecks: { at: number; result: Record<LivePlatform, LiveCheck> } | null = null;
 
   /**
    * Retrieves or updates per-platform publishing feature flags (Task 14).
    */
   public async getPublishingFlags(): Promise<PublishingFlags> {
     try {
-      const setting = await withTimeout<any>(
-        (automationPrisma as any).crmSetting.findUnique({
-          where: { key: PUBLISHING_FLAGS_KEY },
-        }),
-        5000
-      );
-      if (setting && setting.value) {
-        const val = typeof setting.value === 'string' ? JSON.parse(setting.value) : setting.value;
-        return {
-          ...DEFAULT_PUBLISHING_FLAGS,
-          ...val,
-        };
-      }
+      return await this.getPublishingFlagsStrict();
     } catch {
-      // Fallback
+      // Fallback: dry run on. Callers that must not treat a failed read as "off" use getPublishingFlagsStrict().
+      return { ...DEFAULT_PUBLISHING_FLAGS };
+    }
+  }
+
+  /**
+   * Like getPublishingFlags, but throws when the flags can't be read (DB error or timeout) instead of answering with
+   * the defaults, so a slow read isn't mistaken for "publishing switched off". No saved row still means the defaults.
+   */
+  public async getPublishingFlagsStrict(): Promise<PublishingFlags> {
+    const setting = await withTimeout<any>(
+      (automationPrisma as any).crmSetting.findUnique({
+        where: { key: publishingFlagsKey() },
+      }),
+      5000
+    );
+    if (setting && setting.value) {
+      const val = typeof setting.value === 'string' ? JSON.parse(setting.value) : setting.value;
+      return {
+        ...DEFAULT_PUBLISHING_FLAGS,
+        ...val,
+      };
     }
     return { ...DEFAULT_PUBLISHING_FLAGS };
   }
@@ -119,24 +154,107 @@ export class CrmHealthService {
       dryRunGlobal: typeof patch.dryRunGlobal === 'boolean' ? patch.dryRunGlobal : current.dryRunGlobal,
     };
 
+    const key = publishingFlagsKey();
+    let saved: any;
     try {
-      await withTimeout(
+      saved = await withTimeout<any>(
         (automationPrisma as any).crmSetting.upsert({
-          where: { key: PUBLISHING_FLAGS_KEY },
+          where: { key },
           update: { value: updated, updatedAt: new Date() },
           create: {
-            key: PUBLISHING_FLAGS_KEY,
+            key,
             value: updated,
-            description: 'Per-platform auto-publishing toggles and dry-run flag for Social CRM',
+            description: `Per-platform auto-publishing toggles and dry-run flag for Social CRM (${getAppEnv()})`,
           },
         }),
         5000
       );
     } catch (e: any) {
+      // Never answer with flags that weren't saved (e.g. dry-run looking on while it is still off).
       console.warn('[CrmHealthService] Could not persist publishing flags:', e?.message);
+      throw new Error('Could not save the publishing flags; nothing was changed.');
     }
 
-    return updated;
+    const value = typeof saved?.value === 'string' ? JSON.parse(saved.value) : saved?.value;
+    return { ...DEFAULT_PUBLISHING_FLAGS, ...(value || {}) };
+  }
+
+  private async checkYouTube(): Promise<LiveCheck> {
+    if (!process.env.YOUTUBE_API_KEY) {
+      return { connected: false, ok: false, message: 'YouTube API key not set' };
+    }
+    const ping = await new YouTubeAdapter().ping();
+    return ping.status === 'HEALTHY'
+      ? { connected: true, ok: true, message: 'YouTube Data API answered (API key, public channel data)' }
+      : { connected: true, ok: false, message: `YouTube Data API check failed (${ping.status})` };
+  }
+
+  private async checkInstagram(): Promise<LiveCheck> {
+    const adapter = new InstagramAdapter();
+    const conn = await adapter.getActiveConnection();
+    if (!conn || !conn.accessToken) {
+      return { connected: false, ok: false, message: 'Instagram Professional account not connected' };
+    }
+    const ping = await adapter.ping();
+    return { connected: true, ok: ping.status === 'HEALTHY', message: ping.message, expiresAt: conn.tokenExpiresAt };
+  }
+
+  private async checkTikTok(): Promise<LiveCheck> {
+    const adapter = new TikTokAdapter();
+    const conn = await adapter.getActiveConnection();
+    if (!conn || !conn.accessToken) {
+      return { connected: false, ok: false, message: 'TikTok account not connected' };
+    }
+    try {
+      const profile = await adapter.fetchUserProfile(conn.accessToken);
+      const audit = process.env.TIKTOK_AUDITED === 'true' ? '' : ' (app audit pending: posts stay private)';
+      return { connected: true, ok: true, message: `Connected as @${profile.username}${audit}` };
+    } catch (err: any) {
+      return {
+        connected: true,
+        ok: false,
+        message: err?.statusCode === 401 ? 'TikTok rejected the access token (HTTP 401)' : err?.message || 'TikTok check failed',
+      };
+    }
+  }
+
+  private async checkLinkedIn(): Promise<LiveCheck> {
+    const adapter = new LinkedInAdapter();
+    // Renews an expiring token first, as every LinkedIn call does, so a renewable token isn't reported as broken.
+    const [member, page] = await Promise.all([
+      adapter.ensureValidConnection('member'),
+      adapter.ensureValidConnection('page'),
+    ]);
+    if (!member && !page) {
+      return { connected: false, ok: false, message: 'LinkedIn not connected' };
+    }
+    const ping = await adapter.ping();
+    // Lionel's profile publishes, so its expiry counts; with a refresh token, the refresh token's expiry.
+    const conn: any = member || page;
+    const expiresAt = conn.refreshToken ? conn.refreshTokenExpiresAt ?? null : conn.tokenExpiresAt;
+    return { connected: true, ok: ping.status === 'HEALTHY', message: ping.message, expiresAt };
+  }
+
+  /** One cheap read call per platform, cached for LIVE_CHECK_TTL_MS. */
+  private async getLiveChecks(): Promise<Record<LivePlatform, LiveCheck>> {
+    if (this.liveChecks && Date.now() - this.liveChecks.at < this.LIVE_CHECK_TTL_MS) {
+      return this.liveChecks.result;
+    }
+    const guard = (check: () => Promise<LiveCheck>): Promise<LiveCheck> =>
+      withTimeout(check(), 8000).catch((err: any) => ({
+        connected: true,
+        ok: false,
+        message: err?.message || 'Check failed',
+      }));
+    const [youtube, instagram, tiktok, linkedin] = await Promise.all([
+      guard(() => this.checkYouTube()),
+      guard(() => this.checkInstagram()),
+      guard(() => this.checkTikTok()),
+      guard(() => this.checkLinkedIn()),
+    ]);
+    const result = { youtube, instagram, tiktok, linkedin };
+    this.liveChecks = { at: Date.now(), result };
+    return result;
   }
 
   /**
@@ -185,15 +303,16 @@ export class CrmHealthService {
         return {
           name: workflowName,
           lastRunAt: lastRun.finishedAt ? new Date(lastRun.finishedAt).toISOString() : new Date(lastRun.startedAt).toISOString(),
-          lastStatus: lastRun.error ? 'FAILED' : 'SUCCESS',
+          lastStatus: lastRun.error ? 'FAILED' : lastRun.finishedAt ? 'SUCCESS' : 'RUNNING',
           lastExecutionId: lastRun.id,
           durationMs,
         };
       } catch {
+        // The query failed or timed out: unknown, not "never run".
         return {
           name: workflowName,
           lastRunAt: null,
-          lastStatus: 'NEVER_RUN',
+          lastStatus: 'UNKNOWN',
         };
       }
     };
@@ -222,9 +341,10 @@ export class CrmHealthService {
     };
 
     // Execute publishing flags, connections, and flow health queries concurrently to guarantee response <= 10s
-    const [publishingFlags, connections, [flow1, flow2, flow3, flow4, flow5, errorFlow]] = await Promise.all([
+    const [publishingFlags, connections, live, [flow1, flow2, flow3, flow4, flow5, errorFlow]] = await Promise.all([
       this.getPublishingFlags(),
       fetchConnections(),
+      this.getLiveChecks(),
       Promise.all([
         getFlowStatus('Content Dump'),
         getFlowStatus('Publisher'),
@@ -235,76 +355,63 @@ export class CrmHealthService {
       ]),
     ]);
 
-    const getDaysRemaining = (expDate?: Date | null): number | null => {
+    const getDaysRemaining = (expDate?: Date | string | null): number | null => {
       if (!expDate) return null;
       return Math.round((new Date(expDate).getTime() - now.getTime()) / (24 * 3600 * 1000));
     };
 
-    // Platform 1: YouTube
+    // Every platform's status comes from a real (cached) check of its connection.
+    const fromLiveCheck = (label: string, check: LiveCheck, autoPublishEnabled: boolean): PlatformHealthStatus => {
+      const days = getDaysRemaining(check.expiresAt);
+      let status: PlatformHealthStatus['status'] = 'CONNECTED';
+      let details = check.message;
+      if (!check.connected || !check.ok) {
+        status = 'DISCONNECTED';
+      } else if (days !== null && days < 0) {
+        status = 'DISCONNECTED';
+        details = `Token expired on ${new Date(check.expiresAt as any).toISOString().slice(0, 10)}`;
+      } else if (days !== null && days < 7) {
+        status = 'TOKEN_EXPIRING';
+      }
+      return {
+        label,
+        status,
+        tokenExpiresAt: check.expiresAt ? new Date(check.expiresAt).toISOString() : null,
+        daysUntilExpiry: days,
+        autoPublishEnabled,
+        details,
+      };
+    };
+
+    // Platform 1: YouTube (the API key the CRM's Analytics reads with; a publishing account without a refresh
+    // token adds its expiry)
     const ytAccount = connections.find((c) => c.platform === 'YOUTUBE');
-    const ytDays = getDaysRemaining(ytAccount?.tokenExpiresAt);
-    const hasYtEnv = Boolean(
-      process.env.YOUTUBE_API_KEY ||
-      process.env.YOUTUBE_REFRESH_TOKEN ||
-      process.env.YOUTUBE_OAUTH_REFRESH_TOKEN
+    const ytStatus = fromLiveCheck(
+      'YouTube Data API v3',
+      { ...live.youtube, expiresAt: ytAccount && !ytAccount.refreshEncrypted ? ytAccount.tokenExpiresAt : null },
+      publishingFlags.youtube && !publishingFlags.dryRunGlobal
     );
-    const ytStatus: PlatformHealthStatus = {
-      label: 'YouTube Data API v3',
-      status: ytAccount
-        ? (ytDays !== null && ytDays < 7 ? 'TOKEN_EXPIRING' : 'CONNECTED')
-        : (hasYtEnv ? 'CONNECTED' : 'DISCONNECTED'),
-      tokenExpiresAt: ytAccount?.tokenExpiresAt ? new Date(ytAccount.tokenExpiresAt).toISOString() : null,
-      daysUntilExpiry: ytDays,
-      autoPublishEnabled: publishingFlags.youtube && !publishingFlags.dryRunGlobal,
-      details: ytAccount
-        ? 'YouTube Data API connected with verified OAuth credentials'
-        : (hasYtEnv
-            ? 'YouTube Data API active via environment credentials'
-            : 'YouTube account not connected'),
-    };
 
-    // Platform 2: Instagram (reads active connection or environment token matching InstagramAnalyticsAdapter)
-    let igActiveConn: any = null;
-    try {
-      igActiveConn = await new InstagramAdapter().getActiveConnection();
-    } catch {}
+    // Platform 2: Instagram (Meta may block a token that is still stored)
+    const igStatus = fromLiveCheck(
+      'Instagram Graph API Professional',
+      live.instagram,
+      publishingFlags.instagram && !publishingFlags.dryRunGlobal
+    );
 
-    const igAccount = connections.find((c) => c.platform === 'INSTAGRAM') || igActiveConn;
-    const igDays = getDaysRemaining(igAccount?.tokenExpiresAt);
-    const igStatus: PlatformHealthStatus = {
-      label: 'Instagram Graph API Professional',
-      status: igAccount
-        ? (igDays !== null && igDays < 7 ? 'TOKEN_EXPIRING' : 'CONNECTED')
-        : 'DISCONNECTED',
-      tokenExpiresAt: igAccount?.tokenExpiresAt ? new Date(igAccount.tokenExpiresAt).toISOString() : null,
-      daysUntilExpiry: igDays,
-      autoPublishEnabled: publishingFlags.instagram && !publishingFlags.dryRunGlobal,
-      details: igAccount
-        ? (igAccount.accessToken === process.env.INSTAGRAM_ACCESS_TOKEN
-            ? 'Instagram Graph API active via environment access token'
-            : 'Meta Graph API active for @lioneleersteling')
-        : 'Instagram Professional account not connected',
-    };
+    // Platform 3: TikTok (24-hour access tokens are renewed automatically, so no expiry here)
+    const ttStatus = fromLiveCheck(
+      'TikTok Content Posting API',
+      live.tiktok,
+      publishingFlags.tiktok && !publishingFlags.dryRunGlobal
+    );
 
-    // Platform 3: TikTok
-    const ttStatus: PlatformHealthStatus = {
-      label: 'TikTok Content Posting API',
-      status: process.env.TIKTOK_AUDITED === 'true' ? 'CONNECTED' : 'AUDIT_PENDING',
-      tokenExpiresAt: null,
-      daysUntilExpiry: null,
-      autoPublishEnabled: publishingFlags.tiktok && !publishingFlags.dryRunGlobal,
-      details: 'Awaiting TikTok Developer Platform production audit approval',
-    };
-
-    // Platform 4: LinkedIn
-    const liStatus: PlatformHealthStatus = {
-      label: 'LinkedIn Community Management & Pages API',
-      status: 'APPROVAL_PENDING',
-      tokenExpiresAt: null,
-      daysUntilExpiry: null,
-      autoPublishEnabled: publishingFlags.linkedin && !publishingFlags.dryRunGlobal,
-      details: 'Community Management API review in progress under App ID 78ocx3kz1moo0s',
-    };
+    // Platform 4: LinkedIn (Lionel's profile and the company page)
+    const liStatus = fromLiveCheck(
+      'LinkedIn Community Management & Pages API',
+      live.linkedin,
+      publishingFlags.linkedin && !publishingFlags.dryRunGlobal
+    );
 
     let overallStatus: 'HEALTHY' | 'DEGRADED' | 'UNHEALTHY' = 'HEALTHY';
     if (dbStatus === 'DOWN') {
@@ -373,21 +480,22 @@ export class CrmHealthService {
       }
     }
 
-    // Check overall health status (alert Asif on system failure or degradation)
+    // Check overall health status (alert Asif on system failure or degradation): only when the status changes,
+    // with a stable dedupe key (one per status per day), so restarts and other processes don't send it again.
     if (report.status === 'UNHEALTHY' || report.status === 'DEGRADED') {
-      const statusKey = `SYSTEM_${report.status}`;
-      const hourKey = new Date().toISOString().slice(0, 13);
-      if (this.lastReportedStatus[statusKey] !== hourKey) {
-        this.lastReportedStatus[statusKey] = hourKey;
+      if (this.lastReportedStatus.SYSTEM !== report.status) {
+        this.lastReportedStatus.SYSTEM = report.status;
         await notificationService.queueJobFailed({
           workflowName: 'CRM System Health Daemon (5-min check)',
           failedNode: report.database.status === 'DOWN' ? 'Database Connection' : 'Flow / Platform Degradation',
           errorMessage: `System health status is ${report.status}. Database: ${report.database.status} (${report.database.latencyMs}ms). Attention needed for Social CRM operations.`,
-          executionId: `health-${Date.now()}`,
+          executionId: `health-${report.status}-${new Date().toISOString().slice(0, 10)}`,
           isTest: false,
         });
         alertsDispatched++;
       }
+    } else {
+      this.lastReportedStatus.SYSTEM = report.status;
     }
 
     return {

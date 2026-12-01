@@ -3,17 +3,42 @@ import Stripe from 'stripe';
 import path from 'path';
 import fs from 'fs';
 import { handleStripeWebhook } from '../controllers/stripeWebhookController';
-import { sendTextBookPurchaseEmailsIfPending } from '../../services/bookInvoiceEmailService';
+import { sendTextBookPurchaseEmailsIfPending, takeBookDownloadSlot } from '../../services/bookInvoiceEmailService';
+import {
+  createEnvStripeClient,
+  isCheckoutSessionId,
+  takeCheckoutSessionLookup,
+  retrieveCheckoutSessionCached,
+} from '../../services/stripeWebhookEnv';
+import { maskIdentifier } from '../../services/stripeWebhookService';
+import { createRateLimiter } from '../../middleware/rateLimiter';
 
 export const checkoutRouter = Router();
 
-// Helper to get initialized Stripe instance
+// Helper to get initialized Stripe instance (N12: the same key resolution as the webhook and audiobook code)
 function getStripeInstance(): Stripe {
-  const secretKey = process.env.STRIPE_SECRET_KEY;
-  if (!secretKey) {
-    throw new Error('STRIPE_SECRET_KEY environment variable is not configured');
+  return createEnvStripeClient();
+}
+
+// N6: every call below hits Stripe (and /download sends a large file), so each is rate-limited per IP.
+const checkoutCreateLimiter = createRateLimiter({ limit: 10, max: 10, windowMs: 15 * 60 * 1000 });
+const paymentLookupLimiter = createRateLimiter({ limit: 30, max: 30, windowMs: 15 * 60 * 1000 });
+const bookDownloadLimiter = createRateLimiter({ limit: 10, max: 10, windowMs: 60 * 60 * 1000 });
+
+/**
+ * N6: a session id is sent to Stripe only when it is a Checkout Session id within its per-session lookup limit
+ * (so one id can't be used to hammer Stripe from many IPs). Otherwise answers 400/429 and returns false.
+ */
+function allowSessionLookup(sessionId: string, res: Response): boolean {
+  if (!isCheckoutSessionId(sessionId)) {
+    res.status(400).json({ error: 'Missing or invalid session_id parameter' });
+    return false;
   }
-  return new Stripe(secretKey);
+  if (!takeCheckoutSessionLookup(sessionId)) {
+    res.status(429).json({ error: 'Too many requests. Please try again later.' });
+    return false;
+  }
+  return true;
 }
 
 /**
@@ -143,7 +168,7 @@ export function getBookFilePath(version: 'nl' | 'en'): { filePath: string; fileN
  * Dynamically supports English and Dutch versions via Price IDs:
  * STRIPE_BOOK_PRICE_ID_EN and STRIPE_BOOK_PRICE_ID_NL
  */
-checkoutRouter.post('/create-checkout', async (req: Request, res: Response): Promise<void> => {
+checkoutRouter.post('/create-checkout', checkoutCreateLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const rawVersion = (req.body?.version || req.query?.version || 'en').toString().toLowerCase().trim();
     const version: 'nl' | 'en' = (rawVersion === 'nl' || rawVersion === 'dutch') ? 'nl' : 'en';
@@ -151,7 +176,8 @@ checkoutRouter.post('/create-checkout', async (req: Request, res: Response): Pro
     const priceConfig = getBookPriceId(version);
     if (!priceConfig) {
       const missingVar = version === 'nl' ? 'STRIPE_BOOK_PRICE_ID_NL' : 'STRIPE_BOOK_PRICE_ID_EN';
-      res.status(500).json({ error: `${missingVar} environment variable is not configured` });
+      console.error(`[Stripe] ${missingVar} environment variable is not configured`);
+      res.status(500).json({ error: 'Checkout is not available right now' });
       return;
     }
 
@@ -197,7 +223,8 @@ checkoutRouter.post('/create-checkout', async (req: Request, res: Response): Pro
     res.status(200).json({ url: session.url });
   } catch (error: any) {
     console.error('[Stripe] Error creating checkout session:', error?.message || error);
-    res.status(500).json({ error: error?.message || 'Failed to create checkout session' });
+    // N16: Stripe's text (env names, price ids, test/live mode) stays in the log.
+    res.status(500).json({ error: 'Failed to create checkout session' });
   }
 });
 
@@ -206,7 +233,7 @@ checkoutRouter.post('/create-checkout', async (req: Request, res: Response): Pro
  * Verifies payment directly against Stripe API without any application database.
  * Returns payment status and purchased book version ('en' | 'nl').
  */
-checkoutRouter.get('/payment-status', async (req: Request, res: Response): Promise<void> => {
+checkoutRouter.get('/payment-status', paymentLookupLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const sessionId = req.query.session_id as string | undefined;
 
@@ -214,13 +241,12 @@ checkoutRouter.get('/payment-status', async (req: Request, res: Response): Promi
       res.status(400).json({ error: 'Missing or invalid session_id parameter' });
       return;
     }
+    if (!allowSessionLookup(sessionId, res)) return;
 
     const validPriceIds = getAllBookPriceIds();
     const stripe = getStripeInstance();
 
-    const session = await stripe.checkout.sessions.retrieve(sessionId, {
-      expand: ['line_items'],
-    });
+    const session = await retrieveCheckoutSessionCached(stripe, sessionId, ['line_items']);
 
     if (!session) {
       res.status(404).json({ error: 'Session not found' });
@@ -235,7 +261,7 @@ checkoutRouter.get('/payment-status', async (req: Request, res: Response): Promi
         (item) => item.price?.id && validPriceIds.includes(item.price.id)
       );
       if (!containsExpectedProduct && isPaid) {
-        console.warn(`[Stripe] Session ${sessionId} does not contain an expected price ID (${validPriceIds.join(', ')})`);
+        console.warn(`[Stripe] Session ${maskIdentifier(sessionId)} does not contain an expected price ID`);
         res.status(400).json({ status: 'unverified' });
         return;
       }
@@ -265,7 +291,7 @@ checkoutRouter.get('/payment-status', async (req: Request, res: Response): Promi
  * Returns verified payment status and entitlement for the checkout success page.
  * Supports both Audiobooks and PDF books.
  */
-checkoutRouter.get('/payments/checkout/:sessionId', async (req: Request, res: Response): Promise<void> => {
+checkoutRouter.get('/payments/checkout/:sessionId', paymentLookupLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const { sessionId } = req.params;
 
@@ -273,11 +299,10 @@ checkoutRouter.get('/payments/checkout/:sessionId', async (req: Request, res: Re
       res.status(400).json({ error: 'Missing or invalid sessionId parameter' });
       return;
     }
+    if (!allowSessionLookup(sessionId, res)) return;
 
     const stripe = getStripeInstance();
-    const session = await stripe.checkout.sessions.retrieve(sessionId, {
-      expand: ['line_items'],
-    });
+    const session = await retrieveCheckoutSessionCached(stripe, sessionId, ['line_items']);
 
     if (!session) {
       res.status(404).json({ error: 'Checkout session not found' });
@@ -347,7 +372,7 @@ checkoutRouter.get('/payments/checkout/:sessionId', async (req: Request, res: Re
  * GET /api/download?session_id=...
  * Serves the private PDF book (English or Dutch) only after verifying payment directly with Stripe.
  */
-checkoutRouter.get('/download', async (req: Request, res: Response): Promise<void> => {
+checkoutRouter.get('/download', bookDownloadLimiter, async (req: Request, res: Response): Promise<void> => {
   try {
     const sessionId = req.query.session_id as string | undefined;
 
@@ -355,28 +380,34 @@ checkoutRouter.get('/download', async (req: Request, res: Response): Promise<voi
       res.status(400).json({ error: 'Missing or invalid session_id' });
       return;
     }
+    if (!allowSessionLookup(sessionId, res)) return;
 
     const validPriceIds = getAllBookPriceIds();
     const stripe = getStripeInstance();
 
-    const session = await stripe.checkout.sessions.retrieve(sessionId, {
-      expand: ['line_items'],
-    });
+    const session = await retrieveCheckoutSessionCached(stripe, sessionId, ['line_items', 'payment_intent.latest_charge']);
 
     if (!session || session.payment_status !== 'paid') {
       res.status(403).json({ error: 'Payment not completed or session unauthorized' });
       return;
     }
 
-    // Verify price if configured
-    if (validPriceIds.length > 0 && session.line_items?.data) {
-      const containsExpectedProduct = session.line_items.data.some(
-        (item) => item.price?.id && validPriceIds.includes(item.price.id)
-      );
-      if (!containsExpectedProduct) {
-        res.status(403).json({ error: 'Unauthorized product in session' });
-        return;
-      }
+    // N11: the session must contain a book price; with no book price configured nothing is served (fail closed).
+    const containsExpectedProduct =
+      validPriceIds.length > 0 &&
+      Boolean(session.line_items?.data?.some((item) => item.price?.id && validPriceIds.includes(item.price.id)));
+    if (!containsExpectedProduct) {
+      res.status(403).json({ error: 'Unauthorized product in session' });
+      return;
+    }
+
+    // N5: a fully refunded or disputed payment no longer downloads the book.
+    const paymentIntent = typeof session.payment_intent === 'object' ? session.payment_intent : null;
+    const latestCharge =
+      paymentIntent && typeof paymentIntent.latest_charge === 'object' ? paymentIntent.latest_charge : null;
+    if (latestCharge && (latestCharge.refunded || latestCharge.disputed)) {
+      res.status(403).json({ error: 'This purchase was refunded' });
+      return;
     }
 
     // Determine version and resolve corresponding file path
@@ -386,6 +417,12 @@ checkoutRouter.get('/download', async (req: Request, res: Response): Promise<voi
     if (!bookFile || !fs.existsSync(bookFile.filePath)) {
       console.error(`[Stripe] Private book file (${version}) not found on server`);
       res.status(404).json({ error: `Book file (${version.toUpperCase()}) not found on server` });
+      return;
+    }
+
+    // N6: a paid session downloads the PDF a few times a day, not in a loop.
+    if (!(await takeBookDownloadSlot(sessionId))) {
+      res.status(429).json({ error: 'Download limit reached for this purchase. Please try again tomorrow.' });
       return;
     }
 
@@ -407,87 +444,3 @@ checkoutRouter.get('/download', async (req: Request, res: Response): Promise<voi
  * guarantees idempotency, records diagnostics, and dispatches invoice emails.
  */
 checkoutRouter.post('/stripe/webhook', handleStripeWebhook);
-
-/**
- * TODO: TEMPORARY ENDPOINT - MUST BE REMOVED AFTER RETRIEVING THE PRICE IDS.
- * GET /api/stripe/products
- * Read-only endpoint to retrieve all active Stripe products and their associated active Price IDs.
- * Handles Stripe pagination and only returns active products and their active prices.
- */
-checkoutRouter.get('/stripe/products', async (_req: Request, res: Response): Promise<void> => {
-  try {
-    const stripe = getStripeInstance();
-
-    // Retrieve all active products handling pagination
-    const products: Stripe.Product[] = [];
-    for await (const product of stripe.products.list({ active: true, limit: 100 })) {
-      products.push(product);
-    }
-
-    // Retrieve all active prices handling pagination
-    const prices: Stripe.Price[] = [];
-    for await (const price of stripe.prices.list({ active: true, limit: 100 })) {
-      prices.push(price);
-    }
-
-    // Group active prices by productId
-    const pricesByProductId = new Map<string, Array<{
-      priceId: string;
-      currency: string;
-      amount: number | null;
-      type: string;
-      active: boolean;
-      recurring?: {
-        interval: string;
-        intervalCount: number;
-      };
-    }>>();
-
-    for (const price of prices) {
-      const productId = typeof price.product === 'string' ? price.product : price.product?.id;
-      if (!productId) continue;
-
-      const priceData: {
-        priceId: string;
-        currency: string;
-        amount: number | null;
-        type: string;
-        active: boolean;
-        recurring?: {
-          interval: string;
-          intervalCount: number;
-        };
-      } = {
-        priceId: price.id,
-        currency: price.currency,
-        amount: price.unit_amount,
-        type: price.type,
-        active: price.active,
-      };
-
-      if (price.type === 'recurring' && price.recurring) {
-        priceData.recurring = {
-          interval: price.recurring.interval,
-          intervalCount: price.recurring.interval_count,
-        };
-      }
-
-      if (!pricesByProductId.has(productId)) {
-        pricesByProductId.set(productId, []);
-      }
-      pricesByProductId.get(productId)!.push(priceData);
-    }
-
-    const formattedProducts = products.map((product) => ({
-      productId: product.id,
-      name: product.name,
-      description: product.description,
-      prices: pricesByProductId.get(product.id) || [],
-    }));
-
-    res.status(200).json({ products: formattedProducts });
-  } catch (error: any) {
-    console.error('[Stripe] Error fetching products:', error?.message || error);
-    res.status(500).json({ error: error?.message || 'Failed to fetch Stripe products' });
-  }
-});

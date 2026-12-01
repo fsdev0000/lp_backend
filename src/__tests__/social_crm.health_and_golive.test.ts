@@ -199,10 +199,12 @@ describe('Sections D & E: Infrastructure & Go-Live (Tasks 11, 12, 13, 14, 15)', 
       const outcome = await publisher.publishSinglePost(testPostId);
 
       expect(outcome).toBeDefined();
-      expect(outcome.status).toBe('PUBLISHED');
-      // In dry run, post is safely staged to DB with synthetic platformPostId prefix
-      expect(outcome.post.platformPostId).toMatch(/^staged_db_/);
-      expect(outcome.post.publishedAt).toBeDefined();
+      // In dry run nothing is posted: the post stays APPROVED, flagged as simulated (no synthetic staged_db_ id)
+      expect(outcome.status).toBe('SIMULATED');
+      expect(outcome.post.status).toBe('APPROVED');
+      expect(outcome.post.platformPostId).toBeNull();
+      expect(outcome.post.publishedAt).toBeNull();
+      expect(outcome.post.options?.simulated).toBe(true);
     });
   });
 });

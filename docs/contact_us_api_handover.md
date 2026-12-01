@@ -225,7 +225,7 @@ Ensure the following keys exist in your `.env`:
 ```env
 # GoHighLevel API Configuration
 GHL_BASE="https://services.leadconnectorhq.com"
-GHL_API_KEY="pit-a8a37482-72a0-4051-b117-1b99df6b6ae2"
+GHL_API_KEY="<GHL_TOKEN>"
 GHL_LOCATION_ID="pP8zZxtNvTuN3UqadKCp"
 ```
 

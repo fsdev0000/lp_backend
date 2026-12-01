@@ -101,10 +101,12 @@ export function isCalendarNoiseValue(rawVal: unknown): boolean {
     lower === 'datum' ||
     lower === 'day' ||
     lower === 'publish date' ||
+    lower.startsWith('date post') ||
     lower.startsWith('week ') ||
     lower.startsWith('wk ') ||
     lower.startsWith('month') ||
     lower.startsWith('content calendar') ||
+    lower.startsWith('content calender') ||
     lower.startsWith('master content') ||
     lower.startsWith('total') ||
     lower.startsWith('notes') ||
@@ -219,17 +221,29 @@ export function parseCalendarTimeToHhMm(rawTime: unknown): string | null {
   if (rawTime === null || rawTime === undefined) return null;
 
   if (typeof rawTime === 'number' && Number.isFinite(rawTime)) {
-    const frac = rawTime >= 1 ? rawTime - Math.floor(rawTime) : rawTime;
-    if (frac >= 0 && frac < 1) {
-      const totalMinutes = Math.round(frac * 24 * 60);
-      const hh = Math.floor(totalMinutes / 60) % 24;
-      const mm = totalMinutes % 60;
-      return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
+    // A whole number 0-23 is an hour typed as a number ("9", "14"). A fraction below 1 is an Excel time, and
+    // a fraction on a date serial is an Excel date-time. Anything else (14.3, 930) is unreadable (B134).
+    if (Number.isInteger(rawTime) && rawTime >= 0 && rawTime <= 23) {
+      return `${String(rawTime).padStart(2, '0')}:00`;
     }
+    let frac: number | null = null;
+    if (rawTime > 0 && rawTime < 1) frac = rawTime;
+    else if (rawTime >= 30000 && !Number.isInteger(rawTime)) frac = rawTime - Math.floor(rawTime);
+    if (frac === null) return null;
+    const totalMinutes = Math.round(frac * 24 * 60);
+    const hh = Math.floor(totalMinutes / 60) % 24;
+    const mm = totalMinutes % 60;
+    return `${String(hh).padStart(2, '0')}:${String(mm).padStart(2, '0')}`;
   }
 
   const s = String(rawTime).trim();
   if (!s) return null;
+
+  // Hour only, as text ("9", "14")
+  if (/^\d{1,2}$/.test(s)) {
+    const hh = Number(s);
+    return hh <= 23 ? `${String(hh).padStart(2, '0')}:00` : null;
+  }
 
   // Numeric fraction string like "0.375"
   if (/^0\.\d+$/.test(s)) {
@@ -431,40 +445,65 @@ export function isRowMarkedSkipped(fields: {
   return { skipped: false };
 }
 
+function sha256Hex(input: string): string {
+  return createHash('sha256').update(input, 'utf8').digest('hex');
+}
+
+function hashRowCells(cells: Array<string | number | null | undefined>): string {
+  const normalizedCells = cells.map((c) =>
+    c === null || c === undefined ? '' : normalizeFileNameNfc(String(c)).trim()
+  );
+  return sha256Hex(JSON.stringify(normalizedCells));
+}
+
 /**
  * Computes the deterministic `rowKey` and `rowHash` for a calendar row (Plan Section 5 & 9 Edge Case #4-6).
  * Note: `rowKey` intentionally excludes the tab name's month so boundary-week rows present in
  * both current and next month tabs map to one ContentItem.
+ * The time is not part of `rowKey` (B31/B126): a time edit is a change to the same row, and a row without a
+ * time gets the same key whatever default time applies. `timeHhMm` is accepted for older callers only.
  */
 export function computeRowIdentity(params: {
+  sheetId: string;
+  dateYmd: string;
+  timeHhMm?: string;
+  channelRaw: string;
+  subject: string;
+  allCells: Array<string | number | null>;
+}): { rowKey: string; rowHash: string } {
+  const keyInput = [
+    'v2',
+    params.sheetId.trim(),
+    params.dateYmd,
+    normalizeTextForKey(params.channelRaw),
+    normalizeTextForKey(params.subject),
+  ].join('|');
+
+  // "v2:" marks the current hash format, so a hash stored under an earlier formula (plain hex) is never
+  // mistaken for one of these
+  return { rowKey: sha256Hex(keyInput), rowHash: `v2:${hashRowCells(params.allCells)}` };
+}
+
+/**
+ * The `rowKey` formula used before the time was dropped from it. Kept only to find ContentItems created
+ * with it, which are re-keyed to the current formula when next seen.
+ */
+export function computeLegacyRowKey(params: {
   sheetId: string;
   dateYmd: string;
   timeHhMm: string;
   channelRaw: string;
   subject: string;
-  allCells: Array<string | number | null>;
-}): { rowKey: string; rowHash: string } {
-  const normalizedChannel = normalizeTextForKey(params.channelRaw);
-  const normalizedSubject = normalizeTextForKey(params.subject);
-
-  const keyInput = [
-    params.sheetId.trim(),
-    params.dateYmd,
-    params.timeHhMm,
-    normalizedChannel,
-    normalizedSubject,
-  ].join('|');
-
-  const rowKey = createHash('sha256').update(keyInput, 'utf8').digest('hex');
-
-  const normalizedCells = params.allCells.map((c) =>
-    c === null || c === undefined ? '' : normalizeFileNameNfc(String(c)).trim()
+}): string {
+  return sha256Hex(
+    [
+      params.sheetId.trim(),
+      params.dateYmd,
+      params.timeHhMm,
+      normalizeTextForKey(params.channelRaw),
+      normalizeTextForKey(params.subject),
+    ].join('|')
   );
-  const rowHash = createHash('sha256')
-    .update(JSON.stringify(normalizedCells), 'utf8')
-    .digest('hex');
-
-  return { rowKey, rowHash };
 }
 
 export interface RawCalendarRowInput {
@@ -499,6 +538,9 @@ export interface NormalizedCalendarRow {
   rawRow: Record<string, any>;
   rowKey: string;
   rowHash: string;
+  /** Keys and hashes this row had under the earlier formulas; an item stored with one is the same row. */
+  legacyRowKeys: string[];
+  legacyRowHashes: string[];
   isSkipped: boolean;
   skipReason?: string;
 }
@@ -520,6 +562,8 @@ export function parseAndFilterCalendarRows(params: {
   outOfWindowCount: number;
   skippedNoiseCount: number;
   warnings: string[];
+  windowStartYmd: string;
+  windowEndYmd: string;
 } {
   const timeZone = params.timeZone || process.env.CALENDAR_TZ || DEFAULT_CALENDAR_TZ;
   const dumpDays =
@@ -534,8 +578,17 @@ export function parseAndFilterCalendarRows(params: {
   let outOfWindowCount = 0;
   let skippedNoiseCount = 0;
 
+  // A date merged over several rows is only in the first row's cell. It carries down within a tab until the
+  // next weekly section header ("Content Calender 7-11-2026 till 13-11-2026"), for every caller (B126).
+  let currentTab: string | null = null;
+  let mergedDateYmd: string | null = null;
+
   for (const r of params.rows) {
     const tab = (r.tab || params.defaultTab || 'Master Content Calendar').trim();
+    if (tab !== currentTab) {
+      currentTab = tab;
+      mergedDateYmd = null;
+    }
     const cells = Array.isArray(r.cells)
       ? r.cells
       : [
@@ -556,18 +609,41 @@ export function parseAndFilterCalendarRows(params: {
     const colF = cells[5] ?? r.fileLocation ?? null;
     const colG = cells[6] ?? r.status ?? null;
 
-    if (isCalendarNoiseValue(colA)) {
+    const colAText = colA === null || colA === undefined ? '' : String(colA).trim();
+    if (/content calend[ae]r/i.test(colAText)) {
+      mergedDateYmd = null;
       skippedNoiseCount++;
       continue;
     }
 
-    const dateYmd = parseCalendarDateToYmd(colA);
-    if (!dateYmd) {
-      warnings.push(
-        `UNPARSEABLE_DATE: Tab "${tab}" row ${r.rowNumber} has unparseable date "${String(colA)}"`
-      );
-      skippedNoiseCount++;
-      continue;
+    let dateYmd: string | null;
+    if (!colAText) {
+      if (!mergedDateYmd) {
+        const hasContent = [colC, colD, colE].some(
+          (v) => v !== null && v !== undefined && String(v).trim() !== ''
+        );
+        if (hasContent) {
+          warnings.push(`MISSING_DATE: Tab "${tab}" row ${r.rowNumber} has content but no date; row skipped`);
+        }
+        skippedNoiseCount++;
+        continue;
+      }
+      dateYmd = mergedDateYmd;
+    } else {
+      if (isCalendarNoiseValue(colA)) {
+        skippedNoiseCount++;
+        continue;
+      }
+
+      dateYmd = parseCalendarDateToYmd(colA);
+      if (!dateYmd) {
+        warnings.push(
+          `UNPARSEABLE_DATE: Tab "${tab}" row ${r.rowNumber} has unparseable date "${String(colA)}"`
+        );
+        skippedNoiseCount++;
+        continue;
+      }
+      mergedDateYmd = dateYmd;
     }
 
     // Window filter: keep rows between todayYmd and endYmd inclusive (Plan Section 6 Flow 1 Step 4)
@@ -598,6 +674,11 @@ export function parseAndFilterCalendarRows(params: {
 
     const parsedTime = parseCalendarTimeToHhMm(colB);
     const usedDefaultTime = !parsedTime;
+    if (!parsedTime && colB !== null && colB !== undefined && String(colB).trim() !== '') {
+      warnings.push(
+        `INVALID_TIME: Tab "${tab}" row ${r.rowNumber} has unreadable time "${String(colB)}"; default time used`
+      );
+    }
     const firstChannelUpper = (channelRaw.split(/[&/,+]/)[0] || '').trim().toUpperCase();
     const defaultTime = getDefaultPostTimeForChannel(firstChannelUpper);
     const timeHhMm = parsedTime || defaultTime;
@@ -605,14 +686,35 @@ export function parseAndFilterCalendarRows(params: {
     const scheduledAtUtc = localDateTimeToUtc(dateYmd, timeHhMm, timeZone);
     const channels = splitChannelsCell(channelRaw);
 
+    const keyChannel = channelRaw || 'skipped';
+    const keySubject = subject || contentType || `row-${r.rowNumber}`;
+    // The hash uses the parsed values, so the same row hashes the same whether it came from the xlsx export
+    // (numbers) or from sheet rows (text), and a missing time is '' rather than a default time (B126).
     const { rowKey, rowHash } = computeRowIdentity({
       sheetId: params.sheetId,
       dateYmd,
-      timeHhMm,
-      channelRaw: channelRaw || 'skipped',
-      subject: subject || contentType || `row-${r.rowNumber}`,
-      allCells: [colA, colB, colC, colD, colE, colF, colG],
+      channelRaw: keyChannel,
+      subject: keySubject,
+      allCells: [dateYmd, parsedTime || '', channelRaw, contentType, subject, fileLocation, statusCell],
     });
+    // Earlier formulas: the key held the time (09:00 in the Drive dump, the channel default in /ingest/rows),
+    // /ingest/rows hashed the raw cells A-G, and the Drive dump hashed A-E with its 09:00 default.
+    const legacyTimes = parsedTime ? [parsedTime] : Array.from(new Set(['09:00', defaultTime]));
+    const legacyRowKeys = legacyTimes.map((t) =>
+      computeLegacyRowKey({
+        sheetId: params.sheetId,
+        dateYmd,
+        timeHhMm: t,
+        channelRaw: keyChannel,
+        subject: keySubject,
+      })
+    );
+    const legacyRowHashes = Array.from(
+      new Set([
+        hashRowCells([colA, colB, colC, colD, colE, colF, colG]),
+        hashRowCells([dateYmd, parsedTime || '09:00', channelRaw, contentType, subject, null, null]),
+      ])
+    );
 
     stagedRows.push({
       sheetId: params.sheetId,
@@ -640,9 +742,25 @@ export function parseAndFilterCalendarRows(params: {
       },
       rowKey,
       rowHash,
+      legacyRowKeys,
+      legacyRowHashes,
       isSkipped: skipCheck.skipped,
       skipReason: skipCheck.reason,
     });
+  }
+
+  // Rows with the same date, channel and subject but different times are separate posts: their keys get the
+  // time. Identical rows (a boundary week listed in two month tabs) keep one key and are merged by the caller.
+  const timesByKey = new Map<string, Set<string>>();
+  for (const s of stagedRows) {
+    const times = timesByKey.get(s.rowKey) || new Set<string>();
+    times.add(s.usedDefaultTime ? '' : s.timeHhMm);
+    timesByKey.set(s.rowKey, times);
+  }
+  for (const s of stagedRows) {
+    if ((timesByKey.get(s.rowKey)?.size || 0) > 1) {
+      s.rowKey = sha256Hex(`${s.rowKey}|${s.usedDefaultTime ? '' : s.timeHhMm}`);
+    }
   }
 
   return {
@@ -650,6 +768,8 @@ export function parseAndFilterCalendarRows(params: {
     outOfWindowCount,
     skippedNoiseCount,
     warnings,
+    windowStartYmd: todayYmd,
+    windowEndYmd: endYmd,
   };
 }
 

@@ -3,7 +3,9 @@ import { z } from 'zod';
 import { articlesRepository } from '../../../api/repositories/articles.repository';
 import { articlesService } from '../../../api/services/articles.service';
 import {
+  articleSourceFields,
   calculateSourceHash,
+  resolveDutchOverrides,
   translationService,
 } from '../../../services/translation/translationService';
 
@@ -334,21 +336,18 @@ export class CmsArticlesAdminController {
         return res.status(404).json({ success: false, error: 'Article not found.' });
       }
 
-      const result = await translationService.translateArticle({
-        slug: existing.slug,
-        title: existing.title || '',
-        excerpt: existing.excerpt || '',
-        content: existing.content || '',
-        meta_title: existing.meta_title || '',
-        meta_description: existing.meta_description || '',
-        keywords: Array.isArray(existing.keywords) ? existing.keywords : [],
-      });
+      // Same as the automatic translation: the reviewed Dutch overrides (canonical titles, meta texts) are kept when
+      // they were written for this English, and stored with the result.
+      const fields = articleSourceFields(existing);
+      const overrides = resolveDutchOverrides(existing.slug, existing.translations?.nl, calculateSourceHash(fields));
+      const result = await translationService.translateArticle(fields, overrides);
 
       await articlesRepository.updateArticleTranslation(slug, 'nl', {
         status: 'pending_review',
         approved: false,
         approved_at: null,
         approved_by: null,
+        approved_source_hash: null,
         background_status: 'completed',
         title: result.title,
         excerpt: result.excerpt,
@@ -359,6 +358,9 @@ export class CmsArticlesAdminController {
         source_hash: result.source_hash,
         translated_at: result.translated_at,
         provider: result.provider,
+        providers: result.providers,
+        ...(overrides ? { overrides } : {}),
+        overrides_outdated: result.overrides_outdated,
         error: null,
       });
 

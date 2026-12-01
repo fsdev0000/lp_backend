@@ -1,4 +1,5 @@
 import { Request, Response, NextFunction } from 'express';
+import { matchesSecret } from '../utils/sessionToken';
 
 /**
  * HTTP Basic Authentication Middleware for Swagger Documentation (/api-docs)
@@ -34,14 +35,15 @@ export function swaggerBasicAuth(req: Request, res: Response, next: NextFunction
     const expectedUser = process.env.SWAGGER_USER || 'admin';
     const expectedPassword = process.env.SWAGGER_PASSWORD;
 
-    if (!expectedPassword && process.env.NODE_ENV === 'production') {
+    // No built-in password in any environment: without SWAGGER_PASSWORD the docs stay closed.
+    if (!expectedPassword) {
       res.setHeader('WWW-Authenticate', 'Basic realm="Leaders Performance API Documentation"');
       return res.status(503).send('API documentation disabled: SWAGGER_PASSWORD must be configured in environment.');
     }
 
-    const effectivePassword = expectedPassword || 'Leaders2026!';
-
-    if (username === expectedUser && password === effectivePassword) {
+    const userOk = matchesSecret(username, [expectedUser]);
+    const passwordOk = matchesSecret(password, [expectedPassword]);
+    if (userOk && passwordOk) {
       return next();
     }
 

@@ -81,6 +81,12 @@ export class IngestController {
         allDateFoldersInDrive: body.allDateFoldersInDrive,
       });
 
+      // Errors are kept per listing in a batch; a single listing still answers with an error status
+      const singleError = !Array.isArray(body.listings) ? result.results[0]?.error : undefined;
+      if (singleError) {
+        throw new Error(singleError);
+      }
+
       res.status(200).json({
         success: true,
         data: Array.isArray(body.listings)

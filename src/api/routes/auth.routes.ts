@@ -8,6 +8,7 @@ import { requireApiKey } from '../../middleware/apiKeyAuth';
 import {
   ALL_WORKSPACES,
   getLiveUserOverride,
+  hasCrmRole,
   isSupabaseUserDeactivated,
   requireCrmAuth,
   VerifiedSupabaseUser,
@@ -16,7 +17,6 @@ import {
   generateCrmSessionToken,
   isUserSessionRevoked,
   revokeSessionToken,
-  verifyCrmSessionToken,
 } from '../../utils/sessionToken';
 import { crmUsersService, resolveCrmOrigin } from '../../modules/users/services/crmUsers.service';
 
@@ -27,8 +27,32 @@ interface RateBucket {
   resetAt: number;
 }
 
+interface LoginFailureBucket {
+  failures: number;
+  lockedUntil: number;
+  resetAt: number;
+}
+
 const ipRateBuckets = new Map<string, RateBucket>();
 const emailRateBuckets = new Map<string, RateBucket>();
+const loginFailureBuckets = new Map<string, LoginFailureBucket>();
+
+/** Longest valid email address (RFC 5321); longer input is never used as a rate-limit key. */
+const MAX_EMAIL_LENGTH = 254;
+const SWEEP_ABOVE_BUCKETS = 1_000;
+const MAX_BUCKETS = 10_000;
+
+/** Drops expired buckets once a store grows, and the oldest ones past a hard cap, so the maps can't fill the heap. */
+function evictBuckets(store: Map<string, { resetAt: number }>, now: number): void {
+  if (store.size < SWEEP_ABOVE_BUCKETS) return;
+  for (const [key, bucket] of store) {
+    if (now >= bucket.resetAt) store.delete(key);
+  }
+  for (const key of store.keys()) {
+    if (store.size < MAX_BUCKETS) break;
+    store.delete(key);
+  }
+}
 
 function checkRateLimit(
   store: Map<string, RateBucket>,
@@ -39,6 +63,7 @@ function checkRateLimit(
   const now = Date.now();
   const bucket = store.get(key);
   if (!bucket || now >= bucket.resetAt) {
+    evictBuckets(store, now);
     store.set(key, { count: 1, resetAt: now + windowMs });
     return true;
   }
@@ -49,10 +74,49 @@ function checkRateLimit(
   return true;
 }
 
+/**
+ * Backoff per address: the fifth failed sign-in locks it for 30 s, each further failure doubles that (up to 15
+ * minutes), and a successful sign-in or 15 minutes without failures clears it.
+ */
+const FREE_LOGIN_FAILURES = 5;
+const LOGIN_FAILURE_WINDOW_MS = 15 * 60 * 1000;
+const FIRST_LOGIN_LOCK_MS = 30 * 1000;
+
+function loginLockRemainingMs(email: string): number {
+  const now = Date.now();
+  const bucket = loginFailureBuckets.get(email);
+  if (!bucket) return 0;
+  if (now >= bucket.resetAt) {
+    loginFailureBuckets.delete(email);
+    return 0;
+  }
+  return Math.max(0, bucket.lockedUntil - now);
+}
+
+function recordLoginFailure(email: string): void {
+  const now = Date.now();
+  let bucket = loginFailureBuckets.get(email);
+  if (!bucket || now >= bucket.resetAt) {
+    evictBuckets(loginFailureBuckets, now);
+    bucket = { failures: 0, lockedUntil: 0, resetAt: 0 };
+    loginFailureBuckets.set(email, bucket);
+  }
+  bucket.failures += 1;
+  if (bucket.failures >= FREE_LOGIN_FAILURES) {
+    const lockMs = FIRST_LOGIN_LOCK_MS * 2 ** (bucket.failures - FREE_LOGIN_FAILURES);
+    bucket.lockedUntil = now + Math.min(lockMs, LOGIN_FAILURE_WINDOW_MS);
+  }
+  bucket.resetAt = now + LOGIN_FAILURE_WINDOW_MS;
+}
+
 export function resetAuthRateLimitsForTests(): void {
   ipRateBuckets.clear();
   emailRateBuckets.clear();
+  loginFailureBuckets.clear();
 }
+
+const INVALID_LOGIN_MESSAGE = 'Invalid email or password.';
+const DEACTIVATED_MESSAGE = 'This account is deactivated. Ask an admin to reactivate it.';
 
 /**
  * POST /api/v1/auth/login
@@ -74,22 +138,25 @@ authRouter.post('/login', async (req: Request, res: Response): Promise<void> => 
     }
 
     const cleanEmail = email.trim().toLowerCase();
-    if (!checkRateLimit(emailRateBuckets, `login-email:${cleanEmail}`, 5, 60 * 1000)) {
-      res.status(429).json({ success: false, error: 'Too many login attempts for this account. Please try again in a minute.' });
+    if (cleanEmail.length > MAX_EMAIL_LENGTH) {
+      res.status(401).json({ success: false, error: INVALID_LOGIN_MESSAGE });
+      return;
+    }
+    // Only failed sign-ins count (recordLoginFailure), with a lock that grows; successful ones never do.
+    const lockMs = loginLockRemainingMs(cleanEmail);
+    if (lockMs > 0) {
+      const minutes = Math.ceil(lockMs / 60_000);
+      res.setHeader('Retry-After', String(Math.ceil(lockMs / 1000)));
+      res.status(429).json({
+        success: false,
+        error: `Too many failed sign-ins for this account. Please try again in ${minutes === 1 ? 'a minute' : `${minutes} minutes`}.`,
+      });
       return;
     }
 
     const cleanPassword = password; // Do not trim password: preserve exact leading/trailing spaces
 
-    const liveOverride = getLiveUserOverride(undefined, cleanEmail);
-    if (liveOverride?.status === 'deactivated' || isUserSessionRevoked(undefined, cleanEmail)) {
-      res.status(403).json({
-        success: false,
-        error: 'This account is deactivated. Ask an admin to reactivate it.',
-      });
-      return;
-    }
-
+    // Whether the account is deactivated is only said after the password is checked (B98).
     // 1. Try Supabase Auth signInWithPassword using an ISOLATED, non-cached client
     try {
       const supabaseUrl = getSupabaseUrl();
@@ -103,22 +170,31 @@ authRouter.post('/login', async (req: Request, res: Response): Promise<void> => 
         });
 
         if (error) {
-          const errMsg = (error.message || '').toLowerCase();
-          if (errMsg.includes('banned') || errMsg.includes('deactivated')) {
-            res.status(403).json({
-              success: false,
-              error: 'This account is deactivated. Ask an admin to reactivate it.',
-            });
-            return;
+          // A wrong password, or a banned (deactivated) account, which Supabase may report before checking the
+          // password: both get the same answer, and both count. Outages and Supabase's own rate limit don't count.
+          const status = typeof error.status === 'number' ? error.status : 0;
+          if (status >= 400 && status < 500 && status !== 429) {
+            recordLoginFailure(cleanEmail);
           }
         }
 
         if (!error && data?.session && data.user) {
+          loginFailureBuckets.delete(cleanEmail);
           const rawUser = data.user as unknown as VerifiedSupabaseUser;
+
+          // Only accounts given a CRM role in Users & roles may sign in (B50).
+          if (!hasCrmRole(rawUser)) {
+            res.status(403).json({
+              success: false,
+              error: 'Forbidden: User is not authorized to access Social CRM resources.',
+            });
+            return;
+          }
+
           if (isSupabaseUserDeactivated(rawUser)) {
             res.status(403).json({
               success: false,
-              error: 'This account is deactivated. Ask an admin to reactivate it.',
+              error: DEACTIVATED_MESSAGE,
             });
             return;
           }
@@ -127,27 +203,7 @@ authRouter.post('/login', async (req: Request, res: Response): Promise<void> => 
           if (managed.status === 'deactivated') {
             res.status(403).json({
               success: false,
-              error: 'This account is deactivated. Ask an admin to reactivate it.',
-            });
-            return;
-          }
-
-          const rawRole = (rawUser.app_metadata?.role || '').toLowerCase();
-          const isEmailConfirmed = Boolean(
-            rawUser.email_confirmed_at || (rawUser as any).confirmed_at
-          );
-          const isAuthorizedCrmUser =
-            ['super_admin', 'admin', 'manager', 'user', 'approver', 'founder', 'editor', 'staff', 'crm'].includes(
-              rawRole
-            ) ||
-            (isEmailConfirmed && cleanEmail.endsWith('@leadersperformance.ae')) ||
-            (process.env.CRM_ADMIN_EMAIL &&
-              cleanEmail === process.env.CRM_ADMIN_EMAIL.toLowerCase());
-
-          if (!isAuthorizedCrmUser) {
-            res.status(403).json({
-              success: false,
-              error: 'Forbidden: User is not authorized to access Social CRM resources.',
+              error: DEACTIVATED_MESSAGE,
             });
             return;
           }
@@ -173,7 +229,6 @@ authRouter.post('/login', async (req: Request, res: Response): Promise<void> => 
             },
             token: sessionToken,
             sessionToken,
-            supabaseAccessToken: data.session.access_token,
           });
           return;
         }
@@ -184,28 +239,38 @@ authRouter.post('/login', async (req: Request, res: Response): Promise<void> => 
 
     res.status(401).json({
       success: false,
-      error: 'Invalid email or password.',
+      error: INVALID_LOGIN_MESSAGE,
     });
   } catch (error: any) {
     console.error('[AuthRouter] Login error:', error);
-    res.status(500).json({ success: false, error: error?.message || 'Authentication failed' });
+    res.status(500).json({ success: false, error: 'Authentication failed' });
   }
 });
 
 /**
  * POST /api/v1/auth/logout
- * Server-side session invalidation: immediately revokes the session on this and other instances
+ * Server-side session invalidation: immediately revokes the session on this and other instances.
+ * Needs the CRM session itself: a token this server didn't sign, or one that expired, is refused (401).
  */
 authRouter.post('/logout', async (req: Request, res: Response): Promise<void> => {
   try {
+    const ip = req.ip || 'unknown-ip';
+    if (!checkRateLimit(ipRateBuckets, `logout-ip:${ip}`, 30, 60 * 1000)) {
+      res.status(429).json({ success: false, error: 'Too many requests. Please try again in a minute.' });
+      return;
+    }
+
     const authHeader = req.headers.authorization || '';
-    const token = authHeader.replace(/^Bearer\s+/i, '').trim() || (req.body?.token as string);
-    if (token) {
-      revokeSessionToken(token);
+    const bodyToken = typeof req.body?.token === 'string' ? req.body.token : '';
+    const token = authHeader.replace(/^Bearer\s+/i, '').trim() || bodyToken.trim();
+    if (!token || !(await revokeSessionToken(token))) {
+      res.status(401).json({ success: false, error: 'Unauthorized: Missing or invalid session.' });
+      return;
     }
     res.status(200).json({ success: true, message: 'Logged out successfully' });
   } catch (error: any) {
-    res.status(500).json({ success: false, error: error?.message || 'Logout failed' });
+    console.error('[AuthRouter] Logout error:', error);
+    res.status(500).json({ success: false, error: 'Logout failed' });
   }
 });
 
@@ -276,7 +341,12 @@ authRouter.get(
             },
           });
           return;
-        } catch {
+        } catch (lookupErr: any) {
+          // Deleted in Supabase, or no longer a CRM user: signed out (B59)
+          if (lookupErr?.statusCode === 404) {
+            res.status(401).json({ success: false, error: 'Unauthorized: Missing or invalid session.' });
+            return;
+          }
           // Fall back to verified token/live override state if Supabase lookup is unavailable in unit tests
         }
       }
@@ -300,7 +370,8 @@ authRouter.get(
         },
       });
     } catch (err: any) {
-      res.status(500).json({ success: false, error: err?.message || 'Failed to resolve current user' });
+      console.error('[AuthRouter] /me error:', err);
+      res.status(500).json({ success: false, error: 'Failed to resolve current user' });
     }
   }
 );
@@ -312,7 +383,9 @@ authRouter.get(
  */
 authRouter.post('/forgot-password', async (req: Request, res: Response): Promise<void> => {
   const ip = req.ip || 'unknown-ip';
-  const rawEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const typedEmail = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  // No address is longer; a longer one is ignored rather than used as a rate-limit key.
+  const rawEmail = typedEmail.length <= MAX_EMAIL_LENGTH ? typedEmail : '';
 
   if (!checkRateLimit(ipRateBuckets, `forgot-ip:${ip}`, 15, 15 * 60 * 1000)) {
     res.status(429).json({
@@ -328,8 +401,8 @@ authRouter.post('/forgot-password', async (req: Request, res: Response): Promise
     return;
   }
 
-  const origin = resolveCrmOrigin(req.get('origin') || req.get('referer'));
-  await crmUsersService.sendForgotPasswordEmail(rawEmail, origin);
+  // Answered before the lookup and the email, so the timing is the same whether or not the address has an account.
+  void crmUsersService.sendForgotPasswordEmail(rawEmail, resolveCrmOrigin()).catch(() => {});
 
   res.status(200).json({
     success: true,
@@ -369,10 +442,11 @@ authRouter.post('/set-password', async (req: Request, res: Response): Promise<vo
     });
   } catch (err: any) {
     const statusCode = Number(err?.statusCode) || 500;
+    if (statusCode >= 500) console.error('[AuthRouter] Set password error:', err);
     res.status(statusCode).json({
       success: false,
       code: err?.code || 'SET_PASSWORD_ERROR',
-      error: err?.message || 'Failed to set password.',
+      error: statusCode >= 500 ? 'Failed to set password.' : err?.message || 'Failed to set password.',
     });
   }
 });

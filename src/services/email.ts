@@ -2,11 +2,10 @@ import fs from 'fs';
 import path from 'path';
 import { sendEmail, upsertContact } from './ghl';
 import { getSecret } from './secrets';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../utils/prisma';
 import { generatePressureScanPdf } from './pressureScanPdfService';
 import { getSupabaseClient } from './supabaseStorageService';
-
-const prisma = new PrismaClient();
+import { signBookingToken } from '../utils/bookingToken';
 
 // Safely escapes dynamic user-provided strings for HTML injection
 export function escapeHtml(str: string | undefined | null): string {
@@ -17,6 +16,12 @@ export function escapeHtml(str: string | undefined | null): string {
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;')
     .replace(/'/g, '&#39;');
+}
+
+/** The scan's booking page. With BOOKING_TOKEN_SECRET set it also carries the signed booking token (`t`). */
+function scanScheduleUrl(frontendUrl: string, referenceNumber: string): string {
+  const token = signBookingToken(referenceNumber);
+  return `${frontendUrl}/diagnostics?book=${encodeURIComponent(referenceNumber)}${token ? `&t=${token}` : ''}`;
 }
 
 // Formats submission date and time using operational timezone supplied by the system
@@ -86,7 +91,8 @@ export function renderTemplate(templateHtml: string, variables: Record<string, s
   let rendered = templateHtml;
   for (const [key, value] of Object.entries(variables)) {
     const regex = new RegExp(`{{${key}}}`, 'g');
-    rendered = rendered.replace(regex, value ?? '');
+    // Function replacer: `$&`, `$'` etc. in a value are inserted as text, not as replacement patterns.
+    rendered = rendered.replace(regex, () => value ?? '');
   }
   return rendered;
 }
@@ -111,7 +117,7 @@ export async function sendAssessmentEmail(contactId: string, emailData: { tier: 
     const redirectUrl = `${frontendUrl}?session_id=${emailData.sessionId}`;
 
     const html = renderTemplate(rawTemplate, {
-      name: emailData.firstName,
+      name: escapeHtml(emailData.firstName),
       SCORE: emailData.score.toString(),
       strategic_url: redirectUrl,
       daisy_url: redirectUrl,
@@ -324,7 +330,7 @@ export interface ParticipantScanResultsEmailData {
 export async function sendParticipantScanResultsEmail(data: ParticipantScanResultsEmailData) {
   try {
     const frontendUrl = process.env.FRONTEND_URL || 'https://staging.leadersperformance.ae';
-    const scheduleUrl = `${frontendUrl}/diagnostics?book=${encodeURIComponent(data.referenceNumber)}`;
+    const scheduleUrl = scanScheduleUrl(frontendUrl, data.referenceNumber);
     const subject = `[Founder Pressure Scan] Next Steps: Schedule Your Executive Review (Ref: ${data.referenceNumber})`;
 
     const html = `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
@@ -573,7 +579,7 @@ export async function sendCalendarBookingEmails(data: CalendarBookingEmailData) 
   <meta charset="UTF-8">
   <meta http-equiv="X-UA-Compatible" content="IE=edge">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${founderSubject}</title>
+  <title>${escapeHtml(founderSubject)}</title>
 </head>
 <body style="margin:0;padding:0;background-color:#f2ede3;font-family:'Inter',Arial,Helvetica,sans-serif;-webkit-font-smoothing:antialiased;">
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f2ede3;width:100%;margin:0;padding:32px 0;">
@@ -722,7 +728,7 @@ export async function sendCalendarBookingEmails(data: CalendarBookingEmailData) 
   <meta charset="UTF-8">
   <meta http-equiv="X-UA-Compatible" content="IE=edge">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>${staffSubject}</title>
+  <title>${escapeHtml(staffSubject)}</title>
 </head>
 <body style="margin:0;padding:0;background-color:#f2ede3;font-family:'Inter',Arial,Helvetica,sans-serif;-webkit-font-smoothing:antialiased;">
   <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f2ede3;width:100%;margin:0;padding:32px 0;">
@@ -1366,7 +1372,7 @@ export interface FollowupEmailData {
  */
 export function buildScanFollowup1Email(data: FollowupEmailData): { subject: string; html: string } {
   const frontendUrl = process.env.FRONTEND_URL || 'https://staging.leadersperformance.ae';
-  const scheduleUrl = `${frontendUrl}/diagnostics?book=${encodeURIComponent(data.referenceNumber)}`;
+  const scheduleUrl = scanScheduleUrl(frontendUrl, data.referenceNumber);
   const subject = `[Founder Pressure Scan] Schedule your consultation to review your results (Ref: ${data.referenceNumber})`;
 
   const html = `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
@@ -1479,6 +1485,7 @@ export function buildScanFollowup1Email(data: FollowupEmailData): { subject: str
           <tr>
             <td style="background-color:#010d20;border-top:1px solid #d0a35a;padding:22px 40px;color:#fbf8f2;font-family:'Inter',Arial,sans-serif;font-size:12px;line-height:18px;text-align:left;">
               Leaders Performance &middot; Executive Advisory &middot; Dubai, UAE
+              <br />Prefer not to receive these follow-ups? Reply STOP to this email or write to <a href="mailto:info@leadersperformance.ae" style="color:#d0a35a;text-decoration:underline;">info@leadersperformance.ae</a> and we will stop them.
             </td>
           </tr>
         </table>
@@ -1523,7 +1530,7 @@ export async function sendScanFollowup1Email(data: FollowupEmailData): Promise<b
  */
 export function buildScanFollowup2Email(data: FollowupEmailData): { subject: string; html: string } {
   const frontendUrl = process.env.FRONTEND_URL || 'https://staging.leadersperformance.ae';
-  const scheduleUrl = `${frontendUrl}/diagnostics?book=${encodeURIComponent(data.referenceNumber)}`;
+  const scheduleUrl = scanScheduleUrl(frontendUrl, data.referenceNumber);
   const subject = `[Founder Pressure Scan] Final note regarding your strategic review (Ref: ${data.referenceNumber})`;
 
   const html = `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
@@ -1627,6 +1634,7 @@ export function buildScanFollowup2Email(data: FollowupEmailData): { subject: str
           <tr>
             <td style="background-color:#010d20;border-top:1px solid #d0a35a;padding:22px 40px;color:#fbf8f2;font-family:'Inter',Arial,sans-serif;font-size:12px;line-height:18px;text-align:left;">
               Leaders Performance &middot; Executive Advisory &middot; Dubai, UAE
+              <br />Prefer not to receive these follow-ups? Reply STOP to this email or write to <a href="mailto:info@leadersperformance.ae" style="color:#d0a35a;text-decoration:underline;">info@leadersperformance.ae</a> and we will stop them.
             </td>
           </tr>
         </table>

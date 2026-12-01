@@ -3,6 +3,8 @@ import {
   calculateSourceHash,
   applyDutchStyleRules,
   protectNonTranslatables,
+  restoreNonTranslatables,
+  resolveDutchOverrides,
   enforceCanonicalMetaTitle,
   PROTECTED_TERMS,
   CANONICAL_DUTCH_TITLES,
@@ -286,6 +288,82 @@ Inline code \`x-api-key\` should remain untouched.
     expect(blocks[3]).toMatch(/^>\s+/);
   });
 
+  it('keeps Dutch plurals intact (no "founder-s" or "uitvoeringss")', () => {
+    const plurals = [
+      'De oprichters en Oprichters van stichters.',
+      'Stichters kiezen executies; Executies falen.',
+      'Een oprichtersnetwerk helpt.',
+    ].join('\n');
+
+    const result = applyDutchStyleRules(plurals);
+
+    expect(result).toContain('De founders en Founders van founders.');
+    expect(result).toContain('Founders kiezen uitvoeringen; Uitvoeringen falen.');
+    expect(result).toContain('Een founder-netwerk helpt.');
+    expect(result).not.toMatch(/founder-s\b/i);
+    expect(result).not.toMatch(/uitvoeringss\b/i);
+  });
+
+  it('turns formal "u heeft" into "je hebt", not "je heeft"', () => {
+    expect(applyDutchStyleRules('Wat u heeft gebouwd, werkt niet meer.')).toBe('Wat je hebt gebouwd, werkt niet meer.');
+    expect(applyDutchStyleRules('U heeft een plan nodig.')).toBe('Je hebt een plan nodig.');
+    expect(applyDutchStyleRules('Hoe ziet uw week eruit als u kunt kiezen?')).toBe(
+      'Hoe ziet je week eruit als je kunt kiezen?'
+    );
+  });
+
+  it('only replaces the standalone pronoun "u" (not "U-bocht")', () => {
+    expect(applyDutchStyleRules('De omzet maakt een U-bocht.')).toBe('De omzet maakt een U-bocht.');
+  });
+
+  it('keeps "oude huur" (old rent) and still fixes "oudere huur"', () => {
+    expect(applyDutchStyleRules('De oude huur was lager.')).toBe('De oude huur was lager.');
+    expect(applyDutchStyleRules('Een oudere huur vertrok.')).toBe('Een senior hire vertrok.');
+  });
+
+  it('keeps markdown links on protected terms while stripping stray brackets', () => {
+    const link = 'Lees de [RESET Blueprint®](https://leadersperformance.ae/reset) vandaag.';
+    expect(applyDutchStyleRules(link)).toBe(link);
+    expect(applyDutchStyleRules('Met de [RESET Blueprint®] lukt het.')).toBe('Met de RESET Blueprint® lukt het.');
+
+    // Through the token round trip as well
+    const { protectedText, tokens } = protectNonTranslatables(link);
+    expect(restoreNonTranslatables(protectedText, tokens)).toBe(link);
+  });
+
+  it('never applies style rules to URLs or code, and restores "$&" literally', () => {
+    const text = 'Ga naar https://leadersperformance.ae/u/oprichters als u een vraag hebt, of gebruik `s.replace(x, "$&")`.';
+    const { protectedText, tokens } = protectNonTranslatables(text);
+
+    // The engine returns the text unchanged; only the prose is styled
+    const restored = restoreNonTranslatables(protectedText, tokens);
+
+    expect(restored).toContain('https://leadersperformance.ae/u/oprichters');
+    expect(restored).toContain('`s.replace(x, "$&")`');
+    expect(restored).toContain('als je een vraag hebt');
+  });
+
+  it('uses stored Dutch overrides only for the English they were written for', () => {
+    const slug = 'the-meeting-ended-nothing-changed';
+    const hash = 'a'.repeat(64);
+
+    // Canonical texts become overrides only when the stored translation carries them for this same English
+    const seeded = resolveDutchOverrides(slug, { title: CANONICAL_DUTCH_TITLES[slug], source_hash: hash }, hash);
+    expect(seeded).toEqual({
+      source_hash: hash,
+      title: CANONICAL_DUTCH_TITLES[slug],
+      meta_title: CANONICAL_DUTCH_META_TITLES[slug],
+      excerpt: CANONICAL_DUTCH_EXCERPTS[slug],
+      meta_description: CANONICAL_DUTCH_META_DESCRIPTIONS[slug],
+    });
+    expect(resolveDutchOverrides(slug, { title: CANONICAL_DUTCH_TITLES[slug], source_hash: 'b'.repeat(64) }, hash)).toBeUndefined();
+    expect(resolveDutchOverrides('new-article', { title: 'x', source_hash: hash }, hash)).toBeUndefined();
+
+    // Stored overrides are returned as they are (translateArticle checks their hash)
+    const stored = { source_hash: 'c'.repeat(64), title: 'Eigen titel' };
+    expect(resolveDutchOverrides(slug, { overrides: stored }, hash)).toBe(stored);
+  });
+
   it('serves unapproved Dutch on staging (NODE_ENV=staging or staging host) while enforcing approved gate on production', () => {
     const savedEnv = {
       NODE_ENV: process.env.NODE_ENV,
@@ -334,3 +412,4 @@ Inline code \`x-api-key\` should remain untouched.
     }
   });
 });
+

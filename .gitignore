@@ -11,3 +11,6 @@ private/*.key
 .vercel
 uploads/
 uploads
+
+# Local Argos Translate models (scripts/argos_server.py)
+.argos_data/

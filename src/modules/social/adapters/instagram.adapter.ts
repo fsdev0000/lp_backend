@@ -1,8 +1,6 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import crypto from 'crypto';
 import { safeEncryptToken, safeDecryptToken } from '../../automation/crypto/tokenCrypto';
-
-const prisma = new PrismaClient();
 
 export interface InstagramTokenResponse {
   access_token: string;
@@ -238,7 +236,9 @@ export class InstagramAdapter {
         }
       }
     } catch (e: any) {
-      console.warn('[InstagramAdapter] DB getActiveConnection notice:', e?.message);
+      // Report DB (and token decrypt) errors: falling back to the env token would ignore a DISCONNECTED row.
+      console.warn('[InstagramAdapter] DB getActiveConnection error:', e?.message);
+      throw e;
     }
 
     // Check in-memory store
@@ -257,6 +257,9 @@ export class InstagramAdapter {
 
     // Fall back to preconfigured Environment System User token ONLY if not explicitly disconnected
     if (this.envAccessToken) {
+      // Real scopes and expiry from Meta's debug_token; expires_at 0 (no date) is a never-expiring system-user token.
+      const inspected = await this.inspectToken(this.envAccessToken);
+      const tokenType = !inspected.isValid ? 'UNKNOWN' : inspected.expiresAt ? 'USER_TOKEN' : 'SYSTEM_USER';
       const systemConnection = {
         platform: 'INSTAGRAM',
         accountName: 'Lionel Eersteling | Founder Performance',
@@ -265,29 +268,20 @@ export class InstagramAdapter {
         profilePictureUrl: null,
         accessToken: this.envAccessToken,
         refreshToken: null,
-        tokenExpiresAt: null, // System user tokens do not expire
-        scopes: [
-          'instagram_basic',
-          'instagram_manage_insights',
-          'pages_show_list',
-          'pages_read_engagement',
-          'business_management',
-          'instagram_content_publish',
-          'instagram_manage_comments',
-          'instagram_manage_messages',
-          'ads_management',
-        ],
+        tokenExpiresAt: inspected.expiresAt,
+        scopes: inspected.scopes,
         status: 'INITIALIZED',
         lastSyncAt: null, // Item 7.5: Do not fabricate current time as lastSyncAt
         followersCount: null,
         metadata: {
           username: process.env.INSTAGRAM_USERNAME || 'lioneleersteling',
           accountId: this.accountId,
-          tokenType: 'SYSTEM_USER',
+          tokenType,
         },
       };
 
-      InstagramAdapter.memoryConnection = systemConnection;
+      // Keep it only when Meta answered, so a failed check is retried on the next call.
+      if (inspected.isValid) InstagramAdapter.memoryConnection = systemConnection;
       return systemConnection;
     }
 

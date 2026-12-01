@@ -5,7 +5,7 @@
 **Backend Base URL:**  
 - **Staging:** `https://staging.leadersperformance.ae/api/v1`  
 - **Local Dev:** `http://localhost:4000/api/v1`  
-**Authentication Header:** `x-api-key: b8f9c1a2d4e7465b90a3f8c2e1d5b` (or pass `?api_key=b8f9c1a2d4e7465b90a3f8c2e1d5b`)
+**Authentication Header:** `Authorization: Bearer <CRM session token>` (the signed-in user's CRM login). Never put an API key in the browser bundle (`VITE_*`) or in a URL (`?api_key=`): anything in the bundle or the address bar is public, and the backend no longer reads keys from the URL.
 
 ---
 
@@ -33,9 +33,14 @@ Generates the cryptographically signed PKCE session and redirects the user to th
   * `return_to` *(optional)*: The frontend route where TikTok should redirect the user after authorization (e.g., `https://staging.leadersperformance.ae/social-crm/channels`).
 * **Frontend Implementation (Button Click):**
   ```typescript
-  const handleConnectTikTok = () => {
+  const handleConnectTikTok = async () => {
     const returnTo = encodeURIComponent(window.location.href);
-    window.location.href = `${API_BASE_URL}/social/tiktok/auth-url?return_to=${returnTo}&api_key=${API_KEY}`;
+    // Ask for the URL with the user's CRM session (JSON response), then leave the page.
+    const res = await fetch(`${API_BASE_URL}/social/tiktok/auth-url?return_to=${returnTo}`, {
+      headers: { Accept: 'application/json', Authorization: `Bearer ${crmSessionToken}` },
+    });
+    const { url } = await res.json();
+    window.location.href = url;
   };
   ```
 * **Post-Auth URL Query Params:**  
@@ -50,7 +55,7 @@ Returns the active state of the `@lioneleersteling` account.
 
 * **Method:** `GET`
 * **Path:** `/social/tiktok/status`
-* **Headers:** `x-api-key: <API_KEY>`
+* **Headers:** `Authorization: Bearer <CRM session token>`
 * **Success Response (HTTP 200):**
   ```json
   {
@@ -90,7 +95,7 @@ Pulls real-time profile totals and the array of public videos with granular metr
 
 * **Method:** `GET`
 * **Path:** `/social/tiktok/analytics`
-* **Headers:** `x-api-key: <API_KEY>`
+* **Headers:** `Authorization: Bearer <CRM session token>`
 * **Success Response (HTTP 200):**
   ```json
   {
@@ -131,7 +136,7 @@ Revokes credentials and transitions status to `DISCONNECTED`.
 
 * **Method:** `POST`
 * **Path:** `/social/tiktok/disconnect`
-* **Headers:** `x-api-key: <API_KEY>`
+* **Headers:** `Authorization: Bearer <CRM session token>`
 * **Success Response (HTTP 200):**
   ```json
   {
@@ -149,7 +154,7 @@ Transfers an approved video to TikTok as a creator inbox draft or direct post.
 * **Path:** `/social/tiktok/publish`
 * **Headers:**  
   * `Content-Type: application/json`
-  * `x-api-key: <API_KEY>`
+  * `Authorization: Bearer <CRM session token>`
 * **Request Body:**
   ```json
   {
@@ -247,27 +252,30 @@ Save this in `src/services/tiktokService.ts`:
 import { TikTokStatusResponse, TikTokAnalyticsResponse, TikTokPublishPayload } from '../types/tiktok.types';
 
 const API_BASE = import.meta.env.VITE_API_URL || 'https://staging.leadersperformance.ae/api/v1';
-const API_KEY = import.meta.env.VITE_CRM_API_KEY || 'b8f9c1a2d4e7465b90a3f8c2e1d5b';
-
-const defaultHeaders = {
+// The signed-in user's CRM session token (from the CRM login), never an API key in the bundle.
+const authHeaders = (): Record<string, string> => ({
   'Content-Type': 'application/json',
-  'x-api-key': API_KEY,
-};
+  Authorization: `Bearer ${getCrmSessionToken()}`,
+});
 
 export const tiktokService = {
-  getAuthUrl(returnTo?: string): string {
+  async getAuthUrl(returnTo?: string): Promise<string> {
     const target = returnTo || window.location.href;
-    return `${API_BASE}/social/tiktok/auth-url?return_to=${encodeURIComponent(target)}&api_key=${API_KEY}`;
+    const res = await fetch(`${API_BASE}/social/tiktok/auth-url?return_to=${encodeURIComponent(target)}`, {
+      headers: { ...authHeaders(), Accept: 'application/json' },
+    });
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    return (await res.json()).url;
   },
 
   async getStatus(): Promise<TikTokStatusResponse> {
-    const res = await fetch(`${API_BASE}/social/tiktok/status`, { headers: defaultHeaders });
+    const res = await fetch(`${API_BASE}/social/tiktok/status`, { headers: authHeaders() });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
   },
 
   async getAnalytics(): Promise<TikTokAnalyticsResponse> {
-    const res = await fetch(`${API_BASE}/social/tiktok/analytics`, { headers: defaultHeaders });
+    const res = await fetch(`${API_BASE}/social/tiktok/analytics`, { headers: authHeaders() });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     return res.json();
   },
@@ -275,7 +283,7 @@ export const tiktokService = {
   async disconnect(): Promise<{ success: boolean; message: string }> {
     const res = await fetch(`${API_BASE}/social/tiktok/disconnect`, {
       method: 'POST',
-      headers: defaultHeaders,
+      headers: authHeaders(),
     });
     return res.json();
   },
@@ -283,7 +291,7 @@ export const tiktokService = {
   async publish(payload: TikTokPublishPayload) {
     const res = await fetch(`${API_BASE}/social/tiktok/publish`, {
       method: 'POST',
-      headers: defaultHeaders,
+      headers: authHeaders(),
       body: JSON.stringify(payload),
     });
     return res.json();

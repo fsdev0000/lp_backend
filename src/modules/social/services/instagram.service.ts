@@ -1,21 +1,29 @@
 import { InstagramAdapter } from '../adapters/instagram.adapter';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import crypto from 'crypto';
-
-const prisma = new PrismaClient();
 
 export class InstagramService {
   private adapter = new InstagramAdapter();
 
-  // Active CSRF OAuth states with 10-minute TTL
+  // Active CSRF OAuth states with 10-minute TTL (also saved in SystemConfig, so a restart or another instance
+  // between auth-url and callback still finds them)
   private static oauthStates = new Map<string, number>();
+  private static readonly STATE_TTL_MS = 10 * 60 * 1000;
 
   /**
    * Generates OAuth 2.0 authorization URL for Instagram Unified Login
    */
   public getAuthUrl(redirectUri?: string) {
     const state = `ig_state_${Date.now()}_${crypto.randomBytes(12).toString('hex')}`;
-    InstagramService.oauthStates.set(state, Date.now() + 10 * 60 * 1000); // 10m TTL
+    const expiresAt = Date.now() + InstagramService.STATE_TTL_MS;
+    InstagramService.oauthStates.set(state, expiresAt);
+    prisma.systemConfig
+      .upsert({
+        where: { key: state },
+        create: { key: state, value: JSON.stringify({ expiresAt }) },
+        update: { value: JSON.stringify({ expiresAt }) },
+      })
+      .catch((e: any) => console.warn('[InstagramService] Could not save OAuth state:', e?.message));
 
     const { url } = this.adapter.getAuthorizationUrl(redirectUri, state);
 
@@ -39,6 +47,25 @@ export class InstagramService {
   }
 
   /**
+   * Validates a state from memory or the database, single use, and deletes it.
+   */
+  public async consumeState(state?: string): Promise<boolean> {
+    if (!state || !state.startsWith('ig_state_')) return false;
+    let expiresAt = InstagramService.oauthStates.get(state);
+    InstagramService.oauthStates.delete(state);
+    try {
+      const row = await prisma.systemConfig.findUnique({ where: { key: state } });
+      if (row) {
+        await prisma.systemConfig.delete({ where: { key: state } }).catch(() => {});
+        if (!expiresAt) expiresAt = Number(JSON.parse(row.value)?.expiresAt) || undefined;
+      }
+    } catch (e: any) {
+      console.warn('[InstagramService] OAuth state lookup notice:', e?.message);
+    }
+    return Boolean(expiresAt && Date.now() <= expiresAt);
+  }
+
+  /**
    * Handles OAuth callback: exchanges authorization code, verifies account, and persists credentials
    */
   public async handleCallback(code: string, state?: string, redirectUri?: string) {
@@ -47,7 +74,7 @@ export class InstagramService {
     }
 
     // 1. Verify CSRF state token (strictly required to prevent CSRF / connection takeover)
-    if (!state || !this.validateState(state)) {
+    if (!state || !(await this.consumeState(state))) {
       throw new Error('Invalid or expired OAuth state parameter for Instagram');
     }
 
@@ -75,6 +102,7 @@ export class InstagramService {
           action: 'INSTAGRAM_OAUTH_CONNECTED',
           entity: `InstagramAccount @${tokenRes.username}`,
           details: `Successfully connected Instagram Professional account @${tokenRes.username} (ID: ${tokenRes.accountId}).`,
+          metadata: { workspace: 'lionel_eersteling' },
         },
       });
     } catch {}
@@ -113,7 +141,7 @@ export class InstagramService {
       const pingRes = await this.adapter.ping();
       const isHealthy = pingRes.status === 'HEALTHY';
       const meta = (conn.metadata as any) || {};
-      const isSystemToken = meta.tokenType === 'SYSTEM_USER' || !conn.tokenExpiresAt;
+      const isSystemToken = meta.tokenType === 'SYSTEM_USER';
       const isExpired = conn.tokenExpiresAt && new Date(conn.tokenExpiresAt).getTime() < Date.now();
 
       let tokenHealth = 'HEALTHY';
@@ -133,24 +161,25 @@ export class InstagramService {
         followersCount: isHealthy ? (pingRes.account?.followersCount ?? conn.followersCount ?? null) : null,
         tokenHealth,
         tokenExpiresAt: isSystemToken ? 'PERMANENT' : conn.tokenExpiresAt,
-        tokenType: isSystemToken ? 'SYSTEM_USER' : 'USER_ACCESS_TOKEN',
+        tokenType: isSystemToken ? 'SYSTEM_USER' : meta.tokenType === 'UNKNOWN' ? 'UNKNOWN' : 'USER_ACCESS_TOKEN',
         lastSyncAt: isHealthy ? (conn.lastSyncAt || new Date()) : null,
         scopes: conn.scopes,
         message: pingRes.message,
       };
     } catch (error: any) {
+      // An error reading the connection is reported as an error, not as "disconnected".
       console.warn('[InstagramService] Failed to check status:', error?.message);
       return {
         connected: false,
-        status: 'DISCONNECTED',
+        status: 'DOWN',
         username: null,
         accountId: null,
         accountType: 'INSTAGRAM_PROFESSIONAL',
         followersCount: null,
-        tokenHealth: 'DISCONNECTED',
+        tokenHealth: 'UNKNOWN',
         tokenExpiresAt: null,
         lastSyncAt: null,
-        message: 'Database temporarily unavailable or disconnected',
+        message: `Could not read the Instagram connection: ${error?.message || 'database error'}`,
       };
     }
   }
@@ -175,6 +204,7 @@ export class InstagramService {
           entity: 'InstagramAccount',
           details: 'Revoked Instagram connection credentials and stopped synchronization.',
           ipAddress: ipAddress || null,
+          metadata: { workspace: 'lionel_eersteling' },
         },
       });
     } catch {}

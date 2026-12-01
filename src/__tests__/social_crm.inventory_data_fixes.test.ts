@@ -11,6 +11,7 @@ import {
   validateGeminiDraftOutput,
 } from '../modules/automation/review/geminiDraft.service';
 import { generateCrmSessionToken } from '../utils/sessionToken';
+import { automationPrisma } from '../modules/automation/state/transition';
 
 jest.setTimeout(30000);
 
@@ -37,30 +38,82 @@ describe('Section C: Inventory & Data Fixes (Tasks 7, 8, 9, 10)', () => {
   });
 
   describe('Task 7: Two-Tier Inventory Model', () => {
+    // Real counts only (B138): the database and the Drive scan are stubbed here, so nothing is invented or read live
+    const rawLinkedInAssets = Array.from({ length: 5 }, (_, i) => ({
+      name: `poster-${i + 1}.png`,
+      stream: 'STREAM_C_LinkedIn',
+      folderPath: `Raw_Inventory/STREAM_C_LinkedIn`,
+      mimeType: 'image/png',
+    }));
+
+    afterEach(() => {
+      jest.restoreAllMocks();
+    });
+
     it('calculates available_stock = raw_unscheduled + date_scheduled', async () => {
+      jest
+        .spyOn(automationPrisma.post, 'findMany')
+        // posts scheduled in the next 30 days
+        .mockResolvedValueOnce([{ platform: 'LINKEDIN' }, { platform: 'LINKEDIN' }, { platform: 'YOUTUBE' }] as any)
+        // posts published over the last 4 weeks (burn rate 2 per week)
+        .mockResolvedValueOnce(Array.from({ length: 8 }, () => ({ platform: 'LINKEDIN' })) as any);
+      jest.spyOn(inventoryService as any, 'scanRawInventoryCached').mockResolvedValue(rawLinkedInAssets);
+
       const result = await inventoryService.getTwoTierInventory();
 
-      expect(result).toBeDefined();
-      expect(result.summary).toBeDefined();
-      expect(result.summary.rawUnscheduledCount).toBeGreaterThanOrEqual(27);
-      expect(result.summary.totalAvailableStock).toBe(
-        result.summary.rawUnscheduledCount + result.summary.dateScheduledCount
-      );
-      expect(result.summary.daysOfCoverage).toBeGreaterThan(14);
+      expect(result.summary.dateScheduledCount).toBe(3);
+      expect(result.summary.rawUnscheduledCount).toBe(5);
+      expect(result.summary.totalAvailableStock).toBe(8);
+      expect(result.summary.burnRatePerWeek).toBe(2);
+      expect(result.summary.daysOfCoverage).toBe(28);
       expect(result.summary.status).toBe('HEALTHY');
       expect(Array.isArray(result.byStream)).toBe(true);
       expect(result.byStream.length).toBe(4);
+      const linkedin = result.byStream.find((s) => s.platform === 'LINKEDIN');
+      expect(linkedin).toMatchObject({ dateScheduled: 2, rawUnscheduled: 5, totalAvailable: 7, burnRatePerWeek: 2 });
+      expect(result.rawAssets).toHaveLength(5);
+    });
+
+    it('returns null counts (no invented assets or stand-in numbers) when the database and Drive cannot be read', async () => {
+      jest.spyOn(automationPrisma.post, 'findMany').mockRejectedValue(new Error('database unreachable'));
+      jest.spyOn(inventoryService as any, 'scanRawInventoryCached').mockResolvedValue(null);
+
+      const result = await inventoryService.getTwoTierInventory();
+
+      expect(result.summary).toEqual({
+        totalAvailableStock: null,
+        dateScheduledCount: null,
+        rawUnscheduledCount: null,
+        burnRatePerWeek: null,
+        daysOfCoverage: null,
+        status: null,
+      });
+      expect(result.byStream).toHaveLength(4);
+      for (const stream of result.byStream) {
+        expect(stream.totalAvailable).toBeNull();
+        expect(stream.status).toBeNull();
+      }
+      expect(result.rawAssets).toEqual([]);
     });
 
     it('GET /api/v1/crm/inventory returns two-tier stock and coverage', async () => {
+      jest
+        .spyOn(automationPrisma.post, 'findMany')
+        .mockResolvedValueOnce([{ platform: 'LINKEDIN' }] as any)
+        .mockResolvedValueOnce([] as any);
+      jest.spyOn(inventoryService as any, 'scanRawInventoryCached').mockResolvedValue(rawLinkedInAssets);
+
       const res = await request(app)
         .get('/api/v1/crm/inventory')
         .set('Authorization', `Bearer ${adminToken}`);
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
-      expect(res.body.data.summary.totalAvailableStock).toBeGreaterThanOrEqual(27);
-      expect(res.body.data.summary.rawUnscheduledCount).toBeGreaterThanOrEqual(27);
+      expect(res.body.data.summary.totalAvailableStock).toBe(6);
+      expect(res.body.data.summary.rawUnscheduledCount).toBe(5);
+      // Nothing published in the last 4 weeks: no burn rate, so no coverage figure
+      expect(res.body.data.summary.burnRatePerWeek).toBe(0);
+      expect(res.body.data.summary.daysOfCoverage).toBeNull();
       expect(Array.isArray(res.body.data.rawAssets)).toBe(true);
     });
   });
@@ -68,7 +121,8 @@ describe('Section C: Inventory & Data Fixes (Tasks 7, 8, 9, 10)', () => {
   describe('Task 8: LinkedIn Business vs Personal Profile Stats', () => {
     it('GET /api/v1/analytics/social/linkedin returns company and personal stats', async () => {
       const res = await request(app)
-        .get('/api/v1/analytics/social/linkedin?accountType=all');
+        .get('/api/v1/analytics/social/linkedin?accountType=all')
+        .set('Authorization', `Bearer ${adminToken}`);
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
@@ -80,7 +134,8 @@ describe('Section C: Inventory & Data Fixes (Tasks 7, 8, 9, 10)', () => {
 
     it('GET /api/v1/analytics/social/linkedin?accountType=personal returns personal stats only', async () => {
       const res = await request(app)
-        .get('/api/v1/analytics/social/linkedin?accountType=personal');
+        .get('/api/v1/analytics/social/linkedin?accountType=personal')
+        .set('Authorization', `Bearer ${adminToken}`);
 
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);

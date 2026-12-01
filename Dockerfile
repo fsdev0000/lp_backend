@@ -12,8 +12,8 @@ RUN apk add --no-cache openssl
 COPY package*.json ./
 COPY prisma ./prisma/
 
-# Install all dependencies
-RUN --mount=type=cache,target=/root/.npm npm install
+# Install all dependencies exactly as locked
+RUN --mount=type=cache,target=/root/.npm npm ci
 
 # Copy application source
 COPY tsconfig.json ./
@@ -45,8 +45,8 @@ ENV PORT=4000
 COPY package*.json ./
 COPY prisma ./prisma/
 
-# Install production dependencies only
-RUN --mount=type=cache,target=/root/.npm npm install --omit=dev
+# Install production dependencies only, exactly as locked
+RUN --mount=type=cache,target=/root/.npm npm ci --omit=dev
 
 # Copy generated Prisma Client from builder stage
 COPY --from=builder /app/node_modules/.prisma ./node_modules/.prisma
@@ -55,8 +55,11 @@ COPY --from=builder /app/node_modules/@prisma ./node_modules/@prisma
 # Copy compiled application, templates, and public assets
 COPY --from=builder /app/dist ./dist
 COPY --from=builder /app/templates ./templates
-RUN mkdir -p /app/private
 COPY --from=builder /app/public ./public
+
+# Run as the image's unprivileged "node" user; it may write only where the app saves files
+RUN mkdir -p /app/private /app/uploads && chown -R node:node /app/private /app/uploads
+USER node
 
 # Expose application port
 EXPOSE 4000
@@ -67,4 +70,5 @@ EXPOSE 4000
 # HEALTHCHECK --interval=30s --timeout=5s --start-period=20s --retries=3 \
 #   CMD wget --no-verbose --tries=1 --spider http://localhost:4000/health || exit 1
 
-CMD ["npm", "start"]
+# node directly (not npm), so SIGTERM reaches the server and it can shut down gracefully
+CMD ["node", "dist/server.js"]

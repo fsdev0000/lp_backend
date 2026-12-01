@@ -1,16 +1,9 @@
-import { Router } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
 import { AnalyticsController } from './controllers/analytics.controller';
-import { requireCrmAuth, requireWorkspaceAuth, requireStreamAuth } from '../../middleware/crmRoleAuth';
+import { requireCrmAuth, requireWorkspaceAuth, requireStreamAuth, requireCrmRoles } from '../../middleware/crmRoleAuth';
 
 export const analyticsRoutes = Router();
 const controller = new AnalyticsController();
-
-/**
- * @route POST /api/v1/analytics/clarity/webhook
- * @desc Ingest Clarity session events, calculate UX friction, link leads, and trigger anomaly alerts
- * @access Public Webhook
- */
-analyticsRoutes.post('/clarity/webhook', controller.ingestClarityWebhook);
 
 /**
  * @route GET /api/v1/analytics/realtime/stream
@@ -23,7 +16,28 @@ analyticsRoutes.get('/realtime/stream', requireStreamAuth, controller.streamReal
  * Issue 4.1: Apply CRM authentication and workspace authorization across all protected analytics routes
  */
 analyticsRoutes.use(requireCrmAuth);
+// Whether the request names a brand, noted before requireWorkspaceAuth fills in its default (the social endpoints
+// then hold it to the account's own brand).
+analyticsRoutes.use((req: Request, res: Response, next: NextFunction) => {
+  res.locals.brandRequested = Boolean(
+    req.query.workspace ||
+      req.headers['x-workspace-id'] ||
+      req.query.domain ||
+      req.query.website ||
+      req.body?.workspace ||
+      req.body?.domain ||
+      req.body?.website
+  );
+  next();
+});
 analyticsRoutes.use(requireWorkspaceAuth);
+
+/**
+ * @route POST /api/v1/analytics/clarity/webhook
+ * @desc Ingest Clarity session events, calculate UX friction, and trigger anomaly alerts
+ * @access Protected (CRM session); it writes telemetry rows, so it is no longer public
+ */
+analyticsRoutes.post('/clarity/webhook', controller.ingestClarityWebhook);
 
 /**
  * @route GET /api/v1/analytics/overview
@@ -81,7 +95,7 @@ analyticsRoutes.get('/ai-referrals', controller.getAiReferrals);
 analyticsRoutes.get('/clarity/sessions', controller.getClaritySessions);
 analyticsRoutes.get('/clarity/recordings', controller.getClarityRecordings);
 analyticsRoutes.get('/clarity/analytics', controller.getClarityAnalytics);
-analyticsRoutes.post('/clarity/refresh', controller.refreshClarityAnalytics);
+analyticsRoutes.post('/clarity/refresh', requireCrmRoles('admin'), controller.refreshClarityAnalytics);
 analyticsRoutes.get('/clarity/status', controller.getClarityStatus);
 
 /**
@@ -140,9 +154,10 @@ analyticsRoutes.get('/reports/export', controller.exportReport);
 /**
  * @route POST /api/v1/analytics/reports/dispatch
  * @desc Triggers weekly or monthly executive analytics email dispatch with PDF and CSV attachments
+ * @access Admin and Super Admin, at most once an hour
  */
-analyticsRoutes.post('/reports/dispatch', controller.dispatchReport);
-analyticsRoutes.post('/reports/trigger', controller.dispatchReport);
+analyticsRoutes.post('/reports/dispatch', requireCrmRoles('admin'), controller.dispatchReport);
+analyticsRoutes.post('/reports/trigger', requireCrmRoles('admin'), controller.dispatchReport);
 
 
 

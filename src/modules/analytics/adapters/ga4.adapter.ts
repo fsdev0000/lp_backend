@@ -1,10 +1,9 @@
 import { BetaAnalyticsDataClient } from '@google-analytics/data';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import crypto from 'crypto';
 import {
   IGa4Adapter,
   TrafficMetricRow,
-  CampaignYieldRow,
   ReportsSnapshotData,
   PageScreenRow,
   DimensionMetricRow,
@@ -24,14 +23,11 @@ import {
   dubaiDateToStartOfDayUtc,
   dubaiDateToEndOfDayUtc,
   formatDubaiDateString,
-  getDubaiTodayString,
 } from '../utils/dateRange';
-import { inquiryVisitWhere, isLeDomain, isTestLeadEmail, scanWhere, siteVisitWhere, TEST_LEAD_EMAILS } from '../utils/inquiries';
+import { inquiryVisitWhere, isLeDomain, isTestLeadEmail, scanWhere, siteTrackingStartDate } from '../utils/inquiries';
 
 import path from 'path';
 import fs from 'fs';
-
-const prisma = new PrismaClient();
 
 /**
  * Per-call GA4 deadline. 3.5 s (9e08470) is too short for reports the snapshot runs in parallel; 10 s still fails fast
@@ -39,10 +35,30 @@ const prisma = new PrismaClient();
  */
 const GA4_TIMEOUT_MS = Number(process.env.GA4_TIMEOUT_MS) || 10_000;
 
-export class Ga4Adapter implements IGa4Adapter {
+/** How long a GA4 snapshot is reused: the CRM's pages and users share one set of 7 queries (D33). */
+const SNAPSHOT_CACHE_MS = 60_000;
+
+/** Whether the GA4 part of a response has real numbers. 'error' and 'not_configured' have none. */
+export type Ga4ReportStatus = 'healthy' | 'error' | 'not_configured';
+
+/** A campaign row. `clicks` are GA4 sessions ("Visits"): `null` when GA4 has none for the campaign, or failed. */
+export interface CampaignRow {
+  campaign: string;
+  source: string;
+  clicks: number | null;
+  leads: number;
+  convRate: string | null;
+}
+
+/** D33: `thresholded` (GA4 withheld small numbers) and `sampled` (GA4 estimated from a sample) flag less exact numbers. */
+export type Ga4ReportsSnapshot = ReportsSnapshotData & { thresholded?: boolean; sampled?: boolean };
+
+// getTrafficReport and getCampaignYield return a status with their rows (D3, D33), unlike IGa4Adapter's old shapes.
+export class Ga4Adapter implements Omit<IGa4Adapter, 'getTrafficReport' | 'getCampaignYield'> {
   private client: BetaAnalyticsDataClient | null = null;
   private propertyId: string | null = null;
   private static lastPayloadHash: string | null = null;
+  private static snapshotCache = new Map<string, { result: Promise<Ga4ReportsSnapshot>; expiresAt: number }>();
 
   constructor() {
     const creds = validateAnalyticsCredentials().ga4;
@@ -357,7 +373,8 @@ export class Ga4Adapter implements IGa4Adapter {
               { name: 'conversions' },
               { name: 'userEngagementDuration' },
             ],
-          }
+          },
+          { timeout: GA4_TIMEOUT_MS }
         );
         return res;
       });
@@ -462,7 +479,7 @@ export class Ga4Adapter implements IGa4Adapter {
       const leProp = process.env.GA4_LE_PROPERTY_ID || process.env.GA4_PROPERTY_ID_LIONEL_EERSTELING || '563767597';
       return {
         propertyId: leProp || null,
-        hostNameFilter: null,
+        hostNameFilter: 'lioneleersteling.com',
         domain: 'lioneleersteling.com',
         isConfigured: Boolean(leProp),
         isUnsupported: false,
@@ -488,11 +505,15 @@ export class Ga4Adapter implements IGa4Adapter {
     };
   }
 
+  /**
+   * Daily GA4 visitors with the day's inquiries from the database. `status` is the trend's own GA4 status (D3): when
+   * GA4 fails there are no rows, not inquiry days with 0 visitors.
+   */
   public async getTrafficReport(
     startDate = '30daysAgo',
     endDate = 'today',
     domain?: string
-  ): Promise<TrafficMetricRow[]> {
+  ): Promise<{ status: Ga4ReportStatus; rows: TrafficMetricRow[] }> {
     const target = this.resolveGa4Target(domain);
     let resolvedStart = startDate;
     let resolvedEnd = endDate;
@@ -505,11 +526,10 @@ export class Ga4Adapter implements IGa4Adapter {
 
     if (!this.client || !target.propertyId) {
       // Unconfigured or unsupported domain: return empty list, NEVER substitute Clarity or placeholder data
-      return [];
+      return { status: 'not_configured', rows: [] };
     }
 
     const mapByDate = new Map<string, { visitors: number; pageviews: number; leads: number }>();
-    let ga4ReportFailed = false;
 
     try {
       // Item 3.1: Strict production hostname filter (exact match, excluding staging)
@@ -542,16 +562,15 @@ export class Ga4Adapter implements IGa4Adapter {
         mapByDate.set(formattedDate, { visitors, pageviews, leads: 0 });
       });
     } catch (error: any) {
-      ga4ReportFailed = true;
       await LiveErrorBoundary.logUpstreamError('GA4', 'runReport', error);
+      // D3: stop before the inquiries are merged in, or their days would show 0 visitors.
+      return { status: 'error', rows: [] };
     }
 
       // Item 2.11: Daily inquiries from the application database, in Dubai days. Same rules as "New inquiries"
       // (utils/inquiries.ts): different people per day, so a scan and its own form visit count once.
       try {
-        const yesterdayDubai = resolveWindow('7d', 1).endDate;
-        const effectiveDbEnd = resolvedEnd >= yesterdayDubai ? getDubaiTodayString() : resolvedEnd;
-        const createdAt = { gte: dubaiDateToStartOfDayUtc(resolvedStart), lte: dubaiDateToEndOfDayUtc(effectiveDbEnd) };
+        const createdAt = { gte: dubaiDateToStartOfDayUtc(resolvedStart), lte: dubaiDateToEndOfDayUtc(resolvedEnd) };
         const [visits, scans] = await Promise.all([
           prisma.attributionVisit.findMany({
             where: inquiryVisitWhere(target.domain, createdAt),
@@ -568,7 +587,7 @@ export class Ga4Adapter implements IGa4Adapter {
         const peopleByDay = new Map<string, Set<string>>();
         for (const row of [...visits, ...scans]) {
           const email = row.email?.trim().toLowerCase();
-          if (!email) continue;
+          if (!email || isTestLeadEmail(email)) continue;
           const day = formatDubaiDateString(row.createdAt);
           if (!peopleByDay.has(day)) peopleByDay.set(day, new Set());
           peopleByDay.get(day)!.add(email);
@@ -583,42 +602,25 @@ export class Ga4Adapter implements IGa4Adapter {
       }
 
       // Item 2.12: No zeros before the site's GA4 tracking started (LP 25 Sep 2026, LE 11 Nov 2026).
-      const EARLIEST_TRACKING_DATE = isLeDomain(target.domain) ? '2026-11-11' : '2026-09-25';
-      const effectiveStart = resolvedStart < EARLIEST_TRACKING_DATE ? EARLIEST_TRACKING_DATE : resolvedStart;
+      const trackingStart = siteTrackingStartDate(target.domain);
+      const effectiveStart = resolvedStart < trackingStart ? trackingStart : resolvedStart;
 
-      // If upstream GA4 report failed, do not generate fake 0s across the entire window
-      if (ga4ReportFailed && mapByDate.size === 0) {
-        return [];
-      }
-
-      const start = new Date(effectiveStart + 'T00:00:00Z');
+      // D18: every period, "All time" included, has each day up to the window's end, and nothing after it.
+      const fullRows: TrafficMetricRow[] = [];
+      const curr = new Date(effectiveStart + 'T00:00:00Z');
       const end = new Date(resolvedEnd + 'T00:00:00Z');
-      const diffDays = Math.round((end.getTime() - start.getTime()) / (1000 * 60 * 60 * 24)) + 1;
-
-      if (diffDays > 0 && diffDays <= 120) {
-        const fullRows: TrafficMetricRow[] = [];
-        const curr = new Date(start);
-        while (curr <= end) {
-          const iso = curr.toISOString().slice(0, 10);
-          const data = mapByDate.get(iso);
-          fullRows.push({
-            date: iso,
-            visitors: data?.visitors ?? 0,
-            pageviews: data?.pageviews ?? 0,
-            leads: data?.leads ?? 0,
-          });
-          curr.setUTCDate(curr.getUTCDate() + 1);
-        }
-        return fullRows;
+      while (curr <= end) {
+        const iso = curr.toISOString().slice(0, 10);
+        const data = mapByDate.get(iso);
+        fullRows.push({
+          date: iso,
+          visitors: data?.visitors ?? 0,
+          pageviews: data?.pageviews ?? 0,
+          leads: data?.leads ?? 0,
+        });
+        curr.setUTCDate(curr.getUTCDate() + 1);
       }
-
-      return Array.from(mapByDate.entries())
-        .filter(([date]) => date >= EARLIEST_TRACKING_DATE)
-        .sort(([a], [b]) => a.localeCompare(b))
-        .map(([date, metrics]) => ({
-          date,
-          ...metrics,
-        }));
+      return { status: 'healthy', rows: fullRows };
   }
 
   public async getChannelTraffic(
@@ -629,6 +631,8 @@ export class Ga4Adapter implements IGa4Adapter {
     byChannel: Record<string, { activeUsers: number; sessions: number }>;
     totalUsers: number;
     totalSessions: number;
+    /** D33: unless 'healthy', GA4 gave no numbers and the zeros above aren't real. */
+    status: Ga4ReportStatus;
   }> {
     const target = this.resolveGa4Target(domain);
     const result: Record<string, { activeUsers: number; sessions: number }> = {
@@ -641,30 +645,8 @@ export class Ga4Adapter implements IGa4Adapter {
     let totalSessions = 0;
 
     if (!this.client || !target.propertyId) {
-      // Query from database attribution visits for this domain
-      try {
-        const clean = domain ? domain.toLowerCase().trim() : undefined;
-        const visits = await prisma.attributionVisit.findMany({
-          where: {
-            createdAt: { gte: new Date(`${startDate}T00:00:00.000Z`), lte: new Date(`${endDate}T23:59:59.999Z`) },
-            utmSource: { not: null },
-            ...(clean ? { landingPage: { contains: clean, mode: 'insensitive' } } : {}),
-          },
-          select: { utmSource: true },
-        });
-        for (const v of visits) {
-          const src = (v.utmSource || '').toLowerCase();
-          for (const ch of ['youtube', 'linkedin', 'instagram', 'tiktok']) {
-            if (src.includes(ch)) {
-              result[ch].activeUsers += 1;
-              result[ch].sessions += 1;
-              totalUsers += 1;
-              totalSessions += 1;
-            }
-          }
-        }
-      } catch {}
-      return { byChannel: result, totalUsers, totalSessions };
+      // D33: attribution rows aren't GA4 users, so they don't stand in for them.
+      return { byChannel: result, totalUsers, totalSessions, status: 'not_configured' };
     }
 
     try {
@@ -703,14 +685,21 @@ export class Ga4Adapter implements IGa4Adapter {
         }
       }
 
-      return { byChannel: result, totalUsers, totalSessions };
+      return { byChannel: result, totalUsers, totalSessions, status: 'healthy' };
     } catch (err: any) {
       await LiveErrorBoundary.logUpstreamError('GA4', 'getChannelTraffic', err);
-      return { byChannel: result, totalUsers: 0, totalSessions: 0 };
+      return { byChannel: result, totalUsers: 0, totalSessions: 0, status: 'error' };
     }
   }
 
-  public async getCampaignYield(dateRange: string, domain?: string): Promise<CampaignYieldRow[]> {
+  /**
+   * The campaign table. Inquiries come from the database only, by the rules of "New inquiries" (D13). Visits are GA4
+   * sessions: `null` when GA4 has no row for the campaign, and `status` says when GA4 failed (D2, D33).
+   */
+  public async getCampaignYield(
+    dateRange: string,
+    domain?: string
+  ): Promise<{ status: Ga4ReportStatus; rows: CampaignRow[] }> {
     const target = this.resolveGa4Target(domain);
     const win = resolveWindow(dateRange, 1);
 
@@ -719,9 +708,7 @@ export class Ga4Adapter implements IGa4Adapter {
       {
         campaign: string;
         source: string;
-        clicks: number;
-        ga4Leads: number;
-        dbClicks: number;
+        clicks: number | null;
         dbEmails: Set<string>;
       }
     >();
@@ -729,17 +716,19 @@ export class Ga4Adapter implements IGa4Adapter {
     const makeKey = (campaign: string, source: string) =>
       `${campaign.trim().toLowerCase()}__${(source || 'direct').trim().toLowerCase()}`;
 
+    let status: Ga4ReportStatus = 'not_configured';
+
     if (this.client && target.propertyId) {
       const dimensionFilter = this.buildHostNameFilter(target.domain);
 
       try {
-        // 1. Primary GA4 campaign sessions + Key Events (conversions)
+        // 1. GA4 campaign sessions
         const [res] = await this.client.runReport(
           {
             property: `properties/${target.propertyId}`,
             dateRanges: [{ startDate: win.startDate, endDate: win.endDate }],
             dimensions: [{ name: 'sessionCampaignName' }, { name: 'sessionSource' }],
-            metrics: [{ name: 'sessions' }, { name: 'activeUsers' }, { name: 'conversions' }],
+            metrics: [{ name: 'sessions' }, { name: 'activeUsers' }],
             dimensionFilter,
             orderBys: [{ metric: { metricName: 'sessions' }, desc: true }], // Item 8.2: Sort by sessions
             limit: 100, // Item 8.2: Retrieve up to 100 rows
@@ -752,87 +741,23 @@ export class Ga4Adapter implements IGa4Adapter {
           const source = row.dimensionValues?.[1]?.value || 'direct';
           if (campaign && campaign !== '(not set)' && campaign !== '(direct)') {
             const sessions = parseInt(row.metricValues?.[0]?.value || '0', 10);
-            const conversions = parseInt(row.metricValues?.[2]?.value || '0', 10);
             const key = makeKey(campaign, source);
             campaignMap.set(key, {
               campaign,
               source,
               clicks: isNaN(sessions) ? 0 : sessions,
-              ga4Leads: isNaN(conversions) ? 0 : conversions,
-              dbClicks: 0,
               dbEmails: new Set<string>(),
             });
           }
         }
-      } catch {
-        // Proceed to inquiry event & DB merge
-      }
-
-      try {
-        // 2. GA4 inquiry events (generate_lead, contact_form_submit, pressure_scan_complete, qualify_lead)
-        const inquiryEventFilter = {
-          andGroup: {
-            expressions: [
-              dimensionFilter,
-              {
-                filter: {
-                  fieldName: 'eventName',
-                  inListFilter: {
-                    values: [
-                      'generate_lead',
-                      'contact_form_submit',
-                      'pressure_scan_complete',
-                      'qualify_lead',
-                    ],
-                    caseSensitive: false,
-                  },
-                },
-              },
-            ],
-          },
-        };
-
-        const [leadRes] = await this.client.runReport(
-          {
-            property: `properties/${target.propertyId}`,
-            dateRanges: [{ startDate: win.startDate, endDate: win.endDate }],
-            dimensions: [{ name: 'sessionCampaignName' }, { name: 'sessionSource' }],
-            metrics: [{ name: 'activeUsers' }, { name: 'eventCount' }],
-            dimensionFilter: inquiryEventFilter,
-            limit: 100,
-          },
-          { timeout: GA4_TIMEOUT_MS }
-        );
-
-        for (const row of leadRes.rows || []) {
-          const campaign = row.dimensionValues?.[0]?.value || '';
-          const source = row.dimensionValues?.[1]?.value || 'direct';
-          if (campaign && campaign !== '(not set)' && campaign !== '(direct)') {
-            const leadUsers = parseInt(row.metricValues?.[0]?.value || '0', 10);
-            const leadEvents = parseInt(row.metricValues?.[1]?.value || '0', 10);
-            const count = !isNaN(leadUsers) && leadUsers > 0 ? leadUsers : isNaN(leadEvents) ? 0 : leadEvents;
-            const key = makeKey(campaign, source);
-            const existing = campaignMap.get(key);
-            if (existing) {
-              existing.ga4Leads = Math.max(existing.ga4Leads, count);
-            } else if (count > 0) {
-              campaignMap.set(key, {
-                campaign,
-                source,
-                clicks: count,
-                ga4Leads: count,
-                dbClicks: 0,
-                dbEmails: new Set<string>(),
-              });
-            }
-          }
-        }
-      } catch {
-        // Non-blocking if event query fails
+        status = 'healthy';
+      } catch (err: any) {
+        status = 'error';
+        await LiveErrorBoundary.logUpstreamError('GA4', 'getCampaignYield', err);
       }
     }
 
-    // 3. Merge real UTM campaign inquiries from application database for the same window (up to yesterday)
+    // 2. Inquiries per UTM campaign from the application database for the same window (up to yesterday)
     // Item 2.1: Visits are taken strictly from GA4 sessions. AttributionVisit is used only for inquiries (rows with an email).
     try {
       const start = dubaiDateToStartOfDayUtc(win.startDate);
@@ -840,21 +765,7 @@ export class Ga4Adapter implements IGa4Adapter {
 
       const visits = await prisma.attributionVisit.findMany({
         where: {
-          AND: [
-            { utmCampaign: { not: null } },
-            { email: { not: null, notIn: TEST_LEAD_EMAILS } },
-            {
-              NOT: [
-                { email: { endsWith: '@example.com' } },
-                { email: { endsWith: '@test.com' } },
-                { email: { endsWith: '@enterprise.ae' } },
-                { email: { contains: 'alexander.vance' } },
-                { leadName: { contains: 'Alexander Vance', mode: 'insensitive' } },
-              ],
-            },
-            { createdAt: { gte: start, lte: end } },
-            siteVisitWhere(target.domain),
-          ],
+          AND: [inquiryVisitWhere(target.domain, { gte: start, lte: end }), { utmCampaign: { not: null } }],
         },
         select: {
           utmCampaign: true,
@@ -872,9 +783,7 @@ export class Ga4Adapter implements IGa4Adapter {
         const existing = campaignMap.get(key) || {
           campaign,
           source,
-          clicks: 0,
-          ga4Leads: 0,
-          dbClicks: 0,
+          clicks: null,
           dbEmails: new Set<string>(),
         };
 
@@ -888,27 +797,21 @@ export class Ga4Adapter implements IGa4Adapter {
       // Non-blocking if database query fails
     }
 
-    if (campaignMap.size === 0) {
-      return [];
-    }
-
-    return Array.from(campaignMap.values())
+    const rows = Array.from(campaignMap.values())
       .map((c) => {
-        const leads = Math.max(c.ga4Leads, c.dbEmails.size);
-        // Visits come strictly from GA4 sessions (do not artificially inflate to match inquiries)
-        const clicks = c.clicks;
-        const convRate = clicks > 0 ? `${((leads / clicks) * 100).toFixed(1)}%` : '0.0%';
+        const leads = c.dbEmails.size;
         return {
           campaign: c.campaign,
           source: c.source,
-          impressions: clicks,
-          clicks,
+          clicks: c.clicks,
           leads,
-          convRate,
+          convRate: c.clicks ? `${((leads / c.clicks) * 100).toFixed(1)}%` : null,
         };
       })
-      .filter((c) => c.clicks > 0 || c.leads > 0)
-      .sort((a, b) => b.clicks - a.clicks || b.leads - a.leads);
+      .filter((c) => (c.clicks ?? 0) > 0 || c.leads > 0)
+      .sort((a, b) => (b.clicks ?? -1) - (a.clicks ?? -1) || b.leads - a.leads);
+
+    return { status, rows };
   }
 
   public async ping(): Promise<{ status: 'HEALTHY' | 'DEGRADED' | 'DOWN'; latencyMs: number }> {
@@ -922,7 +825,8 @@ export class Ga4Adapter implements IGa4Adapter {
           property: `properties/${this.propertyId}`,
           metrics: [{ name: 'activeUsers' }],
           limit: 1,
-        }
+        },
+        { timeout: GA4_TIMEOUT_MS }
       );
       return { status: 'HEALTHY', latencyMs: Date.now() - start };
     } catch {
@@ -936,7 +840,7 @@ export class Ga4Adapter implements IGa4Adapter {
     limit = 10,
     domain?: string,
     range?: string
-  ): Promise<ReportsSnapshotData> {
+  ): Promise<Ga4ReportsSnapshot> {
     const target = this.resolveGa4Target(domain);
     let resolvedStart = startDate;
     let resolvedEnd = endDate;
@@ -977,6 +881,33 @@ export class Ga4Adapter implements IGa4Adapter {
       };
     }
 
+    // D33: one set of queries per site, period and limit for a minute, shared by requests that arrive meanwhile.
+    const now = Date.now();
+    for (const [key, entry] of Ga4Adapter.snapshotCache) {
+      if (entry.expiresAt <= now) Ga4Adapter.snapshotCache.delete(key);
+    }
+    const cacheKey = `${target.propertyId}|${target.domain}|${resolvedStart}|${resolvedEnd}|${limit}`;
+    const cached = Ga4Adapter.snapshotCache.get(cacheKey);
+    if (cached) return cached.result;
+
+    const result = this.fetchReportsSnapshot(target, resolvedStart, resolvedEnd, limit);
+    Ga4Adapter.snapshotCache.set(cacheKey, { result, expiresAt: now + SNAPSHOT_CACHE_MS });
+    // Only an answer from GA4 is kept: after a failure the next request asks again.
+    result.then(
+      (snapshot) => {
+        if (snapshot.status !== 'healthy') Ga4Adapter.snapshotCache.delete(cacheKey);
+      },
+      () => Ga4Adapter.snapshotCache.delete(cacheKey)
+    );
+    return result;
+  }
+
+  private async fetchReportsSnapshot(
+    target: ReturnType<Ga4Adapter['resolveGa4Target']>,
+    resolvedStart: string,
+    resolvedEnd: string,
+    limit: number
+  ): Promise<Ga4ReportsSnapshot> {
     const dimensionFilter = this.buildHostNameFilter(target.domain);
 
     try {
@@ -1151,8 +1082,14 @@ export class Ga4Adapter implements IGa4Adapter {
         })
         .sort((a, b) => b.activeUsers - a.activeUsers);
 
+      const metadatas = [summaryRes, pagesRes, usersSourceRes, sessionsSourceRes, countriesRes, citiesRes, countryCityRes].map(
+        (r) => r[0].metadata
+      );
+
       return {
         status: 'healthy',
+        thresholded: metadatas.some((m) => Boolean(m?.subjectToThresholding)),
+        sampled: metadatas.some((m) => (m?.samplingMetadatas?.length ?? 0) > 0),
         domain: target.domain,
         summary: {
           activeUsers,
@@ -1239,9 +1176,11 @@ export class Ga4Adapter implements IGa4Adapter {
       };
     }
 
-    // Anchored regex: ensures you.com, x.ai, meta.ai do not match unintended subwords like foryou.com
+    // Anchored regex: ensures you.com, x.ai, meta.ai do not match unintended subwords like foryou.com. The bare names
+    // match sources tagged without a domain (utm_source=chatgpt, perplexity…), and only as the whole source.
     const aiRegex =
-      '(^|.*\\.)(chatgpt\\.com|chat\\.openai\\.com|gemini\\.google\\.com|bard\\.google\\.com|perplexity\\.ai|claude\\.ai|copilot\\.microsoft\\.com|copilot\\.cloud\\.microsoft|edgeservices\\.bing\\.com|deepseek\\.com|meta\\.ai|grok\\.com|x\\.ai|chat\\.mistral\\.ai|you\\.com|poe\\.com|phind\\.com)($|[\\/:].*)';
+      '(^|.*\\.)(chatgpt\\.com|chat\\.openai\\.com|gemini\\.google\\.com|bard\\.google\\.com|perplexity\\.ai|claude\\.ai|copilot\\.microsoft\\.com|copilot\\.cloud\\.microsoft|edgeservices\\.bing\\.com|deepseek\\.com|meta\\.ai|grok\\.com|x\\.ai|chat\\.mistral\\.ai|you\\.com|poe\\.com|phind\\.com)($|[\\/:].*)' +
+      '|(chatgpt|openai|perplexity|claude|gemini|copilot|deepseek|grok|mistral|phind)';
 
     const aiExpression = {
       orGroup: {

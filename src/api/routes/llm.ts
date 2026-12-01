@@ -81,12 +81,32 @@ export function isGenuineUserSpeech(
 // ELEVENLABS VOICE WEBSOCKET ORCHESTRATOR — RIGID STATE MACHINE & TURN LOCKING
 // ============================================================================
 
+// Voice socket limits: message size (ws defaults to 100 MiB), idle time and concurrent connections.
+const VOICE_MAX_PAYLOAD_BYTES = 64 * 1024;
+const VOICE_IDLE_TIMEOUT_MS = 2 * 60 * 1000;
+const VOICE_MAX_CONNECTIONS = 50;
+
 export function setupLlmWebSocket(wss: WebSocketServer) {
+  // Applies to every connection this server accepts after setup.
+  wss.options.maxPayload = VOICE_MAX_PAYLOAD_BYTES;
+
   wss.on('connection', (ws: WebSocket) => {
+    if (wss.clients.size > VOICE_MAX_CONNECTIONS) {
+      ws.close(1013, 'Too many voice sessions');
+      return;
+    }
     console.log('[VOICE] WebSocket connected');
     let sessionId = 'default-session';
 
+    let idleTimer: NodeJS.Timeout | null = null;
+    const resetIdleTimer = () => {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => ws.close(1000, 'Idle timeout'), VOICE_IDLE_TIMEOUT_MS);
+    };
+    resetIdleTimer();
+
     ws.on('message', async (message: Buffer) => {
+      resetIdleTimer();
       try {
         const data = JSON.parse(message.toString());
         
@@ -101,8 +121,11 @@ export function setupLlmWebSocket(wss: WebSocketServer) {
                    || payload?.dynamic_variables?.sessionId
                    || payload?.custom_llm_args?.sessionId;
 
-          if (!sessionId || sessionId === 'default-session') {
-            console.error(`[VOICE FATAL] No valid sessionId in initiation payload:`, payload);
+          // Only a short id (a scan or transcript id) may become an in-memory session key.
+          if (typeof sessionId !== 'string' || !/^[A-Za-z0-9-]{1,100}$/.test(sessionId) || sessionId === 'default-session') {
+            sessionId = 'default-session';
+            // The payload carries the founder's name and company: not logged.
+            console.error('[VOICE FATAL] No valid sessionId in initiation payload');
             ws.close(1008, "Valid sessionId is required");
             return;
           }
@@ -138,7 +161,7 @@ export function setupLlmWebSocket(wss: WebSocketServer) {
           const voiceState = runtimeManager.getOrCreateVoiceState(sessionId);
 
           console.log(`[VOICE] Event: ${data.type}`);
-          console.log(`[VOICE] User transcript received: "${userText}"`);
+          console.log(`[VOICE] User transcript received (${userText.length} chars)`);
           if (confidence !== undefined) console.log(`[VOICE] Confidence: ${confidence}`);
           console.log(`[VOICE] Timestamp: ${new Date().toISOString()}`);
           console.log(`[VOICE] Current Turn State: ${voiceState.turnState}`);
@@ -154,7 +177,7 @@ export function setupLlmWebSocket(wss: WebSocketServer) {
           // ── VOICE SILENCE ENFORCEMENT (Calendar Open) ──
           const session = runtimeManager.getSession(sessionId);
           if (session?.memoryFlags.calendarOpened) {
-            console.log(`[VOICE GUARD] Calendar is open. Daisy must remain silent. Dropping transcript: "${userText}"`);
+            console.log('[VOICE GUARD] Calendar is open. Daisy must remain silent. Dropping transcript.');
             return;
           }
 
@@ -177,7 +200,7 @@ export function setupLlmWebSocket(wss: WebSocketServer) {
 
           // ── GENUINE SPEECH ACCEPTED: Step 1: USER_SPEAKING -> Step 2: PROCESSING ──
           runtimeManager.recordUserSpeech(sessionId); // Transitions to USER_SPEAKING, waitingForUser = false
-          console.log(`[VOICE STATE] Transition -> USER_SPEAKING (genuine input accepted: "${userText}")`);
+          console.log('[VOICE STATE] Transition -> USER_SPEAKING (genuine input accepted)');
           
           runtimeManager.setTurnState(sessionId, 'PROCESSING');
           voiceState.isGeneratingResponse = true;
@@ -247,7 +270,8 @@ export function setupLlmWebSocket(wss: WebSocketServer) {
           console.log(`[VOICE] Unhandled event type (${data.type}) received; ignoring in ${currentState} state.`);
         }
       } catch (err) {
-        console.error('[VOICE] WebSocket error:', err);
+        // A JSON parse error quotes the message text: log only its kind.
+        console.error('[VOICE] WebSocket error:', err instanceof SyntaxError ? 'invalid JSON message' : err);
         const voiceState = runtimeManager.getVoiceState(sessionId);
         if (voiceState) {
           runtimeManager.markAssistantFinishedSpeaking(sessionId);
@@ -256,6 +280,7 @@ export function setupLlmWebSocket(wss: WebSocketServer) {
     });
 
     ws.on('close', () => {
+      if (idleTimer) clearTimeout(idleTimer);
       console.log(`[VOICE] WebSocket disconnected: ${sessionId}`);
       console.log(`[VOICE] Session ended`);
     });

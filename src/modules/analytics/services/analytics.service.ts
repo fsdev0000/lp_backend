@@ -1,4 +1,4 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import { Ga4Adapter } from '../adapters/ga4.adapter';
 import { GscAdapter } from '../adapters/gsc.adapter';
 import { ClarityAdapter } from '../adapters/clarity.adapter';
@@ -16,9 +16,18 @@ import {
   InstagramPostDetailRow,
 } from '../adapters/interfaces';
 import { validateAnalyticsCredentials } from '../adapters/credentialValidator';
-import { resolveWindow, calcGrowth, calcTrend } from '../utils/dateRange';
+import { resolveWindow, calcGrowth, calcTrend, formatDubaiDateString } from '../utils/dateRange';
+import { siteTrackingStartDate } from '../utils/inquiries';
+import { getCalendarInfo } from '../../../services/ghl';
 
-const prisma = new PrismaClient();
+const GHL_PING_TIMEOUT_MS = 10_000;
+
+/** B85: drops expired entries, so caches keyed by request values don't keep growing. */
+function dropExpired<T>(cache: Record<string, T>, isExpired: (entry: T) => boolean): void {
+  for (const key of Object.keys(cache)) {
+    if (isExpired(cache[key])) delete cache[key];
+  }
+}
 
 export class AnalyticsService {
   private ga4 = new Ga4Adapter();
@@ -38,23 +47,24 @@ export class AnalyticsService {
   }
 
   public async getOverview(range = '30d', domain = 'leadersperformance.ae') {
-    const cacheKey = `${domain}_${range}`;
+    const win = resolveWindow(range, 1);
+    // B85: keyed by the resolved range, so `30d`, `30` and `30dd` share one entry.
+    const cacheKey = `${domain}_${win.range}`;
     const cached = AnalyticsService.overviewCache[cacheKey];
     if (cached && cached.expiresAt > Date.now()) {
       return {
         ...cached.data,
         metrics: {
           ...cached.data.metrics,
-          ingestionLatencyMs: 4, // Sub-5ms cached response SLA
+          ingestionLatencyMs: null, // B97: nothing was fetched for this answer
         },
       };
     }
 
     const start = Date.now();
-    const win = resolveWindow(range, 1);
 
     // Current window extraction from adapters
-    const [trafficHistory, topCampaigns, highIntentLeads, pipelineValueUsd, recentLeads, realtime, uniqueUsersCount] =
+    const [traffic, campaigns, highIntentLeads, pipelineValueUsd, recentLeads, realtime, uniqueUsersCount] =
       await Promise.all([
         this.ga4.getTrafficReport(win.startDate, win.endDate, domain),
         this.ga4.getCampaignYield(win.range, domain),
@@ -94,8 +104,12 @@ export class AnalyticsService {
     const ga4Healthy = typeof uniqueUsersCount === 'number';
     const totalAudience = ga4Healthy ? uniqueUsersCount : 0;
 
-    const audienceGrowth = win.range === 'all' || !ga4Healthy ? null : calcGrowth(totalAudience, prevAudience);
-    const leadsGrowth = win.range === 'all' ? null : calcGrowth(highIntentLeads, prevLeads);
+    // D17: no growth against a previous window that starts before the site's tracking did: part of it has no data.
+    const prevTracked = win.prevStartDate !== null && win.prevStartDate >= siteTrackingStartDate(domain);
+
+    const audienceGrowth =
+      win.range === 'all' || !ga4Healthy || !prevTracked ? null : calcGrowth(totalAudience, prevAudience);
+    const leadsGrowth = win.range === 'all' || !prevTracked ? null : calcGrowth(highIntentLeads, prevLeads);
 
     // Item 2.5: Remove artificial 100% cap on conversion rate
     const rawConvRate =
@@ -111,7 +125,7 @@ export class AnalyticsService {
     const prevConvRate = rawPrevConvRate !== null && !isNaN(rawPrevConvRate) ? rawPrevConvRate : null;
 
     const conversionGrowth =
-      win.range === 'all' || !ga4Healthy ? null : calcGrowth(avgConversionRate, prevConvRate);
+      win.range === 'all' || !ga4Healthy || !prevTracked ? null : calcGrowth(avgConversionRate, prevConvRate);
 
     // Item 2.3: Pipeline value in USD
     const pipelineGrowth =
@@ -126,6 +140,10 @@ export class AnalyticsService {
       domain,
       /** 'error': GA4 didn't answer, so visitors, conversion and the trend's visitors are not real numbers. */
       ga4Status: ga4Healthy ? 'healthy' : 'error',
+      /** D3: the trend's own GA4 status. Unless 'healthy', `trafficHistory` is empty. */
+      trafficHistoryStatus: traffic.status,
+      /** D33: GA4 status of the campaigns' visits. Unless 'healthy', every campaign's `clicks` is null. */
+      topCampaignsStatus: campaigns.status,
       metrics: {
         totalAudience,
         audienceGrowth,
@@ -137,16 +155,18 @@ export class AnalyticsService {
         pipelineValueEur: pipelineValueUsd, // Backward compatibility alias
         pipelineGrowth,
         realtimeActiveVisitors: realtime.status === 'error' || realtime.activeUsers === null ? null : realtime.activeUsers,
-        ingestionLatencyMs: Math.max(ingestionLatencyMs, 18),
+        ingestionLatencyMs,
       },
-      trafficHistory,
-      topCampaigns,
+      trafficHistory: traffic.rows,
+      topCampaigns: campaigns.rows,
       recentLeads,
     };
 
+    const now = Date.now();
+    dropExpired(AnalyticsService.overviewCache, (entry) => entry.expiresAt <= now);
     AnalyticsService.overviewCache[cacheKey] = {
       data: result,
-      expiresAt: Date.now() + 15000, // 15s cache TTL
+      expiresAt: now + 15000, // 15s cache TTL
     };
 
     return result;
@@ -168,7 +188,7 @@ export class AnalyticsService {
     let ytFollowers: number | null = null;
     let ytEngagement: number | null = null;
     let ytConnected = false;
-    let ytPostsInRange = 0;
+    let ytPostsInRange: number | null = null;
 
     try {
       const yt = await this.youtube.getChannelAnalytics(false);
@@ -176,18 +196,19 @@ export class AnalyticsService {
       ytEngagement = yt.engagementRate;
       ytConnected = true;
 
-      // Count posts published in range
+      // Count posts published in range. A failed video list leaves the count unknown (null), not 0.
       const [longVideos, shorts] = await Promise.all([
-        this.youtube.getVideos('videos', false).catch(() => []),
-        this.youtube.getVideos('shorts', false).catch(() => []),
+        this.youtube.getVideos('videos', false).catch(() => null),
+        this.youtube.getVideos('shorts', false).catch(() => null),
       ]);
 
-      const allYtVideos = [...longVideos, ...shorts];
-      ytPostsInRange = allYtVideos.filter((v) => {
-        if (!v.publishedAt) return false;
-        const pDate = v.publishedAt.slice(0, 10);
-        return pDate >= win.startDate && pDate <= win.endDate;
-      }).length;
+      if (longVideos && shorts) {
+        ytPostsInRange = [...longVideos, ...shorts].filter((v) => {
+          if (!v.publishedAt) return false;
+          const pDate = formatDubaiDateString(v.publishedAt); // D29: the window is in Dubai days
+          return pDate >= win.startDate && pDate <= win.endDate;
+        }).length;
+      }
     } catch {
       ytConnected = false;
     }
@@ -208,55 +229,46 @@ export class AnalyticsService {
       liConnected = false;
     }
 
-    // 3. Assemble channel rows - trend evaluates clean web traffic change against previous period
-    const ytWebsiteVisitors = ga4Traffic.byChannel.youtube?.activeUsers ?? 0;
+    // 3. Assemble channel rows - trend evaluates clean web traffic change against previous period.
+    // D33: when GA4 gave no numbers, visitors and trend are null instead of 0 and "-100%".
+    const websiteTraffic = (channel: string): { visitors: number | null; trend: string | null } => {
+      if (ga4Traffic.status !== 'healthy') return { visitors: null, trend: null };
+      const visitors = ga4Traffic.byChannel[channel]?.activeUsers ?? 0;
+      const trend =
+        win.range === 'all' || prevGa4Traffic.status !== 'healthy'
+          ? null
+          : calcTrend(visitors, prevGa4Traffic.byChannel?.[channel]?.activeUsers ?? 0);
+      return { visitors, trend };
+    };
+
+    const { visitors: ytWebsiteVisitors, trend: ytTrend } = websiteTraffic('youtube');
     const ytLeads = sovAttribution.youtube?.leads ?? 0;
     const ytPipeline = sovAttribution.youtube?.pipelineValueEur ?? 0;
-    const ytPrevTraffic = prevGa4Traffic.byChannel?.youtube?.activeUsers ?? 0;
-    const ytTrend =
-      win.range === 'all'
-        ? null
-        : calcTrend(ytWebsiteVisitors, ytPrevTraffic);
 
-    const liWebsiteVisitors = ga4Traffic.byChannel.linkedin?.activeUsers ?? 0;
+    const { visitors: liWebsiteVisitors, trend: liTrend } = websiteTraffic('linkedin');
     const liLeads = sovAttribution.linkedin?.leads ?? 0;
     const liPipeline = sovAttribution.linkedin?.pipelineValueEur ?? 0;
-    const liPrevTraffic = prevGa4Traffic.byChannel?.linkedin?.activeUsers ?? 0;
-    const liTrend =
-      win.range === 'all'
-        ? null
-        : calcTrend(liWebsiteVisitors, liPrevTraffic);
 
     let igFollowers: number | null = null;
     let igEngagement: number | null = null;
     let igConnected = false;
-    let igPostsInRange = 0;
+    let igPostsInRange: number | null = null;
 
     try {
       const ig = await this.instagramAnalytics.getAccountAnalytics(range, false);
       igFollowers = ig.followers;
       igEngagement = ig.engagementRate;
       igConnected = ig.connected;
-      igPostsInRange = ig.postsInRange || 0;
+      igPostsInRange = ig.postsInRange ?? null;
     } catch {}
 
-    const igWebsiteVisitors = ga4Traffic.byChannel.instagram?.activeUsers ?? 0;
+    const { visitors: igWebsiteVisitors, trend: igTrend } = websiteTraffic('instagram');
     const igLeads = sovAttribution.instagram?.leads ?? 0;
     const igPipeline = sovAttribution.instagram?.pipelineValueEur ?? 0;
-    const igPrevTraffic = prevGa4Traffic.byChannel?.instagram?.activeUsers ?? 0;
-    const igTrend =
-      win.range === 'all'
-        ? null
-        : calcTrend(igWebsiteVisitors, igPrevTraffic);
 
-    const ttWebsiteVisitors = ga4Traffic.byChannel.tiktok?.activeUsers ?? 0;
+    const { visitors: ttWebsiteVisitors, trend: ttTrend } = websiteTraffic('tiktok');
     const ttLeads = sovAttribution.tiktok?.leads ?? 0;
     const ttPipeline = sovAttribution.tiktok?.pipelineValueEur ?? 0;
-    const ttPrevTraffic = prevGa4Traffic.byChannel?.tiktok?.activeUsers ?? 0;
-    const ttTrend =
-      win.range === 'all'
-        ? null
-        : calcTrend(ttWebsiteVisitors, ttPrevTraffic);
 
     return [
       {
@@ -364,12 +376,35 @@ export class AnalyticsService {
     return await this.clarity.getUxTelemetryMetrics(websiteOrDomain);
   }
 
+  /** D31: a read-only GoHighLevel call (the booking calendar), so its status and latency are measured. */
+  private async pingGhl(): Promise<{ status: 'HEALTHY' | 'DEGRADED' | 'DOWN'; latencyMs: number }> {
+    const start = Date.now();
+    if (!validateAnalyticsCredentials().ghl.isConfigured) {
+      return { status: 'DEGRADED', latencyMs: Date.now() - start };
+    }
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        getCalendarInfo(),
+        new Promise((_, reject) => {
+          timer = setTimeout(() => reject(new Error('GoHighLevel did not answer in time')), GHL_PING_TIMEOUT_MS);
+        }),
+      ]);
+      return { status: 'HEALTHY', latencyMs: Date.now() - start };
+    } catch {
+      return { status: 'DOWN', latencyMs: Date.now() - start };
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
   public async getIntegrationsStatus(): Promise<IntegrationHealthStatus[]> {
     const creds = validateAnalyticsCredentials();
-    const [ga4Ping, gscPing, clarityPing] = await Promise.all([
+    const [ga4Ping, gscPing, clarityPing, ghlPing] = await Promise.all([
       this.ga4.ping(),
       this.gsc.ping(),
       this.clarity.ping(),
+      this.pingGhl(),
     ]);
 
     const ghlHealthy = creds.ghl.isConfigured;
@@ -402,8 +437,8 @@ export class AnalyticsService {
       {
         id: 'ghl',
         name: 'GoHighLevel CRM',
-        status: ghlHealthy ? 'HEALTHY' : 'DEGRADED',
-        latencyMs: 84,
+        status: ghlPing.status,
+        latencyMs: ghlPing.latencyMs,
         lastSync: new Date().toISOString(),
         message: ghlHealthy ? 'Direct REST API & Location configured' : 'Webhook listener only',
       },
@@ -411,7 +446,6 @@ export class AnalyticsService {
   }
 
   public async pingIntegration(providerId: string): Promise<IntegrationHealthStatus> {
-    const start = Date.now();
     switch (providerId.toLowerCase()) {
       case 'ga4': {
         const ping = await this.ga4.ping();
@@ -444,11 +478,12 @@ export class AnalyticsService {
         };
       }
       case 'ghl': {
+        const ping = await this.pingGhl();
         return {
           id: 'ghl',
           name: 'GoHighLevel CRM',
-          status: 'HEALTHY',
-          latencyMs: Date.now() - start,
+          status: ping.status,
+          latencyMs: ping.latencyMs,
           lastSync: new Date().toISOString(),
         };
       }
@@ -502,14 +537,16 @@ export class AnalyticsService {
     const channelData = await this.youtube.getChannelAnalytics(forceRefresh);
 
     const now = Date.now();
-    const cachedVisitors = AnalyticsService.youtubeWebsiteVisitorsCache[range];
+    const visitorsKey = resolveWindow(range, 1).range; // B85: one entry per resolved range
+    const cachedVisitors = AnalyticsService.youtubeWebsiteVisitorsCache[visitorsKey];
     let websiteVisitors: YouTubeWebsiteVisitors;
 
     if (!forceRefresh && cachedVisitors && now - cachedVisitors.cachedAt < 15 * 60 * 1000) {
       websiteVisitors = cachedVisitors.data;
     } else {
       websiteVisitors = await this.ga4.getYouTubeWebsiteVisitors(range);
-      AnalyticsService.youtubeWebsiteVisitorsCache[range] = {
+      dropExpired(AnalyticsService.youtubeWebsiteVisitorsCache, (entry) => now - entry.cachedAt >= 15 * 60 * 1000);
+      AnalyticsService.youtubeWebsiteVisitorsCache[visitorsKey] = {
         data: websiteVisitors,
         cachedAt: now,
       };
@@ -537,14 +574,16 @@ export class AnalyticsService {
     const normType = (accountType || 'all').toLowerCase();
 
     const now = Date.now();
-    const cachedVisitors = AnalyticsService.linkedinWebsiteVisitorsCache[range];
+    const visitorsKey = resolveWindow(range, 1).range; // B85: one entry per resolved range
+    const cachedVisitors = AnalyticsService.linkedinWebsiteVisitorsCache[visitorsKey];
     let websiteVisitors: LinkedInWebsiteVisitors;
 
     if (!forceRefresh && cachedVisitors && now - cachedVisitors.cachedAt < 15 * 60 * 1000) {
       websiteVisitors = cachedVisitors.data;
     } else {
       websiteVisitors = await this.ga4.getLinkedInWebsiteVisitors(range);
-      AnalyticsService.linkedinWebsiteVisitorsCache[range] = {
+      dropExpired(AnalyticsService.linkedinWebsiteVisitorsCache, (entry) => now - entry.cachedAt >= 15 * 60 * 1000);
+      AnalyticsService.linkedinWebsiteVisitorsCache[visitorsKey] = {
         data: websiteVisitors,
         cachedAt: now,
       };
@@ -591,14 +630,16 @@ export class AnalyticsService {
     const accountData = await this.instagramAnalytics.getAccountAnalytics(range, forceRefresh);
 
     const now = Date.now();
-    const cachedVisitors = AnalyticsService.instagramWebsiteVisitorsCache[range];
+    const visitorsKey = resolveWindow(range, 1).range; // B85: one entry per resolved range
+    const cachedVisitors = AnalyticsService.instagramWebsiteVisitorsCache[visitorsKey];
     let websiteVisitors: InstagramWebsiteVisitors;
 
     if (!forceRefresh && cachedVisitors && now - cachedVisitors.cachedAt < 15 * 60 * 1000) {
       websiteVisitors = cachedVisitors.data;
     } else {
       websiteVisitors = await this.ga4.getInstagramWebsiteVisitors(range);
-      AnalyticsService.instagramWebsiteVisitorsCache[range] = {
+      dropExpired(AnalyticsService.instagramWebsiteVisitorsCache, (entry) => now - entry.cachedAt >= 15 * 60 * 1000);
+      AnalyticsService.instagramWebsiteVisitorsCache[visitorsKey] = {
         data: websiteVisitors,
         cachedAt: now,
       };

@@ -21,6 +21,17 @@ jest.mock('@prisma/client', () => {
 import { resolveWindow, dubaiDateToStartOfDayUtc, dubaiDateToEndOfDayUtc, getDubaiTodayString } from '../modules/analytics/utils/dateRange';
 import { Ga4Adapter } from '../modules/analytics/adapters/ga4.adapter';
 
+/** The createdAt condition, wherever it sits in the nested AND groups of the inquiry filter. */
+function findCreatedAtClause(where: any): any {
+  if (!where || typeof where !== 'object') return undefined;
+  if (where.createdAt) return where;
+  for (const clause of Array.isArray(where.AND) ? where.AND : []) {
+    const found = findCreatedAtClause(clause);
+    if (found) return found;
+  }
+  return undefined;
+}
+
 describe('Campaign Yield Date Alignment (Inquiries and Visits Date Range)', () => {
   let adapter: Ga4Adapter;
 
@@ -41,24 +52,14 @@ describe('Campaign Yield Date Alignment (Inquiries and Visits Date Range)', () =
     // Ensure yesterday's end differs from today's end
     expect(expectedEnd.getTime()).toBeLessThan(todayEnd.getTime());
 
-    // Mock GA4 runReport (1st call: sessions + conversions, 2nd call: inquiry events)
+    // Mock GA4 runReport: one call, campaign sessions (no key-event query since D13)
     const mockRunReport = jest.fn()
       .mockResolvedValueOnce([
         {
           rows: [
             {
               dimensionValues: [{ value: 'winter_sale' }, { value: 'google' }],
-              metricValues: [{ value: '200' }, { value: '180' }, { value: '10' }], // sessions: 200, users: 180, conversions: 10
-            },
-          ],
-        },
-      ])
-      .mockResolvedValueOnce([
-        {
-          rows: [
-            {
-              dimensionValues: [{ value: 'winter_sale' }, { value: 'google' }],
-              metricValues: [{ value: '10' }, { value: '10' }], // leadUsers: 10, eventCount: 10
+              metricValues: [{ value: '200' }, { value: '180' }], // sessions: 200, users: 180
             },
           ],
         },
@@ -78,8 +79,8 @@ describe('Campaign Yield Date Alignment (Inquiries and Visits Date Range)', () =
 
     const result = await adapter.getCampaignYield('7d', 'leadersperformance.ae');
 
-    // 1. Verify GA4 was called with win.startDate and win.endDate
-    expect(mockRunReport).toHaveBeenCalled();
+    // 1. Verify GA4 was called once, with win.startDate and win.endDate
+    expect(mockRunReport).toHaveBeenCalledTimes(1);
     const ga4CallArgs = (mockRunReport as any).mock.calls[0][0];
     expect(ga4CallArgs.dateRanges).toEqual([
       { startDate: win.startDate, endDate: win.endDate },
@@ -88,7 +89,7 @@ describe('Campaign Yield Date Alignment (Inquiries and Visits Date Range)', () =
     // 2. Verify Prisma attributionVisit.findMany was called with createdAt { gte: expectedStart, lte: expectedEnd }
     expect((global as any).__mockAttributionCalls.length).toBeGreaterThanOrEqual(1);
     const prismaCallArgs = (global as any).__mockAttributionCalls[0];
-    const createdAtClause = prismaCallArgs.where.AND.find((clause: any) => clause.createdAt);
+    const createdAtClause = findCreatedAtClause(prismaCallArgs.where);
     expect(createdAtClause).toBeDefined();
     expect(createdAtClause.createdAt.gte.toISOString()).toBe(expectedStart.toISOString());
     expect(createdAtClause.createdAt.lte.toISOString()).toBe(expectedEnd.toISOString());
@@ -96,15 +97,15 @@ describe('Campaign Yield Date Alignment (Inquiries and Visits Date Range)', () =
     // Explicitly verify that createdAt.lte is NOT today
     expect(createdAtClause.createdAt.lte.toISOString()).not.toBe(todayEnd.toISOString());
 
-    // 3. Verify conversion rate calculation matches GA4 sessions & aligned inquiries
-    expect(result).toHaveLength(1);
-    expect(result[0]).toEqual({
+    // 3. Verify conversion rate calculation matches GA4 sessions & aligned inquiries (leads come from the DB only)
+    expect(result.status).toBe('healthy');
+    expect(result.rows).toHaveLength(1);
+    expect(result.rows[0]).toEqual({
       campaign: 'winter_sale',
       source: 'google',
-      impressions: 200,
       clicks: 200,
-      leads: 10, // Math.max(ga4Leads: 10, dbEmails: 5)
-      convRate: '5.0%', // (10 / 200) * 100 = 5.0%
+      leads: 5, // 5 distinct DB inquiry emails
+      convRate: '2.5%', // (5 / 200) * 100 = 2.5%
     });
   });
 
@@ -119,17 +120,7 @@ describe('Campaign Yield Date Alignment (Inquiries and Visits Date Range)', () =
           rows: [
             {
               dimensionValues: [{ value: 'executive_coaching' }, { value: 'linkedin' }],
-              metricValues: [{ value: '50' }, { value: '45' }, { value: '2' }], // clicks: 50, conversions: 2
-            },
-          ],
-        },
-      ])
-      .mockResolvedValueOnce([
-        {
-          rows: [
-            {
-              dimensionValues: [{ value: 'executive_coaching' }, { value: 'linkedin' }],
-              metricValues: [{ value: '2' }, { value: '2' }], // leadUsers: 2
+              metricValues: [{ value: '50' }, { value: '45' }], // clicks (sessions): 50
             },
           ],
         },
@@ -151,15 +142,16 @@ describe('Campaign Yield Date Alignment (Inquiries and Visits Date Range)', () =
     // Verify Prisma query bounds
     expect((global as any).__mockAttributionCalls.length).toBeGreaterThanOrEqual(1);
     const prismaCallArgs = (global as any).__mockAttributionCalls[0];
-    const createdAtClause = prismaCallArgs.where.AND.find((clause: any) => clause.createdAt);
+    const createdAtClause = findCreatedAtClause(prismaCallArgs.where);
     expect(createdAtClause.createdAt.gte.toISOString()).toBe(expectedStart.toISOString());
     expect(createdAtClause.createdAt.lte.toISOString()).toBe(expectedEnd.toISOString());
 
-    // Leads = Math.max(ga4Leads: 2, dbEmails: 4) = 4
+    // Leads = 4 DB inquiry emails
     // Clicks = 50
     // convRate = (4 / 50) * 100 = 8.0%
-    expect(result[0].clicks).toBe(50);
-    expect(result[0].leads).toBe(4);
-    expect(result[0].convRate).toBe('8.0%');
+    expect(mockRunReport).toHaveBeenCalledTimes(1);
+    expect(result.rows[0].clicks).toBe(50);
+    expect(result.rows[0].leads).toBe(4);
+    expect(result.rows[0].convRate).toBe('8.0%');
   });
 });

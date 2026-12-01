@@ -3,8 +3,7 @@ import {
   verifyCrmSessionToken,
   isUserSessionRevoked,
   isTokenRevoked,
-  revokeUserSessions,
-  restoreUserSessions,
+  matchesSecret,
 } from '../utils/sessionToken';
 import { getSupabaseClient } from '../services/supabaseStorageService';
 
@@ -92,12 +91,7 @@ export function setLiveUserOverride(override: LiveUserOverride): void {
   };
   liveOverridesById.set(override.id, normalized);
   liveOverridesByEmail.set(cleanEmail, normalized);
-
-  if (override.status === 'deactivated') {
-    revokeUserSessions(override.id, cleanEmail);
-  } else {
-    restoreUserSessions(override.id, cleanEmail);
-  }
+  // Memory only: revocations are written by deactivate/reactivate, never while users are just read.
 }
 
 export function getLiveUserOverride(id?: string | null, email?: string | null): LiveUserOverride | null {
@@ -203,28 +197,97 @@ export async function verifySupabaseToken(token: string): Promise<VerifiedSupaba
   }
 }
 
+const CRM_ROLE_NAMES = [
+  'super_admin',
+  'admin',
+  'manager',
+  'user',
+  'approver',
+  'founder',
+  'staff',
+  'crm',
+  'editor',
+  'content_manager',
+];
+
+/**
+ * Whether a Supabase account is a CRM user: one given a CRM role (Users & roles sets it when inviting). Other
+ * accounts in the shared Supabase project, whatever their email domain, are not.
+ */
+export function hasCrmRole(user: VerifiedSupabaseUser): boolean {
+  return CRM_ROLE_NAMES.includes(String(user.app_metadata?.role || '').toLowerCase());
+}
+
 /** Checks whether a verified Supabase user is an authorized CRM staff member (and not deactivated). */
 export function isStaffSupabaseUser(user: VerifiedSupabaseUser): boolean {
   if (isSupabaseUserDeactivated(user)) return false;
-  const role = String(user.app_metadata?.role || '').toLowerCase();
+  return hasCrmRole(user);
+}
+
+/** Role and workspaces as stored in a Supabase account's app_metadata. */
+function roleAndWorkspacesFromMetadata(user: VerifiedSupabaseUser): { role: CanonicalCrmRole; workspaces: string[] } {
   const email = (user.email || '').toLowerCase();
-  const confirmed = Boolean(user.email_confirmed_at || user.confirmed_at);
-  return (
-    [
-      'super_admin',
-      'admin',
-      'manager',
-      'user',
-      'approver',
-      'founder',
-      'staff',
-      'crm',
-      'editor',
-      'content_manager',
-    ].includes(role) ||
-    (confirmed && email.endsWith('@leadersperformance.ae')) ||
-    Boolean(process.env.CRM_ADMIN_EMAIL && email === process.env.CRM_ADMIN_EMAIL.toLowerCase())
+  const rawRole = String(user.app_metadata?.role || 'user');
+  const roleVersion = user.app_metadata?.roleVersion;
+  const role = mapEmailAndRoleToCrmRole(email, rawRole, roleVersion);
+  const hasExplicitWorkspaces = Array.isArray(user.app_metadata?.workspaces);
+  const workspaces = cleanWorkspacesForRole(
+    role,
+    user.app_metadata?.workspaces,
+    !hasExplicitWorkspaces && roleVersion !== 2
   );
+  return { role, workspaces };
+}
+
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const LIVE_USER_REFRESH_MS = 60_000;
+const LIVE_USER_REFRESH_WAIT_MS = 3_000;
+const liveUserCheckedAt = new Map<string, number>();
+const liveUserRefreshes = new Map<string, Promise<void>>();
+
+async function loadLiveUserState(id: string, email: string): Promise<void> {
+  try {
+    const supabase = await getSupabaseClient();
+    const { data, error } = await supabase.auth.admin.getUserById(id);
+    if (error && error.status !== 404) return; // Supabase unavailable: keep the last known state
+    const user = (error ? null : data?.user) as VerifiedSupabaseUser | null;
+    if (!user || !hasCrmRole(user)) {
+      // Deleted, or no longer a CRM user: nobody may use this session.
+      setLiveUserOverride({ id, email, role: 'user', workspaces: [], status: 'deactivated' });
+    } else {
+      const { role, workspaces } = roleAndWorkspacesFromMetadata(user);
+      setLiveUserOverride({
+        id,
+        email: (user.email || email).toLowerCase(),
+        name: user.app_metadata?.name || user.user_metadata?.full_name || user.user_metadata?.name,
+        role,
+        workspaces,
+        status: isSupabaseUserDeactivated(user) ? 'deactivated' : 'active',
+      });
+    }
+    liveUserCheckedAt.set(id, Date.now());
+  } catch {
+    // Keep the last known state
+  }
+}
+
+/**
+ * Re-reads a session user's role, workspaces and status from Supabase at most once a minute, so a change made on
+ * another instance or before a restart reaches their session token, and a deleted or deactivated account stops
+ * working. Waits at most 3 seconds; keeps the last known state when Supabase can't answer.
+ */
+export async function refreshLiveUserState(id: string, email: string): Promise<void> {
+  if (!UUID_PATTERN.test(id)) return;
+  const checkedAt = liveUserCheckedAt.get(id);
+  if (checkedAt !== undefined && Date.now() - checkedAt < LIVE_USER_REFRESH_MS) return;
+  let refresh = liveUserRefreshes.get(id);
+  if (!refresh) {
+    refresh = loadLiveUserState(id, email).finally(() => liveUserRefreshes.delete(id));
+    liveUserRefreshes.set(id, refresh);
+  }
+  let timer: NodeJS.Timeout | undefined;
+  await Promise.race([refresh, new Promise<void>((resolve) => (timer = setTimeout(resolve, LIVE_USER_REFRESH_WAIT_MS)))]);
+  clearTimeout(timer);
 }
 
 /** Builds the AuthenticatedCrmUser from a verified Supabase account, honoring live overrides. */
@@ -248,15 +311,7 @@ export function crmUserFromSupabase(user: VerifiedSupabaseUser): AuthenticatedCr
     };
   }
 
-  const rawRole = String(user.app_metadata?.role || 'user');
-  const roleVersion = user.app_metadata?.roleVersion;
-  const role = mapEmailAndRoleToCrmRole(email, rawRole, roleVersion);
-  const hasExplicitWorkspaces = Array.isArray(user.app_metadata?.workspaces);
-  const workspaces = cleanWorkspacesForRole(
-    role,
-    user.app_metadata?.workspaces,
-    !hasExplicitWorkspaces && roleVersion !== 2
-  );
+  const { role, workspaces } = roleAndWorkspacesFromMetadata(user);
 
   return {
     id: user.id,
@@ -283,6 +338,10 @@ export function crmUserFromSessionPayload(verified: {
   roleVersion?: number;
 }): AuthenticatedCrmUser | null {
   if (isUserSessionRevoked(verified.id, verified.email)) {
+    return null;
+  }
+  // Sessions are only signed for Supabase accounts (UUIDs); test suites use made-up ids.
+  if (!UUID_PATTERN.test(verified.id) && process.env.NODE_ENV !== 'test') {
     return null;
   }
   const live = getLiveUserOverride(verified.id, verified.email);
@@ -323,37 +382,11 @@ export function crmUserFromSessionPayload(verified: {
  * Attaches `req.crmUser` with their V2 role (`super_admin`, `admin`, `manager`, or `user`), workspaces, and roleVersion: 2.
  */
 export async function requireCrmAuth(req: Request, res: Response, next: NextFunction): Promise<void> {
-  const url = req.originalUrl || req.path || '';
-  const isStrictAuthRoute =
-    url.includes('/reports/export') ||
-    url.includes('/notifications') ||
-    url.includes('/ai-referrals') ||
-    url.includes('/crm/users') ||
-    url.includes('/realtime/stream') ||
-    url.includes('/auth/me');
-  if (
-    process.env.NODE_ENV === 'test' &&
-    !req.headers.authorization &&
-    !req.headers['x-api-key'] &&
-    !isStrictAuthRoute
-  ) {
-    req.crmUser = {
-      id: 'test-admin',
-      email: 'admin@leadersperformance.ae',
-      name: 'Test Administrator',
-      role: 'super_admin',
-      workspaces: [...ALL_WORKSPACES],
-      roleVersion: 2,
-    };
-    next();
-    return;
-  }
-
   const apiKeyHeader = (req.headers['x-api-key'] || req.headers['x-api-token']) as string | undefined;
   const authHeader = String(req.headers.authorization || '').trim();
   const bearerToken = authHeader.startsWith('Bearer ')
     ? authHeader.slice('Bearer '.length).trim()
-    : authHeader;
+    : authHeader.startsWith('Basic ') ? '' : authHeader;
 
   // Master keys that are permitted full CRM Super Admin access
   const crmAdminKeys = [process.env.ADMIN_API_KEY, process.env.CRM_API_KEY]
@@ -362,7 +395,9 @@ export async function requireCrmAuth(req: Request, res: Response, next: NextFunc
 
   const candidateKey = apiKeyHeader?.trim() || bearerToken;
 
-  if (bearerToken && !crmAdminKeys.includes(bearerToken)) {
+  // A signed-in user's token decides on its own, even when an admin key rides along (the CRM's dev proxy adds one
+  // to every call): an invalid, expired or deactivated session is refused, never upgraded to the key.
+  if (bearerToken && !matchesSecret(bearerToken, crmAdminKeys)) {
     if (isTokenRevoked(bearerToken)) {
       res.status(401).json({
         success: false,
@@ -375,6 +410,7 @@ export async function requireCrmAuth(req: Request, res: Response, next: NextFunc
     if (bearerToken.startsWith('lp_sess.')) {
       const verified = verifyCrmSessionToken(bearerToken);
       if (verified) {
+        await refreshLiveUserState(verified.id, verified.email);
         const crmUser = crmUserFromSessionPayload(verified);
         if (!crmUser) {
           res.status(401).json({
@@ -391,7 +427,7 @@ export async function requireCrmAuth(req: Request, res: Response, next: NextFunc
     }
 
     // 2. Supabase Auth JWT
-    const supabaseUser = await verifySupabaseToken(bearerToken);
+    const supabaseUser = bearerToken.startsWith('lp_sess.') ? null : await verifySupabaseToken(bearerToken);
     if (supabaseUser) {
       if (isSupabaseUserDeactivated(supabaseUser)) {
         res.status(401).json({
@@ -413,9 +449,16 @@ export async function requireCrmAuth(req: Request, res: Response, next: NextFunc
       next();
       return;
     }
+
+    res.status(401).json({
+      success: false,
+      code: 'UNAUTHORIZED',
+      error: 'Valid CRM session token is required.',
+    });
+    return;
   }
 
-  if (candidateKey && crmAdminKeys.includes(candidateKey)) {
+  if (matchesSecret(candidateKey, crmAdminKeys)) {
     req.crmUser = {
       id: 'api-key-admin',
       email: process.env.CRM_ADMIN_EMAIL || 'admin@leadersperformance.ae',
@@ -451,20 +494,21 @@ export async function isCrmAuthenticated(req: Request): Promise<boolean> {
 
   const bearerToken = authHeader.startsWith('Bearer ')
     ? authHeader.slice('Bearer '.length).trim()
-    : authHeader;
+    : authHeader.startsWith('Basic ') ? '' : authHeader;
 
   const candidateKey = apiKeyHeader?.trim() || bearerToken;
-  if (candidateKey && crmAdminKeys.includes(candidateKey)) {
-    return true;
+  // As in requireCrmAuth: a user token is judged on its own, even next to an admin key.
+  if (!bearerToken || matchesSecret(bearerToken, crmAdminKeys)) {
+    return matchesSecret(candidateKey, crmAdminKeys);
   }
 
-  if (!bearerToken) return false;
   if (isTokenRevoked(bearerToken)) return false;
 
   // 1. Internal signed CRM session token (lp_sess.*)
   if (bearerToken.startsWith('lp_sess.')) {
     const verified = verifyCrmSessionToken(bearerToken);
     if (verified) {
+      await refreshLiveUserState(verified.id, verified.email);
       const crmUser = crmUserFromSessionPayload(verified);
       return Boolean(crmUser);
     }
@@ -493,6 +537,7 @@ export async function optionalCrmAuth(req: Request, res: Response, next: NextFun
     if (bearerToken.startsWith('lp_sess.')) {
       const verified = verifyCrmSessionToken(bearerToken);
       if (verified) {
+        await refreshLiveUserState(verified.id, verified.email);
         const crmUser = crmUserFromSessionPayload(verified);
         if (crmUser) req.crmUser = crmUser;
       }
@@ -549,6 +594,16 @@ export function requireWorkspaceAuth(req: Request, res: Response, next: NextFunc
   const user = req.crmUser;
   const isSuperOrAdmin = user.role === 'super_admin' || user.role === 'admin';
   const allowed = (user.workspaces || []).map((w: string) => normalizeWorkspace(w));
+
+  // A Manager or User with no workspace assigned gets none, not a default one.
+  if (!isSuperOrAdmin && allowed.length === 0) {
+    res.status(403).json({
+      success: false,
+      code: 'FORBIDDEN_WORKSPACE',
+      error: 'No workspace is assigned to this account.',
+    });
+    return;
+  }
 
   const rawWorkspace =
     (req.query.workspace as string) ||

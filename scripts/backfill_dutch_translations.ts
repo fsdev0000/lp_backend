@@ -1,5 +1,10 @@
 import { articlesRepository } from '../src/api/repositories/articles.repository';
-import { translationService, calculateSourceHash } from '../src/services/translation/translationService';
+import {
+  translationService,
+  calculateSourceHash,
+  articleSourceFields,
+  resolveDutchOverrides,
+} from '../src/services/translation/translationService';
 import { spawn, ChildProcess } from 'child_process';
 import dotenv from 'dotenv';
 import path from 'path';
@@ -65,20 +70,19 @@ async function runBackfill() {
       const slug = article.slug;
       const progress = `[${i + 1}/${articles.length}]`;
 
-      const translatableFields = {
-        slug: article.slug,
-        title: article.title,
-        excerpt: article.excerpt,
-        content: article.content,
-        meta_title: article.meta_title,
-        meta_description: article.meta_description,
-        keywords: Array.isArray(article.keywords) ? article.keywords : [],
-      };
+      const translatableFields = articleSourceFields(article);
 
       const currentHash = calculateSourceHash(translatableFields);
       const existingNl = article.translations?.nl;
 
-      if (existingNl && existingNl.status === 'completed' && existingNl.source_hash === currentHash) {
+      // A translation of this exact English exists (pending review or approved): don't pay for it again
+      if (existingNl && existingNl.source_hash === currentHash && existingNl.content) {
+        // Store the hard-coded canonical texts with the translation, tied to this English
+        const seeded = existingNl.overrides ? undefined : resolveDutchOverrides(slug, existingNl, currentHash);
+        if (seeded) {
+          await articlesRepository.updateArticleTranslation(slug, 'nl', { overrides: seeded });
+          console.log(`${progress} Stored the canonical Dutch overrides for "${slug}".`);
+        }
         console.log(`${progress} ✓ "${slug}" is already translated and up to date. Skipping.`);
         alreadyUpToDate++;
         continue;
@@ -87,19 +91,22 @@ async function runBackfill() {
       console.log(`${progress} Translating "${slug}" ("${article.title}")...`);
 
       try {
-        // Mark background processing in DB
+        // Mark background processing in DB (the source hash is written only on success, below)
         await articlesRepository.updateArticleTranslation(slug, 'nl', {
           background_status: 'processing',
-          source_hash: currentHash,
         });
 
-        // Execute translation
-        const result = await translationService.translateArticle(translatableFields);
+        // Execute translation (reviewed overrides apply only if written for this English)
+        const overrides = resolveDutchOverrides(slug, existingNl, currentHash);
+        const result = await translationService.translateArticle(translatableFields, overrides);
 
         // Save translation as pending_review (requires review/approval before going live)
         await articlesRepository.updateArticleTranslation(slug, 'nl', {
           status: 'pending_review',
           approved: false,
+          approved_at: null,
+          approved_by: null,
+          approved_source_hash: null,
           background_status: 'completed',
           title: result.title,
           excerpt: result.excerpt,
@@ -110,6 +117,9 @@ async function runBackfill() {
           source_hash: result.source_hash,
           translated_at: result.translated_at,
           provider: result.provider,
+          providers: result.providers,
+          ...(overrides ? { overrides } : {}),
+          overrides_outdated: result.overrides_outdated,
           error: null,
         });
 

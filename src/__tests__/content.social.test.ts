@@ -8,12 +8,11 @@ import { LinkedInAdapter, socialPrisma } from '../modules/social/adapters/linked
 import { ContentService, contentPrisma } from '../modules/content/services/content.service';
 import { LinkedInSchedulerJob } from '../modules/content/jobs/linkedinSchedulerJob';
 import { safeDecryptToken } from '../modules/automation/crypto/tokenCrypto';
-import {
-  LinkedInAnalyticsAdapter,
-  analyticsPrisma,
-} from '../modules/analytics/adapters/linkedinAnalytics.adapter';
+import { LinkedInAnalyticsAdapter } from '../modules/analytics/adapters/linkedinAnalytics.adapter';
 import { LinkedInAnalyticsSyncJob } from '../modules/analytics/jobs/linkedinAnalyticsSyncJob';
 import { getLinkedInApiVersion } from '../modules/social/config/linkedin.config';
+import { crmHealthService, DEFAULT_PUBLISHING_FLAGS } from '../modules/automation/monitoring/crmHealth.service';
+import { inboxService } from '../modules/automation/notifications/inbox.service';
 
 jest.setTimeout(45000);
 
@@ -117,23 +116,47 @@ describe('Social CRM & Content Studio API Suite (Checklist Items 1–15)', () =>
       return mockAuditLogs;
     }) as any);
 
-    // Mock socialPrisma & analyticsPrisma socialAccountConnection
+    // Atomic claims (approve, scheduler expiry): apply `data` to the posts that still match `where`
+    jest.spyOn(contentPrisma.socialPost, 'updateMany').mockImplementation((async ({ where, data }: any) => {
+      let count = 0;
+      for (const [id, p] of mockPosts) {
+        if (where?.id && p.id !== where.id) continue;
+        if (typeof where?.status === 'string' && p.status !== where.status) continue;
+        if (where?.status?.in && !where.status.in.includes(p.status)) continue;
+        if (where?.updatedAt instanceof Date && new Date(p.updatedAt).getTime() !== where.updatedAt.getTime()) continue;
+        mockPosts.set(id, { ...p, ...data, updatedAt: data?.updatedAt ?? new Date() });
+        count++;
+      }
+      return { count };
+    }) as any);
+
+    // contentPrisma, socialPrisma and analyticsPrisma are one shared client (B66), so each model method is mocked
+    // once here, for every module that uses it.
+    const connectionMatches = (c: any, where: any): boolean => {
+      if (!where) return true;
+      if (typeof where.platform === 'string' && c.platform !== where.platform) return false;
+      if (where.platform?.in && !where.platform.in.includes(c.platform)) return false;
+      if (where.status?.not && c.status === where.status.not) return false;
+      if (Array.isArray(where.OR)) {
+        return where.OR.some(
+          (cond: any) =>
+            (cond.platform && c.platform === cond.platform) ||
+            (cond.accountUrn?.startsWith && String(c.accountUrn || '').startsWith(cond.accountUrn.startsWith)) ||
+            (cond.accountName?.contains &&
+              String(c.accountName || '').toLowerCase().includes(String(cond.accountName.contains).toLowerCase()))
+        );
+      }
+      return true;
+    };
     jest.spyOn(socialPrisma.socialAccountConnection, 'findUnique').mockImplementation((async ({ where }: any) => {
       return mockConnections.get(where.platform) || null;
     }) as any);
-    jest.spyOn(socialPrisma.socialAccountConnection, 'findFirst').mockImplementation((async ({ where }: any) => {
-      return mockConnections.get(where?.platform) || mockConnections.get('LINKEDIN') || null;
-    }) as any);
-    jest.spyOn(analyticsPrisma.socialAccountConnection, 'findUnique').mockImplementation((async ({ where }: any) => {
-      return mockConnections.get(where.platform) || null;
-    }) as any);
-    jest.spyOn(analyticsPrisma.socialAccountConnection, 'findFirst').mockImplementation((async ({ where }: any) => {
-      if (where?.platform?.in) {
-        for (const p of where.platform.in) {
-          if (mockConnections.has(p)) return mockConnections.get(p);
-        }
-      }
-      return mockConnections.get('LINKEDIN_PAGE') || mockConnections.get('LINKEDIN') || null;
+    jest.spyOn(socialPrisma.socialAccountConnection, 'findFirst').mockImplementation((async ({ where }: any = {}) => {
+      // `platform: { in: [...] }` is answered in the list's order of preference
+      const candidates = where?.platform?.in
+        ? where.platform.in.map((p: string) => mockConnections.get(p)).filter(Boolean)
+        : Array.from(mockConnections.values());
+      return candidates.find((c: any) => connectionMatches(c, where)) || null;
     }) as any);
     jest.spyOn(socialPrisma.socialAccountConnection, 'upsert').mockImplementation((async ({ where, create, update }: any) => {
       const existing = mockConnections.get(where.platform);
@@ -156,43 +179,12 @@ describe('Social CRM & Content Studio API Suite (Checklist Items 1–15)', () =>
       mockConnections.set(where.platform, updated);
       return updated;
     }) as any);
-    jest.spyOn(analyticsPrisma.socialAccountConnection, 'update').mockImplementation((async ({ where, data }: any) => {
-      const existing = mockConnections.get(where.platform);
-      if (!existing) return null;
-      const updated = { ...existing, ...data, updatedAt: new Date() };
-      mockConnections.set(where.platform, updated);
-      return updated;
-    }) as any);
-    jest.spyOn(socialPrisma.socialPost, 'create').mockImplementation((async ({ data }: any) => {
-      const id = data.id || `post-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      const record = {
-        id,
-        ...data,
-        createdAt: new Date(),
-        updatedAt: new Date(),
-      };
-      mockPosts.set(id, record);
-      return record;
-    }) as any);
-    jest.spyOn(socialPrisma.socialPost, 'findMany').mockImplementation((async ({ where }: any = {}) => {
-      return Array.from(mockPosts.values()).filter((p) => {
-        if (where?.platform && p.platform !== where.platform) return false;
-        if (where?.status && p.status !== where.status) return false;
-        return true;
-      });
-    }) as any);
-    jest.spyOn(socialPrisma.socialPost, 'update').mockImplementation((async ({ where, data }: any) => {
-      const existing = mockPosts.get(where.id);
-      if (!existing) throw new Error(`Not found: ${where.id}`);
-      const updated = { ...existing, ...data, updatedAt: new Date() };
-      mockPosts.set(where.id, updated);
-      return updated;
-    }) as any);
     jest.spyOn(socialPrisma.systemConfig, 'upsert').mockResolvedValue({ id: 'cfg-1' } as any);
     jest.spyOn(socialPrisma.systemConfig, 'findUnique').mockResolvedValue(null as any);
     jest.spyOn(socialPrisma.systemConfig, 'deleteMany').mockResolvedValue({ count: 1 } as any);
-    jest.spyOn(analyticsPrisma.systemConfig, 'upsert').mockResolvedValue({ id: 'cfg-2' } as any);
-    jest.spyOn(socialPrisma.socialAuditLog, 'create').mockResolvedValue({ id: 'audit-social' } as any);
+
+    // In-app notices look up CRM users in Supabase and write rows: not part of these tests
+    jest.spyOn(inboxService, 'notify').mockResolvedValue(undefined as any);
   });
 
   afterEach(() => {
@@ -345,15 +337,18 @@ describe('Social CRM & Content Studio API Suite (Checklist Items 1–15)', () =>
         .set('x-api-key', TEST_API_KEY)
         .send({});
 
-      // Turn publishing ON and run scheduler tick
+      // Turn publishing ON (switch on and the CRM's global dry run off) and run scheduler tick
       process.env.LINKEDIN_PUBLISHING_ENABLED = 'true';
+      jest
+        .spyOn(crmHealthService, 'getPublishingFlagsStrict')
+        .mockResolvedValue({ ...DEFAULT_PUBLISHING_FLAGS, dryRunGlobal: false });
       await LinkedInSchedulerJob.tick();
 
       // Old LinkedIn post must be marked FAILED with signature cleared (not published!)
       const liPost = mockPosts.get(liPostId);
       expect(liPost.status).toBe('FAILED');
       expect(liPost.approvalSignature).toBeNull();
-      expect(liPost.rejectionReason).toContain('needs re-approval');
+      expect(liPost.rejectionReason).toContain('approve it again');
 
       // YouTube post must NOT be marked PUBLISHED
       const ytPost = mockPosts.get(ytPostId);
@@ -463,7 +458,7 @@ describe('Social CRM & Content Studio API Suite (Checklist Items 1–15)', () =>
       expect(statusRes.body.publishingEnabled).toBe(false);
     });
 
-    it('Items 10, 13, 14: Disconnected analytics returns vanityName="lioneleersteling", isCached=false (not cached), and /posts returns [] without DB fallback', async () => {
+    it('Items 10, 13, 14: Disconnected analytics returns vanityName="lioneleersteling", isCached=false (not cached), and /posts fails (502) without DB fallback', async () => {
       // Seed a PUBLISHED post into mockPosts to prove /analytics/social/linkedin/posts never falls back to DB
       mockPosts.set('db-post-1', {
         id: 'db-post-1',
@@ -475,7 +470,9 @@ describe('Social CRM & Content Studio API Suite (Checklist Items 1–15)', () =>
         createdAt: new Date(),
       });
 
-      const res1 = await request(app).get('/api/v1/analytics/social/linkedin?range=7d');
+      const res1 = await request(app)
+        .get('/api/v1/analytics/social/linkedin?range=7d')
+        .set('x-api-key', TEST_API_KEY);
       expect(res1.status).toBe(200);
       expect(res1.body.data.connected).toBe(false);
       expect(res1.body.data.vanityName).toBe('lioneleersteling');
@@ -483,13 +480,20 @@ describe('Social CRM & Content Studio API Suite (Checklist Items 1–15)', () =>
       expect(res1.body.data.followers).toBeNull();
 
       // Call a second time: disconnected state must NOT be cached (isCached remains false)
-      const res2 = await request(app).get('/api/v1/analytics/social/linkedin?range=7d');
+      const res2 = await request(app)
+        .get('/api/v1/analytics/social/linkedin?range=7d')
+        .set('x-api-key', TEST_API_KEY);
       expect(res2.body.data.isCached).toBe(false);
 
-      // /analytics/social/linkedin/posts must return [] and never fall back to DB posts
-      const postsRes = await request(app).get('/api/v1/analytics/social/linkedin/posts');
-      expect(postsRes.status).toBe(200);
-      expect(postsRes.body.posts).toEqual([]);
+      // /analytics/social/linkedin/posts never falls back to DB posts: a page that isn't connected is an error (502),
+      // not an empty list
+      const postsRes = await request(app)
+        .get('/api/v1/analytics/social/linkedin/posts')
+        .set('x-api-key', TEST_API_KEY);
+      expect(postsRes.status).toBe(502);
+      expect(postsRes.body.success).toBe(false);
+      expect(postsRes.body.error).toContain('not connected');
+      expect(postsRes.body.posts).toBeUndefined();
     });
 
     it('Items 11 & 12: Connected LINKEDIN_PAGE populates per-post share statistics and computes company engagementRate accurately', async () => {
@@ -585,7 +589,9 @@ describe('Social CRM & Content Studio API Suite (Checklist Items 1–15)', () =>
         return { ok: false, status: 404, text: async () => '' } as any;
       });
 
-      const analyticsRes = await request(app).get('/api/v1/analytics/social/linkedin?range=7d');
+      const analyticsRes = await request(app)
+        .get('/api/v1/analytics/social/linkedin?range=7d')
+        .set('x-api-key', TEST_API_KEY);
       expect(analyticsRes.status).toBe(200);
       const data = analyticsRes.body.data;
       expect(data.connected).toBe(true);
@@ -631,6 +637,10 @@ describe('Social CRM & Content Studio API Suite (Checklist Items 1–15)', () =>
 
     it('Item 15: Internal LinkedIn Auth & DB Persistence — auto-refreshes expiring token, publishes via internal DB credentials, persists post & metrics into DB, and returns structured response', async () => {
       process.env.LINKEDIN_PUBLISHING_ENABLED = 'true';
+      // The direct share also needs the CRM's global dry run off (read strictly), like Content Studio
+      jest
+        .spyOn(crmHealthService, 'getPublishingFlagsStrict')
+        .mockResolvedValue({ ...DEFAULT_PUBLISHING_FLAGS, dryRunGlobal: false, linkedin: true });
       process.env.LINKEDIN_CLIENT_ID = '86mkbep31a3f0n';
       process.env.LINKEDIN_CLIENT_SECRET = 'secret-test';
 
@@ -711,9 +721,17 @@ describe('Social CRM & Content Studio API Suite (Checklist Items 1–15)', () =>
       expect(safeDecryptToken(updatedConn.accessToken)).toBe('refreshed-internal-access-token');
       expect(safeDecryptToken(updatedConn.refreshToken)).toBe('new-refresh-token');
 
-      // 3. Frontend calls GET /api/v1/social/linkedin/posts to retrieve DB posts with live synced metrics
-      const postsRes = await request(app)
+      // 3. GET /api/v1/social/linkedin/posts is read-only by default: no LinkedIn calls, stored metrics
+      const readOnlyRes = await request(app)
         .get('/api/v1/social/linkedin/posts')
+        .set('x-api-key', TEST_API_KEY);
+      expect(readOnlyRes.status).toBe(200);
+      expect(readOnlyRes.body.posts[0].metrics.reactions).toBe(0);
+      expect(fetchSpy.mock.calls.some(([input]) => String(input).includes('/rest/socialMetadata/'))).toBe(false);
+
+      // 4. An Admin asks for ?sync=true to retrieve DB posts with live synced metrics
+      const postsRes = await request(app)
+        .get('/api/v1/social/linkedin/posts?sync=true')
         .set('x-api-key', TEST_API_KEY);
 
       expect(postsRes.status).toBe(200);

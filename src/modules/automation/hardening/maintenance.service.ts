@@ -64,9 +64,24 @@ export class MaintenanceService {
 
     for (const account of expiringAccounts) {
       const adapter = this.publisher.getAdapter(account.platform);
-      const refreshPlain = account.refreshEncrypted
-        ? this.resolveToken(account.refreshEncrypted)
-        : '';
+      let refreshPlain = '';
+      try {
+        refreshPlain = account.refreshEncrypted ? this.resolveToken(account.refreshEncrypted) : '';
+      } catch (err: any) {
+        // Undecryptable token (wrong or missing key): report it, never send the encrypted text as a token
+        summary.tokenRefreshFailed.push(account.id);
+        await notificationService.queueAccountAlert({
+          type: 'TOKEN_EXPIRING',
+          account: {
+            id: account.id,
+            platform: account.platform,
+            label: account.label,
+          },
+          reason: err?.message || 'OAuth token decrypt failed',
+          dedupeSuffix: now.toISOString().slice(0, 10),
+        });
+        continue;
+      }
 
       if (!adapter || !refreshPlain) {
         if (account.tokenExpiresAt && account.tokenExpiresAt <= in7Days) {

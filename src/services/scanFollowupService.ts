@@ -1,7 +1,5 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../utils/prisma';
 import { buildScanFollowup1Email, buildScanFollowup2Email, FollowupEmailData } from './email';
-
-const prisma = new PrismaClient();
 
 export interface ScheduleScanFollowupsParams {
   contactId: string;
@@ -20,16 +18,17 @@ export interface ScheduleScanFollowupsParams {
 export async function checkParticipantHasBooked(email: string, referenceNumber?: string): Promise<boolean> {
   const cleanEmail = (email || '').trim().toLowerCase();
   const cleanRef = (referenceNumber || '').trim();
+  const now = new Date();
 
-  // 1. Check PressureScanSubmission for scheduled review timestamp
+  // 1. PressureScanSubmission: this scan's own booking counts until it is cancelled (cancel clears the time);
+  //    another scan of the same person counts only while its booking is still ahead.
   if (cleanRef || cleanEmail) {
     const scanWithBooking = await prisma.pressureScanSubmission.findFirst({
       where: {
         OR: [
-          ...(cleanRef ? [{ referenceNumber: cleanRef }] : []),
-          ...(cleanEmail ? [{ email: cleanEmail }] : []),
+          ...(cleanRef ? [{ referenceNumber: cleanRef, scheduledReviewAt: { not: null } }] : []),
+          ...(cleanEmail ? [{ email: cleanEmail, scheduledReviewAt: { gt: now } }] : []),
         ],
-        scheduledReviewAt: { not: null },
       },
       select: { id: true, scheduledReviewAt: true },
     });
@@ -38,30 +37,35 @@ export async function checkParticipantHasBooked(email: string, referenceNumber?:
     }
   }
 
-  // 2. Check scheduled_emails for confirmed booking email
-  if (cleanRef || cleanEmail) {
-    const confirmedBookingEmail = await prisma.scheduledEmail.findFirst({
+  // 2. Booking confirmations of other bookings (this scan's own is decided above), only for a meeting still ahead.
+  //    The confirmation's idempotency key ends with the meeting time in ms.
+  if (cleanEmail) {
+    const confirmations = await prisma.scheduledEmail.findMany({
       where: {
-        OR: [
-          ...(cleanRef ? [{ referenceNumber: cleanRef }] : []),
-          ...(cleanEmail ? [{ contactEmail: cleanEmail }] : []),
-        ],
+        contactEmail: cleanEmail,
         emailType: 'booking_confirmation',
         status: { in: ['pending', 'sent'] },
       },
-      select: { id: true },
+      select: { referenceNumber: true, idempotencyKey: true },
+      orderBy: { createdAt: 'desc' },
+      take: 20,
     });
-    if (confirmedBookingEmail) {
+    const upcoming = confirmations.some((c) => {
+      if (cleanRef && c.referenceNumber === cleanRef) return false;
+      const meetingMs = Number((c.idempotencyKey || '').split(':').pop());
+      return Number.isFinite(meetingMs) && meetingMs > now.getTime();
+    });
+    if (upcoming) {
       return true;
     }
   }
 
-  // 3. Check general Founder / Booking model
+  // 3. Check general Founder / Booking model (upcoming, not cancelled)
   if (cleanEmail) {
     const generalBooking = await prisma.booking.findFirst({
       where: {
         founder: { email: cleanEmail },
-        scheduledAt: { not: null },
+        scheduledAt: { gt: now },
         status: { notIn: ['cancelled', 'failed'] },
       },
       select: { id: true },

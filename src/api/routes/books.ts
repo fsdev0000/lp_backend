@@ -10,8 +10,14 @@ import {
   verifyEntitlementForStream,
   DEFAULT_BOOK_ID,
 } from '../../services/audiobookService';
+import { createRateLimiter } from '../../middleware/rateLimiter';
+import { isCheckoutSessionId, takeCheckoutSessionLookup } from '../../services/stripeWebhookEnv';
 
 export const booksRouter = Router();
+
+// N6: checkout and access checks call Stripe (checkout also writes a pending purchase row): rate-limited per IP.
+const audiobookCheckoutLimiter = createRateLimiter({ limit: 10, max: 10, windowMs: 15 * 60 * 1000 });
+const audiobookAccessLimiter = createRateLimiter({ limit: 60, max: 60, windowMs: 15 * 60 * 1000 });
 
 /**
  * Extracts purchase entitlement token from standard locations:
@@ -91,7 +97,7 @@ booksRouter.get('/:bookId/audio/preview', async (req: Request, res: Response): P
  * Initiates a Stripe Hosted Checkout Session for the English audiobook.
  * Returns the hosted checkout URL and session ID.
  */
-booksRouter.post('/:bookId/checkout', async (req: Request, res: Response): Promise<void> => {
+booksRouter.post('/:bookId/checkout', audiobookCheckoutLimiter, async (req: Request, res: Response): Promise<void> => {
   const bookId = getBookIdParam(req);
 
   if (!isValidBookId(bookId)) {
@@ -132,9 +138,9 @@ booksRouter.post('/:bookId/checkout', async (req: Request, res: Response): Promi
     });
   } catch (err: any) {
     console.error('[Audiobook Checkout] Error creating checkout session:', err.message);
+    // N16: the error text (env names, price ids, Stripe mode) stays in the log.
     res.status(400).json({
       error: 'Failed to create checkout session',
-      message: err.message,
     });
   }
 });
@@ -145,7 +151,7 @@ booksRouter.post('/:bookId/checkout', async (req: Request, res: Response): Promi
  * Verifies purchase access status using an access token or Stripe checkout session ID.
  * Returns { hasAccess: true, accessToken, ... } or { hasAccess: false, ... }.
  */
-booksRouter.get('/:bookId/access', async (req: Request, res: Response): Promise<void> => {
+booksRouter.get('/:bookId/access', audiobookAccessLimiter, async (req: Request, res: Response): Promise<void> => {
   const bookId = getBookIdParam(req);
 
   if (!isValidBookId(bookId)) {
@@ -165,6 +171,22 @@ booksRouter.get('/:bookId/access', async (req: Request, res: Response): Promise<
     return;
   }
 
+  // N6: a session id lookup can call Stripe: only a Checkout Session id, within its per-session limit.
+  if (!token && sessionId) {
+    if (!isCheckoutSessionId(sessionId)) {
+      res.status(200).json({
+        hasAccess: false,
+        bookId: normalizeBookId(bookId),
+        message: 'No valid purchase entitlement found',
+      });
+      return;
+    }
+    if (!takeCheckoutSessionLookup(sessionId)) {
+      res.status(429).json({ hasAccess: false, error: 'Too many requests. Please try again later.' });
+      return;
+    }
+  }
+
   try {
     const accessResult = await checkPurchaseAccess(bookId, {
       token,
@@ -177,7 +199,6 @@ booksRouter.get('/:bookId/access', async (req: Request, res: Response): Promise<
     res.status(500).json({
       hasAccess: false,
       error: 'Failed to verify purchase access',
-      message: err.message,
     });
   }
 });

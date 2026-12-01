@@ -4,11 +4,15 @@ import { SseStreamManager } from '../realtime/sseStreamManager';
 export class RealtimePollingJob {
   private static interval: NodeJS.Timeout | null = null;
   private static ga4Adapter = new Ga4Adapter();
+  private static isPolling = false;
 
   public static start(pollingIntervalMs = 20000): void {
     if (this.interval) return;
 
     this.interval = setInterval(async () => {
+      // Skip a tick while the previous one still runs, so a slow older poll can't overwrite a newer count.
+      if (this.isPolling) return;
+      this.isPolling = true;
       try {
         const streamManager = SseStreamManager.getInstance();
         const activeDomains = streamManager.getActiveDomains();
@@ -45,6 +49,8 @@ export class RealtimePollingJob {
         }
       } catch (err) {
         console.error('[RealtimePollingJob] Polling error:', err);
+      } finally {
+        this.isPolling = false;
       }
     }, pollingIntervalMs);
   }

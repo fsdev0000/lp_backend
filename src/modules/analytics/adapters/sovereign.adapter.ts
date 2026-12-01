@@ -1,4 +1,4 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import { ISovereignAdapter } from './interfaces';
 import {
   resolveWindow,
@@ -11,11 +11,24 @@ import {
   countDistinctEmails,
   inquiryVisitWhere,
   isLeDomain,
+  isTestLeadEmail,
   scanWhere,
 } from '../utils/inquiries';
 import { lionelWebsiteService } from '../../lionelWebsite/services/lionelWebsite.service';
 
-const prisma = new PrismaClient();
+/**
+ * Masterclass sales: enrollments paid in the window, through live-mode Stripe Checkout only. Staging runs Stripe in
+ * test mode (session ids `cs_test_…`) against the same database. Only status paid counts, so a refund drops out once
+ * the webhook changes the status.
+ */
+export function paidMasterclassWhere(start: Date, end: Date): Record<string, any> {
+  return {
+    paymentStatus: { in: ['paid', 'PAID'] },
+    stripeSessionId: { startsWith: 'cs_live_' },
+    // Rows paid before `paidAt` was recorded fall back to their checkout start.
+    OR: [{ paidAt: { gte: start, lte: end } }, { paidAt: null, createdAt: { gte: start, lte: end } }],
+  };
+}
 
 export class SovereignAdapter implements ISovereignAdapter {
   public async getAttributedLeadsCount(startDateOrRange: string, endDate?: string, domain?: string): Promise<number> {
@@ -67,14 +80,25 @@ export class SovereignAdapter implements ISovereignAdapter {
 
     // Item 2.3: Only count verified paid deals; divide cents by 100
     const enrollments = await prisma.masterclassEnrollment.findMany({
-      where: {
-        createdAt: { gte: start, lte: end },
-        paymentStatus: { in: ['paid', 'PAID'] },
-      },
-      select: { amount: true, paymentStatus: true },
+      where: paidMasterclassWhere(start, end),
+      select: { amount: true, paymentStatus: true, currency: true, metadata: true },
     });
 
-    const totalCents = enrollments.reduce((acc, curr) => acc + (curr.amount || 0), 0);
+    // D11: US dollars only (the sum is shown in $), minus partial refunds; a payment Stripe reported as test mode
+    // never counts.
+    const totalCents = enrollments.reduce((acc, curr) => {
+      const currency = curr.currency?.trim().toLowerCase();
+      if (currency && currency !== 'usd') return acc;
+      let meta: Record<string, any> = {};
+      try {
+        meta = curr.metadata ? JSON.parse(curr.metadata) : {};
+      } catch {
+        meta = {};
+      }
+      if (meta?.livemode === false) return acc;
+      const refunded = Number(meta?.amountRefunded) || 0;
+      return acc + Math.max(0, (curr.amount || 0) - refunded);
+    }, 0);
     return Math.round((totalCents / 100) * 100) / 100;
   }
 
@@ -106,6 +130,7 @@ export class SovereignAdapter implements ISovereignAdapter {
             orderBy: { createdAt: 'desc' },
             select: {
               id: true,
+              email: true,
               fullName: true,
               companyName: true,
               overallNormalised: true,
@@ -134,7 +159,7 @@ export class SovereignAdapter implements ISovereignAdapter {
     const forms = visits
       .filter((v) => {
         const email = v.email?.trim().toLowerCase();
-        if (!email || seen.has(email)) return false;
+        if (!email || seen.has(email) || isTestLeadEmail(email)) return false;
         seen.add(email);
         return true;
       })
@@ -154,7 +179,7 @@ export class SovereignAdapter implements ISovereignAdapter {
         };
       });
 
-    const scanRows = scans.map((s) => ({
+    const scanRows = scans.filter((s) => !isTestLeadEmail(s.email)).map((s) => ({
       id: s.id,
       name: s.fullName,
       company: s.companyName,
@@ -228,7 +253,7 @@ export class SovereignAdapter implements ISovereignAdapter {
       for (const v of visits) {
         const src = (v.utmSource || '').toLowerCase();
         const email = v.email?.trim().toLowerCase();
-        if (!email) continue;
+        if (!email || isTestLeadEmail(email)) continue;
         for (const ch of channels) {
           if (!src.includes(ch)) continue;
           if (!emailsByChannel.has(ch)) emailsByChannel.set(ch, new Set());

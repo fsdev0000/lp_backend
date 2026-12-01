@@ -1,17 +1,12 @@
 import { Router } from 'express';
-import multer from 'multer';
 import { requireCrmAuth, requireCrmRoles, optionalCrmAuth } from '../../middleware/crmRoleAuth';
-import { crmPostsController } from './controllers/crmPosts.controller';
+import { crmPostsController, crmMediaUpload } from './controllers/crmPosts.controller';
 import { hardeningController } from './controllers/hardening.controller';
 import { notificationSettingsController } from './controllers/notificationSettings.controller';
 import { crmHealthService } from './monitoring/crmHealth.service';
 
 export const crmAutomationRouter = Router();
 
-const upload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: 100 * 1024 * 1024 },
-});
 
 // Caption/document file content preview (accessible strictly to authenticated CRM users)
 crmAutomationRouter.get('/posts/:id/caption-file-content', requireCrmAuth, crmPostsController.getCaptionFileContent);
@@ -35,7 +30,7 @@ crmAutomationRouter.patch(
 crmAutomationRouter.post(
   '/posts/:id/media',
   requireCrmRoles('super_admin', 'admin', 'manager', 'user'),
-  upload.single('file'),
+  crmMediaUpload.single('file'), // to a temp file on disk, not memory (B89)
   crmPostsController.uploadMedia
 );
 crmAutomationRouter.post(
@@ -88,9 +83,10 @@ crmAutomationRouter.post(
 );
 
 // Step 5 Hardening: Screen 5 (Accounts & Settings) & Manual Run-Now Triggers
+// Accounts data (external ids, token expiry, aliases, job errors) is Admin only.
 crmAutomationRouter.get(
   '/accounts',
-  requireCrmRoles('admin', 'approver', 'editor'),
+  requireCrmRoles('admin'),
   hardeningController.listAccountsAndSettings
 );
 crmAutomationRouter.post(
@@ -110,9 +106,10 @@ crmAutomationRouter.get(
   requireCrmRoles('admin', 'approver', 'editor'),
   notificationSettingsController.getSettings
 );
+// Changing recipients or the email dry-run is Super Admin only.
 crmAutomationRouter.put(
   '/settings/notifications',
-  requireCrmRoles('admin', 'approver'),
+  requireCrmRoles('super_admin'),
   notificationSettingsController.updateSettings
 );
 crmAutomationRouter.post(

@@ -9,3 +9,5 @@ private
 private/
 *.pem
 *.key
+prisma/dev.db
+prisma/seed.ts

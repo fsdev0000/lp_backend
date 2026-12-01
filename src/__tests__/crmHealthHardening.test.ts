@@ -1,9 +1,13 @@
-import { describe, it, expect, beforeEach, afterEach } from '@jest/globals';
+import { describe, it, expect, beforeEach, afterEach, jest } from '@jest/globals';
 import request from 'supertest';
 import express from 'express';
 import { crmHealthHandler, crmHealthService } from '../modules/automation/monitoring/crmHealth.service';
 import { generateCrmSessionToken } from '../utils/sessionToken';
 import { InstagramAdapter } from '../modules/social/adapters/instagram.adapter';
+import { YouTubeAdapter } from '../modules/analytics/adapters/youtube.adapter';
+import { TikTokAdapter } from '../modules/social/adapters/tiktok.adapter';
+import { LinkedInAdapter } from '../modules/social/adapters/linkedin.adapter';
+import { prisma } from '../utils/prisma';
 
 process.env.CRM_SESSION_SECRET = 'test-crm-session-secret-for-health-hardening-32bytes';
 process.env.CRM_API_KEY = 'valid-crm-api-key-test';
@@ -28,11 +32,26 @@ describe('CRM Health Endpoint & Platform Hardening (GET /crm/health)', () => {
     InstagramAdapter.resetMemoryConnectionForTests();
     process.env.CRM_SESSION_SECRET = 'test-crm-session-secret-for-health-hardening-32bytes';
     process.env.CRM_API_KEY = 'valid-crm-api-key-test';
+
+    // Platform status now comes from a live call per platform (cached for 4 minutes): drop the cache and answer
+    // those calls here, so no test reaches YouTube, Meta, TikTok or LinkedIn
+    (crmHealthService as any).liveChecks = null;
+    jest.spyOn(YouTubeAdapter.prototype, 'ping').mockResolvedValue({ status: 'HEALTHY', latencyMs: 5 });
+    jest.spyOn(prisma.socialAccountConnection, 'findUnique').mockResolvedValue(null as any);
+    jest
+      .spyOn(InstagramAdapter.prototype, 'inspectToken')
+      .mockResolvedValue({ isValid: true, expiresAt: null, scopes: ['instagram_basic'] } as any);
+    jest
+      .spyOn(InstagramAdapter.prototype, 'ping')
+      .mockResolvedValue({ status: 'HEALTHY', latencyMs: 5, message: 'Connected as @lioneleersteling' });
+    jest.spyOn(TikTokAdapter.prototype, 'getActiveConnection').mockResolvedValue(null as any);
+    jest.spyOn(LinkedInAdapter.prototype, 'ensureValidConnection').mockResolvedValue(null as any);
   });
 
   afterEach(() => {
     InstagramAdapter.resetMemoryConnectionForTests();
     process.env = { ...originalEnv };
+    jest.restoreAllMocks();
   });
 
   describe('Authentication Scoping & Public Probe Privacy', () => {
@@ -127,7 +146,7 @@ describe('CRM Health Endpoint & Platform Hardening (GET /crm/health)', () => {
       const report = await crmHealthService.getHealthStatus();
 
       expect(report.platforms.youtube.status).toBe('DISCONNECTED');
-      expect(report.platforms.youtube.details).toContain('not connected');
+      expect(report.platforms.youtube.details).toContain('API key not set');
     });
 
     it('shows Instagram as DISCONNECTED when neither DB connection nor environment token exists', async () => {

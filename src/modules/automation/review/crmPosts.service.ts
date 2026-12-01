@@ -1,3 +1,6 @@
+import fs from 'fs';
+import { Writable } from 'stream';
+import { pipeline } from 'stream/promises';
 import { randomUUID, createHash } from 'crypto';
 import { Platform, PostStatus } from '@prisma/client';
 import {
@@ -11,6 +14,7 @@ import {
   buildStorageObjectKey,
   normalizeFileNameNfc,
 } from '../storage/storage.service';
+import { MediaProbeStream } from '../storage/mediaStream';
 import {
   notificationService,
   formatDualTimezone,
@@ -22,6 +26,7 @@ import {
   extractDocxText,
 } from '../ingest/fileParsers';
 import { PLATFORM_LIMITS } from './geminiDraft.service';
+import { buildFullPostCaption } from '../publisher/adapters/base.adapter';
 import {
   AuthenticatedCrmUser,
   checkCanApprovePostWorkspace,
@@ -69,6 +74,55 @@ export function computeRevisionDiffSummary(
   return changes.length > 0 ? changes.join('; ') : 'Resubmitted without text changes';
 }
 
+/** Statuses whose text, options and files may still change; any other status is being published or is final. */
+const EDITABLE_STATUSES = new Set<string>([
+  'BLOCKED',
+  'PENDING_REVIEW',
+  'CHANGES_REQUESTED',
+  'APPROVED',
+  'FAILED',
+  'MISSED',
+]);
+/** Statuses where an edit is a new revision that needs (re-)approval; BLOCKED and CHANGES_REQUESTED are drafts. */
+const REVIEWED_STATUSES = new Set<string>(['PENDING_REVIEW', 'APPROVED', 'FAILED', 'MISSED']);
+const UPLOAD_MEDIA_ROLES = ['MAIN', 'THUMBNAIL', 'COVER'];
+/** Channels the publisher posts to, and so cuts at their limit. */
+const AUTO_PUBLISHED_PLATFORMS = new Set<string>(['LINKEDIN', 'INSTAGRAM', 'TIKTOK', 'YOUTUBE']);
+
+function assertEditable(post: { id: string; status: string; processingRef?: string | null }) {
+  if (post.status === 'APPROVED' && post.processingRef) {
+    throw new InvalidTransitionError(`Post ${post.id} is being published; it can't be edited now`);
+  }
+  if (!EDITABLE_STATUSES.has(post.status)) {
+    throw new InvalidTransitionError(`Post ${post.id} is ${post.status}; it can't be edited`);
+  }
+}
+
+/** The publisher cuts the text at the channel's limit, hashtags first: refuse to approve text that would be cut. */
+function assertWithinPlatformLimits(post: {
+  platform: string;
+  mode: string;
+  title?: string | null;
+  caption?: string | null;
+  hashtags?: string[] | null;
+}) {
+  if (post.mode !== 'AUTO' || !AUTO_PUBLISHED_PLATFORMS.has(post.platform)) return;
+  const limits = PLATFORM_LIMITS[post.platform] || PLATFORM_LIMITS.DEFAULT;
+  // TikTok posts the title when there is no caption (tiktok.adapter).
+  const source = post.platform === 'TIKTOK' ? post.caption || post.title : post.caption;
+  const fullText = buildFullPostCaption(source, post.hashtags || []);
+  if (fullText.length > limits.maxCaptionLength) {
+    throw new InvalidTransitionError(
+      `The ${post.platform} text is ${fullText.length} characters with its hashtags; the limit is ${limits.maxCaptionLength}. Shorten it before approving.`
+    );
+  }
+  if (post.platform === 'YOUTUBE' && post.title && post.title.length > limits.maxTitleLength) {
+    throw new InvalidTransitionError(
+      `The YouTube title is ${post.title.length} characters; the limit is ${limits.maxTitleLength}. Shorten it before approving.`
+    );
+  }
+}
+
 /**
  * Item 29: calendar actions in the CRM's Activity log (social_audit_logs), next to the post's own review history.
  * Never blocks the action itself.
@@ -76,7 +130,7 @@ export function computeRevisionDiffSummary(
 async function logCalendarActivity(
   actor: AuthenticatedCrmUser,
   action: string,
-  post: { id: string; platform: string; title?: string | null },
+  post: { id: string; platform: string; title?: string | null; workspace?: string | null; options?: any },
   details: string
 ) {
   try {
@@ -86,6 +140,8 @@ async function logCalendarActivity(
         action,
         entity: `CalendarPost #${post.id}`,
         details: `${post.platform} "${post.title || 'Untitled'}": ${details}`,
+        // The post's brand (as its access check resolves it): the Activity log is filtered by it
+        metadata: { workspace: resolvePostWorkspace(post) },
       },
     });
   } catch (err: any) {
@@ -360,9 +416,52 @@ export class CrmPostsService {
   }
 
   /**
+   * A new revision keeps the previous revision's files (except `replacing`, the slot a new upload fills).
+   * Returns the files carried forward.
+   */
+  private async carryMediaToRevision(
+    post: {
+      id: string;
+      revision: number;
+      media: Array<{ assetId: string; role: string; position: number; revision: number; asset: any }>;
+    },
+    newRevision: number,
+    replacing?: { role: string; position: number }
+  ) {
+    const prevRevMedia = post.media.filter(
+      (m) =>
+        m.revision === post.revision &&
+        !(replacing && m.role === replacing.role && m.position === replacing.position)
+    );
+    for (const pm of prevRevMedia) {
+      await automationPrisma.postMedia.upsert({
+        where: {
+          postId_assetId_role_revision: {
+            postId: post.id,
+            assetId: pm.assetId,
+            role: pm.role,
+            revision: newRevision,
+          },
+        },
+        update: { position: pm.position },
+        create: {
+          postId: post.id,
+          assetId: pm.assetId,
+          role: pm.role,
+          position: pm.position,
+          revision: newRevision,
+        },
+      });
+    }
+    return prevRevMedia;
+  }
+
+  /**
    * PATCH /posts/:id — Editor/Admin updates caption, title, hashtags, options, or scheduledAt.
    * Enforces:
-   * - Editing an APPROVED post sends it back to PENDING_REVIEW (revision + 1, approval cleared)
+   * - No edits while the post is being published, or once it is final
+   * - A content change (text or options) after drafting is a new revision that needs (re-)approval: APPROVED and
+   *   FAILED go back to PENDING_REVIEW, a PENDING_REVIEW post gets a new revision, a MISSED post loses its approval
    * - Setting a new scheduledAt on a MISSED post transitions via RESCHEDULE
    */
   public async updatePost(
@@ -389,6 +488,7 @@ export class CrmPostsService {
     }
 
     await this.assertCanAccessPostWorkspace(existing, actor);
+    assertEditable(existing);
 
     const nextTitle = updates.title !== undefined ? updates.title : existing.title;
     const nextCaption = updates.caption !== undefined ? updates.caption : existing.caption;
@@ -403,65 +503,70 @@ export class CrmPostsService {
       ? new Date(updates.scheduledAt)
       : existing.scheduledAt;
 
-    const contentChanged =
+    const textChanged =
       (nextTitle || '') !== (existing.title || '') ||
       (nextCaption || '') !== (existing.caption || '') ||
       JSON.stringify(nextHashtags) !== JSON.stringify(existing.hashtags);
+    // Options decide how the post goes out (LinkedIn author, TikTok/YouTube privacy, playlist): they are content.
+    const optionsChanged =
+      typeof updates.options === 'object' &&
+      updates.options !== null &&
+      Object.keys(updates.options).some(
+        (key) => JSON.stringify(updates.options![key]) !== JSON.stringify(currentOpts[key])
+      );
+    const contentChanged = textChanged || optionsChanged;
 
     const scheduleChanged = nextScheduledAt.getTime() !== existing.scheduledAt.getTime();
 
-    await automationPrisma.post.update({
-      where: { id: postId },
-      data: {
-        title: nextTitle,
-        caption: nextCaption,
-        hashtags: nextHashtags,
-        options: nextOptions,
-        scheduledAt: nextScheduledAt,
-      },
-    });
+    // Saved together with the state change, in one conditional write: nothing is saved if the post moved on
+    // meanwhile (e.g. the publisher locked it), and an approved post never holds unapproved text.
+    const postData = {
+      title: nextTitle,
+      caption: nextCaption,
+      hashtags: nextHashtags,
+      options: nextOptions,
+      scheduledAt: nextScheduledAt,
+      // Marks a person's edit, which the Gemini draft step must not overwrite.
+      ...(textChanged ? { captionSource: 'CRM_EDIT' } : {}),
+    };
 
-    let updatedPost = await automationPrisma.post.findUnique({ where: { id: postId } });
-
-    // Edge Case #17: Rescheduling a MISSED post
+    let updatedPost;
     if (existing.status === 'MISSED' && scheduleChanged) {
+      // Edge Case #17: Rescheduling a MISSED post
       updatedPost = await transition(postId, 'RESCHEDULE', {
         actorId: actor.email,
         newScheduledAt: nextScheduledAt,
         contentChanged,
         comment: `Rescheduled by ${actor.email}`,
+        postData,
+        expectedRevision: existing.revision,
       });
-    } else if (existing.status === 'APPROVED' && contentChanged) {
-      // Plan Section 8 Rule 6 & Edge Case #18: Any edit to an APPROVED post sends it back to PENDING_REVIEW
+    } else if (contentChanged && REVIEWED_STATUSES.has(existing.status)) {
+      // Plan Section 8 Rule 6 & Edge Case #18: any content change after drafting needs (re-)approval
       updatedPost = await transition(postId, 'EDIT_CONTENT', {
         actorId: actor.email,
-        comment: `Edited after approval by ${actor.email}; re-approval required`,
+        comment:
+          existing.status === 'PENDING_REVIEW'
+            ? `Edited during review by ${actor.email}`
+            : `Edited after approval by ${actor.email}; re-approval required`,
+        postData,
+        expectedRevision: existing.revision,
       });
-
-      // Carry PostMedia links forward to the new revision
-      const prevRevMedia = existing.media.filter((m) => m.revision === existing.revision);
-      for (const pm of prevRevMedia) {
-        await automationPrisma.postMedia.upsert({
-          where: {
-            postId_assetId_role_revision: {
-              postId,
-              assetId: pm.assetId,
-              role: pm.role,
-              revision: updatedPost.revision,
-            },
-          },
-          update: { position: pm.position },
-          create: {
-            postId,
-            assetId: pm.assetId,
-            role: pm.role,
-            position: pm.position,
-            revision: updatedPost.revision,
-          },
-        });
+    } else {
+      const saved = await automationPrisma.post.updateMany({
+        where: { id: postId, status: existing.status, revision: existing.revision },
+        data: postData,
+      });
+      if (saved.count === 0) {
+        throw new InvalidTransitionError(`Post ${postId} changed meanwhile; reload it and try again`);
       }
+      updatedPost = await automationPrisma.post.findUniqueOrThrow({ where: { id: postId } });
+    }
 
-      // Create PostRevision snapshot & queue REVISION_READY notification
+    if (updatedPost.revision !== existing.revision) {
+      // Carry PostMedia links forward to the new revision and snapshot it
+      const prevRevMedia = await this.carryMediaToRevision(existing, updatedPost.revision);
+
       await automationPrisma.postRevision.create({
         data: {
           postId,
@@ -479,23 +584,33 @@ export class CrmPostsService {
         },
       });
 
-      const changeSummary = computeRevisionDiffSummary(
-        { title: existing.title, caption: existing.caption },
-        { title: nextTitle, caption: nextCaption }
-      );
+      // Queue REVISION_READY when the post needs a fresh approval
+      if (updatedPost.status === 'PENDING_REVIEW' && existing.status !== 'PENDING_REVIEW') {
+        const changeSummary = [
+          textChanged
+            ? computeRevisionDiffSummary(
+                { title: existing.title, caption: existing.caption },
+                { title: nextTitle, caption: nextCaption }
+              )
+            : null,
+          optionsChanged ? 'Publishing options changed' : null,
+        ]
+          .filter(Boolean)
+          .join('; ');
 
-      await notificationService.queueRevisionReady({
-        post: {
-          id: updatedPost.id,
-          platform: updatedPost.platform,
-          scheduledAt: updatedPost.scheduledAt,
-          title: updatedPost.title,
-          caption: updatedPost.caption,
-          revision: updatedPost.revision,
-        },
-        editorActor: actor.email,
-        changeSummary,
-      });
+        await notificationService.queueRevisionReady({
+          post: {
+            id: updatedPost.id,
+            platform: updatedPost.platform,
+            scheduledAt: updatedPost.scheduledAt,
+            title: updatedPost.title,
+            caption: updatedPost.caption,
+            revision: updatedPost.revision,
+          },
+          editorActor: actor.email,
+          changeSummary,
+        });
+      }
     }
 
     return this.getPostDetail(postId);
@@ -503,14 +618,19 @@ export class CrmPostsService {
 
   /**
    * POST /posts/:id/media — Editor uploads a replacement media file straight to StorageService.
+   * On a reviewed post this is a new revision that keeps the other files and needs (re-)approval.
    */
   public async replacePostMedia(
     postId: string,
     input: {
       fileName: string;
       mimeType: string;
-      base64Data: string;
-      role?: 'MAIN' | 'THUMBNAIL' | 'COVER';
+      /** The file itself (multipart upload); `base64Data` is the JSON alternative. */
+      data?: Buffer;
+      /** The file on disk (multipart temp file): a MAIN file is streamed from it, never read into memory whole (B89). */
+      filePath?: string;
+      base64Data?: string;
+      role?: string;
       position?: number;
       skipStoragePut?: boolean;
     },
@@ -518,26 +638,70 @@ export class CrmPostsService {
   ) {
     const post = await automationPrisma.post.findUnique({
       where: { id: postId },
-      include: { contentItem: true },
+      include: { contentItem: true, media: { include: { asset: true } } },
     });
     if (!post) {
       throw new Error(`Post ${postId} not found`);
     }
 
     await this.assertCanAccessPostWorkspace(post, actor);
+    assertEditable(post);
 
-    const buffer = Buffer.from(input.base64Data || '', 'base64');
-    const normalizedName = normalizeFileNameNfc(input.fileName || 'upload.bin');
     const role = input.role || 'MAIN';
+    if (!UPLOAD_MEDIA_ROLES.includes(role)) {
+      throw new InvalidTransitionError(`role must be one of ${UPLOAD_MEDIA_ROLES.join(', ')}`);
+    }
     const position = input.position ?? 0;
+    if (!Number.isInteger(position) || position < 0) {
+      throw new InvalidTransitionError('position must be a whole number, 0 or more');
+    }
 
-    const probed = probeMediaBuffer(buffer, input.mimeType, normalizedName);
+    const normalizedName = normalizeFileNameNfc(input.fileName || 'upload.bin');
+    let mimeType = input.mimeType;
+
+    // A MAIN file on disk is never read into memory whole (B89): its size comes from the disk, and its md5 and the
+    // probe sample from one read of the file. A thumbnail or cover (2 MB at most) is read whole.
+    const streamFromDisk = Boolean(input.filePath) && role === 'MAIN';
+    let buffer: Buffer | null = null;
+    let sizeBytes: number;
+    let checksumMd5: string;
+    let probeSample: Buffer;
+    if (streamFromDisk) {
+      sizeBytes = (await fs.promises.stat(input.filePath!)).size;
+      const md5 = createHash('md5');
+      const probe = new MediaProbeStream();
+      await pipeline(
+        fs.createReadStream(input.filePath!),
+        probe,
+        new Writable({
+          write: (chunk, _encoding, done) => {
+            md5.update(chunk);
+            done();
+          },
+        })
+      );
+      checksumMd5 = md5.digest('hex');
+      probeSample = probe.sample();
+    } else {
+      // A thumbnail or cover over 2 MB is refused from its size on disk, before it is read into memory
+      if (input.filePath && (await fs.promises.stat(input.filePath)).size > 2 * 1024 * 1024) {
+        throw new InvalidTransitionError(`${role} must be 2 MB or smaller (YouTube's thumbnail limit)`);
+      }
+      buffer =
+        input.data ??
+        (input.filePath ? await fs.promises.readFile(input.filePath) : Buffer.from(input.base64Data || '', 'base64'));
+      sizeBytes = buffer.length;
+      checksumMd5 = createHash('md5').update(buffer).digest('hex');
+      probeSample = buffer;
+    }
+
+    const probed = probeMediaBuffer(probeSample, input.mimeType, normalizedName);
     if (role === 'MAIN') {
       const check = validateMediaForPlatform({
         platform: post.platform,
         mimeType: input.mimeType,
         fileName: normalizedName,
-        sizeBytes: buffer.length,
+        sizeBytes,
         width: probed.width,
         height: probed.height,
         durationSec: probed.durationSec,
@@ -547,19 +711,40 @@ export class CrmPostsService {
           check.invalidReason || 'Uploaded file failed platform validation'
         );
       }
+    } else {
+      // A thumbnail or cover goes to YouTube or Instagram as an image: checked on its bytes, not its name.
+      const image = buffer!; // always read whole (above)
+      const isJpeg = image.length > 3 && image[0] === 0xff && image[1] === 0xd8 && image[2] === 0xff;
+      const isPng =
+        image.length > 8 &&
+        image.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]));
+      if (post.platform === 'INSTAGRAM' ? !isJpeg : !isJpeg && !isPng) {
+        throw new InvalidTransitionError(
+          `${role} must be a ${post.platform === 'INSTAGRAM' ? 'JPEG' : 'JPEG or PNG'} image`
+        );
+      }
+      if (image.length > 2 * 1024 * 1024) {
+        throw new InvalidTransitionError(`${role} must be 2 MB or smaller (YouTube's thumbnail limit)`);
+      }
+      mimeType = isJpeg ? 'image/jpeg' : 'image/png';
     }
 
     const assetUuid = randomUUID();
     const objectKey = buildStorageObjectKey(assetUuid, normalizedName);
-    const checksumMd5 = createHash('md5').update(buffer).digest('hex');
 
     if (!input.skipStoragePut && process.env.NODE_ENV !== 'test') {
-      await this.storage.put({
-        bucket: this.storage.defaultBucket,
-        objectKey,
-        data: buffer,
-        contentType: input.mimeType,
-      });
+      const data = buffer ?? fs.createReadStream(input.filePath!);
+      try {
+        await this.storage.put({
+          bucket: this.storage.defaultBucket,
+          objectKey,
+          data,
+          contentType: mimeType,
+        });
+      } finally {
+        // A failed upload may stop reading the file: close it
+        if (!Buffer.isBuffer(data)) data.destroy();
+      }
     }
 
     const asset = await automationPrisma.mediaAsset.create({
@@ -568,8 +753,8 @@ export class CrmPostsService {
         driveFileId: `crm-upload-${assetUuid}`,
         checksumMd5,
         fileName: normalizedName,
-        mimeType: input.mimeType,
-        sizeBytes: BigInt(buffer.length),
+        mimeType,
+        sizeBytes: BigInt(sizeBytes),
         width: probed.width ?? null,
         height: probed.height ?? null,
         durationSec: probed.durationSec ?? null,
@@ -581,14 +766,18 @@ export class CrmPostsService {
     });
 
     let targetRevision = post.revision;
+    let transitioned: Awaited<ReturnType<typeof transition>> | null = null;
 
-    // If post was APPROVED, replacing media sends it back to PENDING_REVIEW (revision + 1)
-    if (post.status === 'APPROVED') {
-      const transitioned = await transition(postId, 'EDIT_CONTENT', {
+    // On a reviewed post (APPROVED, PENDING_REVIEW, FAILED, MISSED) a new file is a new revision that keeps the
+    // other files and needs (re-)approval
+    if (REVIEWED_STATUSES.has(post.status)) {
+      transitioned = await transition(postId, 'EDIT_CONTENT', {
         actorId: actor.email,
-        comment: `Replaced ${role} media (${normalizedName}) after approval`,
+        comment: `Replaced ${role} media (${normalizedName})${post.status === 'PENDING_REVIEW' ? '' : ' after approval'}`,
+        expectedRevision: post.revision,
       });
       targetRevision = transitioned.revision;
+      await this.carryMediaToRevision(post, targetRevision, { role, position });
     }
 
     // Remove previous asset in the same role & position for targetRevision, then attach the new asset
@@ -610,6 +799,45 @@ export class CrmPostsService {
         revision: targetRevision,
       },
     });
+
+    if (transitioned) {
+      const revisionMedia = await automationPrisma.postMedia.findMany({
+        where: { postId, revision: targetRevision },
+        include: { asset: true },
+        orderBy: { position: 'asc' },
+      });
+      await automationPrisma.postRevision.create({
+        data: {
+          postId,
+          revision: targetRevision,
+          title: transitioned.title,
+          caption: transitioned.caption,
+          mediaSnapshot: revisionMedia.map((m) => ({
+            assetId: m.assetId,
+            role: m.role,
+            position: m.position,
+            fileName: m.asset.fileName,
+            objectKey: m.asset.objectKey,
+          })),
+          createdById: actor.email,
+        },
+      });
+
+      if (transitioned.status === 'PENDING_REVIEW' && post.status !== 'PENDING_REVIEW') {
+        await notificationService.queueRevisionReady({
+          post: {
+            id: transitioned.id,
+            platform: transitioned.platform,
+            scheduledAt: transitioned.scheduledAt,
+            title: transitioned.title,
+            caption: transitioned.caption,
+            revision: transitioned.revision,
+          },
+          editorActor: actor.email,
+          changeSummary: `${role} file replaced (${normalizedName})`,
+        });
+      }
+    }
 
     return this.getPostDetail(postId);
   }
@@ -790,16 +1018,30 @@ export class CrmPostsService {
 
   /**
    * POST /posts/:id/approve — Super Admin or assigned Manager approves a PENDING_REVIEW post.
+   * `expectedRevision` is the revision the approver saw: if the post changed since, nothing is approved.
    */
   public async approvePost(
     postId: string,
     actor: AuthenticatedCrmUser,
-    comment?: string
+    comment?: string,
+    expectedRevision?: number
   ) {
     await this.assertCanApprovePost(postId, actor);
+    const post = await automationPrisma.post.findUnique({ where: { id: postId } });
+    if (!post) {
+      throw new Error(`Post ${postId} not found`);
+    }
+    if (expectedRevision !== undefined && expectedRevision !== post.revision) {
+      throw new InvalidTransitionError(
+        `The post changed since you opened it (now revision ${post.revision}, not ${expectedRevision}); reload it and review again`
+      );
+    }
+    assertWithinPlatformLimits(post);
+    // Approves exactly the revision checked above (compare-and-set in transition()).
     const updatedPost = await transition(postId, 'APPROVE', {
       actorId: actor.email,
       comment,
+      expectedRevision: post.revision,
     });
 
     // Auto-resolve pending SLA reminders upon executive action
@@ -955,7 +1197,7 @@ export class CrmPostsService {
 
   /**
    * GET /posts/:id/caption-file-content
-   * Loads and extracts text content from the post's caption or attached document file.
+   * Loads and extracts text content from the post's caption or attached document file. Changes nothing.
    */
   public async getCaptionFileContent(postId: string, assetId?: string, actor?: AuthenticatedCrmUser) {
     const post = await automationPrisma.post.findUnique({
@@ -1048,9 +1290,21 @@ export class CrmPostsService {
 
     let extractedText: string | null = null;
 
+    // B127: only caption-type files are read, and only small ones, so an asset id pointing at a video can't pull
+    // the whole file into memory. Other files still get their signed link below.
+    const CAPTION_FILE_MAX_BYTES = 5 * 1024 * 1024;
+    const looksLikeCaptionFile =
+      targetMedia.role === 'CAPTION_SOURCE' ||
+      /\.(docx|txt|md|rtf)$/i.test(asset.fileName || '') ||
+      /word|document|^text\//i.test(asset.mimeType || '');
+    const declaredSize = Number(asset.sizeBytes || 0);
+
     try {
-      const buf = await this.storage.get(objectKey, asset.bucket);
-      if (buf && buf.length > 0) {
+      const buf =
+        looksLikeCaptionFile && declaredSize <= CAPTION_FILE_MAX_BYTES
+          ? await this.storage.get(objectKey, asset.bucket)
+          : null;
+      if (buf && buf.length > 0 && buf.length <= CAPTION_FILE_MAX_BYTES) {
         // Try docx parsing first (validates zip structure)
         try {
           extractedText = extractDocxText(buf);
@@ -1074,15 +1328,8 @@ export class CrmPostsService {
       console.warn(`[getCaptionFileContent] failed to read buffer for asset ${asset.id}:`, err?.message);
     }
 
-    if (extractedText && extractedText.trim()) {
-      await automationPrisma.post.update({
-        where: { id: post.id },
-        data: {
-          caption: extractedText.trim(),
-          captionSource: 'DRIVE_FILE',
-        },
-      });
-    }
+    // Read-only: the file's text is returned, never saved as the caption. Changing the caption goes through an
+    // edit, which sends a reviewed post back for approval.
 
     let signedUrl: string | null = null;
     try {
@@ -1090,6 +1337,8 @@ export class CrmPostsService {
     } catch {
       signedUrl = null;
     }
+
+    if (extractedText && extractedText.length > 20000) extractedText = extractedText.slice(0, 20000);
 
     return {
       caption: extractedText?.trim() || post.caption || null,

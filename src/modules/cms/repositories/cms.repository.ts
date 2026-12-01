@@ -1,4 +1,5 @@
-import { PrismaClient, CmsPageStatus } from '@prisma/client';
+import { CmsPageStatus } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import {
   CmsPageInput,
   CmsSectionInput,
@@ -8,151 +9,13 @@ import {
   CmsSiteSettingInput,
 } from '../validation/cms.validation';
 
-const prisma = new PrismaClient();
+/** CMS texts belong to leadersperformance.ae (cmsAuth): their Activity log entries carry that brand. */
+const CMS_AUDIT_METADATA = { workspace: 'leaders_performance' };
 
 export class CmsRepository {
-  private static tablesInitialized = false;
-
-  /**
-   * Automatically ensure CMS tables exist in database on first access
-   */
-  public async ensureTables(): Promise<void> {
-    if (CmsRepository.tablesInitialized) return;
-
-    const statements = [
-      `DO $$ BEGIN
-        CREATE TYPE "CmsPageStatus" AS ENUM ('DRAFT', 'PUBLISHED', 'ARCHIVED');
-      EXCEPTION
-        WHEN duplicate_object THEN null;
-      END $$;`,
-      `CREATE TABLE IF NOT EXISTS "cms_pages" (
-        "id" TEXT PRIMARY KEY DEFAULT gen_random_uuid(),
-        "slug" TEXT UNIQUE NOT NULL,
-        "title" TEXT NOT NULL,
-        "description" TEXT,
-        "status" "CmsPageStatus" NOT NULL DEFAULT 'DRAFT',
-        "version" INTEGER NOT NULL DEFAULT 1,
-        "seo_title" TEXT,
-        "meta_description" TEXT,
-        "keywords" TEXT[] DEFAULT ARRAY[]::TEXT[],
-        "og_image" TEXT,
-        "og_type" TEXT NOT NULL DEFAULT 'website',
-        "canonical_url" TEXT,
-        "schema_json" JSONB,
-        "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        "published_at" TIMESTAMP(3)
-      );`,
-      `CREATE TABLE IF NOT EXISTS "cms_page_sections" (
-        "id" TEXT PRIMARY KEY DEFAULT gen_random_uuid(),
-        "page_id" TEXT NOT NULL REFERENCES "cms_pages"("id") ON DELETE CASCADE,
-        "section_key" TEXT NOT NULL,
-        "section_type" TEXT NOT NULL,
-        "order" INTEGER NOT NULL DEFAULT 0,
-        "is_enabled" BOOLEAN NOT NULL DEFAULT true,
-        "content" JSONB NOT NULL,
-        CONSTRAINT "uq_cms_page_section" UNIQUE ("page_id", "section_key")
-      );`,
-      `CREATE TABLE IF NOT EXISTS "cms_testimonials" (
-        "id" TEXT PRIMARY KEY DEFAULT gen_random_uuid(),
-        "name" TEXT NOT NULL,
-        "role" TEXT NOT NULL,
-        "company" TEXT,
-        "avatar_url" TEXT NOT NULL,
-        "short_text" TEXT NOT NULL,
-        "full_text" TEXT[] NOT NULL,
-        "category" TEXT NOT NULL DEFAULT 'general',
-        "order" INTEGER NOT NULL DEFAULT 0,
-        "is_featured" BOOLEAN NOT NULL DEFAULT false,
-        "published" BOOLEAN NOT NULL DEFAULT true,
-        "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
-      );`,
-      `CREATE TABLE IF NOT EXISTS "cms_faqs" (
-        "id" TEXT PRIMARY KEY DEFAULT gen_random_uuid(),
-        "question" TEXT NOT NULL,
-        "answer" TEXT NOT NULL,
-        "category" TEXT NOT NULL,
-        "order" INTEGER NOT NULL DEFAULT 0,
-        "published" BOOLEAN NOT NULL DEFAULT true,
-        "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
-      );`,
-      `CREATE TABLE IF NOT EXISTS "cms_navigation_menus" (
-        "id" TEXT PRIMARY KEY DEFAULT gen_random_uuid(),
-        "location" TEXT UNIQUE NOT NULL,
-        "title" TEXT NOT NULL,
-        "items" JSONB NOT NULL,
-        "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
-      );`,
-      `CREATE TABLE IF NOT EXISTS "cms_site_settings" (
-        "key" TEXT PRIMARY KEY,
-        "value" JSONB NOT NULL,
-        "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
-      );`,
-      `CREATE INDEX IF NOT EXISTS "idx_cms_pages_slug_status" ON "cms_pages"("slug", "status");`,
-      `CREATE INDEX IF NOT EXISTS "idx_cms_sections_page_order" ON "cms_page_sections"("page_id", "order");`,
-      `CREATE INDEX IF NOT EXISTS "idx_cms_testimonials_cat_pub" ON "cms_testimonials"("category", "published");`,
-      `CREATE INDEX IF NOT EXISTS "idx_cms_faqs_cat_pub" ON "cms_faqs"("category", "published");`,
-      `CREATE TABLE IF NOT EXISTS "cms_texts" (
-        "id" TEXT NOT NULL PRIMARY KEY DEFAULT gen_random_uuid(),
-        "key" VARCHAR(200) NOT NULL,
-        "locale" VARCHAR(10) NOT NULL DEFAULT 'en',
-        "has_draft" BOOLEAN NOT NULL DEFAULT false,
-        "draft_value" TEXT,
-        "published_value" TEXT,
-        "updated_by" TEXT,
-        "updated_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
-        "published_by" TEXT,
-        "published_at" TIMESTAMP(3)
-      );`,
-      `CREATE TABLE IF NOT EXISTS "cms_text_revisions" (
-        "id" TEXT NOT NULL PRIMARY KEY DEFAULT gen_random_uuid(),
-        "key" VARCHAR(200) NOT NULL,
-        "locale" VARCHAR(10) NOT NULL DEFAULT 'en',
-        "value" TEXT,
-        "action" VARCHAR(50) NOT NULL,
-        "actor_email" TEXT NOT NULL,
-        "created_at" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP
-      );`,
-      `CREATE UNIQUE INDEX IF NOT EXISTS "cms_texts_key_locale_key" ON "cms_texts"("key", "locale");`,
-      `CREATE INDEX IF NOT EXISTS "cms_texts_locale_idx" ON "cms_texts"("locale");`,
-      `CREATE INDEX IF NOT EXISTS "cms_texts_locale_has_draft_idx" ON "cms_texts"("locale", "has_draft");`,
-      `CREATE INDEX IF NOT EXISTS "cms_text_revisions_key_locale_idx" ON "cms_text_revisions"("key", "locale");`,
-      `CREATE INDEX IF NOT EXISTS "cms_text_revisions_locale_idx" ON "cms_text_revisions"("locale");`,
-      `CREATE INDEX IF NOT EXISTS "cms_text_revisions_created_at_idx" ON "cms_text_revisions"("created_at");`,
-      `DO $$ BEGIN
-        IF EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = 'public' AND table_name = '_prisma_migrations') THEN
-          INSERT INTO "_prisma_migrations" ("id", "checksum", "finished_at", "migration_name", "logs", "rolled_back_at", "started_at", "applied_steps_count")
-          SELECT gen_random_uuid()::text, 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855', NOW(), '20261106_add_cms_texts', NULL, NULL, NOW(), 1
-          WHERE NOT EXISTS (SELECT 1 FROM "_prisma_migrations" WHERE "migration_name" = '20261106_add_cms_texts');
-
-          INSERT INTO "_prisma_migrations" ("id", "checksum", "finished_at", "migration_name", "logs", "rolled_back_at", "started_at", "applied_steps_count")
-          SELECT gen_random_uuid()::text, 'a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0', NOW(), '20261107120000_cms_texts_locale_indexes', NULL, NULL, NOW(), 1
-          WHERE NOT EXISTS (SELECT 1 FROM "_prisma_migrations" WHERE "migration_name" = '20261107120000_cms_texts_locale_indexes');
-        END IF;
-      END $$;`,
-    ];
-
-    try {
-      for (const statement of statements) {
-        await prisma.$executeRawUnsafe(statement).catch((err: any) => {
-          // Ignore if type or index already exists
-          if (!err.message.includes('already exists')) {
-            console.warn('[CmsRepository] Warning on statement:', err.message);
-          }
-        });
-      }
-      CmsRepository.tablesInitialized = true;
-    } catch (err: any) {
-      console.warn('[CmsRepository] Note during ensureTables:', err.message);
-    }
-  }
-
   // --- Pages & Sections ---
 
   public async findPublishedPageBySlug(slug: string) {
-    await this.ensureTables();
     return prisma.cmsPage.findFirst({
       where: {
         slug,
@@ -168,7 +31,6 @@ export class CmsRepository {
   }
 
   public async findPageBySlug(slug: string) {
-    await this.ensureTables();
     return prisma.cmsPage.findUnique({
       where: { slug },
       include: {
@@ -180,7 +42,6 @@ export class CmsRepository {
   }
 
   public async findAllPages(status?: CmsPageStatus) {
-    await this.ensureTables();
     return prisma.cmsPage.findMany({
       where: status ? { status } : undefined,
       select: {
@@ -201,7 +62,6 @@ export class CmsRepository {
   }
 
   public async upsertPage(input: CmsPageInput) {
-    await this.ensureTables();
     const existing = await prisma.cmsPage.findUnique({
       where: { slug: input.slug },
     });
@@ -247,7 +107,6 @@ export class CmsRepository {
   }
 
   public async upsertSection(pageId: string, section: CmsSectionInput) {
-    await this.ensureTables();
     return prisma.cmsPageSection.upsert({
       where: {
         pageId_sectionKey: {
@@ -273,7 +132,6 @@ export class CmsRepository {
   }
 
   public async publishPage(slug: string) {
-    await this.ensureTables();
     const existing = await prisma.cmsPage.findUnique({ where: { slug } });
     const nextVersion = existing ? existing.version + 1 : 1; // Fix 2e: Increment version
 
@@ -294,7 +152,6 @@ export class CmsRepository {
   }
 
   public async deletePage(slug: string) {
-    await this.ensureTables();
     return prisma.cmsPage.delete({
       where: { slug },
     });
@@ -303,7 +160,6 @@ export class CmsRepository {
   // --- Testimonials ---
 
   public async findTestimonials(category?: string, publishedOnly: boolean = true) {
-    await this.ensureTables();
     return prisma.cmsTestimonial.findMany({
       where: {
         ...(category ? { category } : {}),
@@ -314,7 +170,6 @@ export class CmsRepository {
   }
 
   public async upsertTestimonial(id: string | null, input: CmsTestimonialInput) {
-    await this.ensureTables();
     if (id) {
       return prisma.cmsTestimonial.update({
         where: { id },
@@ -350,14 +205,12 @@ export class CmsRepository {
   }
 
   public async deleteTestimonial(id: string) {
-    await this.ensureTables();
     return prisma.cmsTestimonial.delete({ where: { id } });
   }
 
   // --- FAQs ---
 
   public async findFaqs(category?: string, publishedOnly: boolean = true) {
-    await this.ensureTables();
     return prisma.cmsFaq.findMany({
       where: {
         ...(category ? { category } : {}),
@@ -368,7 +221,6 @@ export class CmsRepository {
   }
 
   public async upsertFaq(id: string | null, input: CmsFaqInput) {
-    await this.ensureTables();
     if (id) {
       return prisma.cmsFaq.update({
         where: { id },
@@ -394,26 +246,22 @@ export class CmsRepository {
   }
 
   public async deleteFaq(id: string) {
-    await this.ensureTables();
     return prisma.cmsFaq.delete({ where: { id } });
   }
 
   // --- Navigation Menus ---
 
   public async findNavigationMenu(location: string) {
-    await this.ensureTables();
     return prisma.cmsNavigationMenu.findUnique({
       where: { location },
     });
   }
 
   public async findAllNavigationMenus() {
-    await this.ensureTables();
     return prisma.cmsNavigationMenu.findMany();
   }
 
   public async upsertNavigationMenu(input: CmsNavigationMenuInput) {
-    await this.ensureTables();
     return prisma.cmsNavigationMenu.upsert({
       where: { location: input.location },
       create: {
@@ -431,19 +279,16 @@ export class CmsRepository {
   // --- Site Settings ---
 
   public async findSiteSetting(key: string) {
-    await this.ensureTables();
     return prisma.cmsSiteSetting.findUnique({
       where: { key },
     });
   }
 
   public async findAllSiteSettings() {
-    await this.ensureTables();
     return prisma.cmsSiteSetting.findMany();
   }
 
   public async upsertSiteSetting(input: CmsSiteSettingInput) {
-    await this.ensureTables();
     return prisma.cmsSiteSetting.upsert({
       where: { key: input.key },
       create: {
@@ -486,7 +331,6 @@ export class CmsRepository {
   }
 
   public async findPublishedTexts(locale: string = 'en') {
-    await this.ensureTables();
     const rows = await prisma.cmsText.findMany({
       where: {
         locale,
@@ -516,7 +360,6 @@ export class CmsRepository {
   }
 
   public async findAllTexts(locale: string = 'en') {
-    await this.ensureTables();
     return prisma.cmsText.findMany({
       where: { locale },
       select: {
@@ -534,7 +377,6 @@ export class CmsRepository {
   }
 
   public async upsertTextDraft(key: string, locale: string, value: string | null, actorEmail: string) {
-    await this.ensureTables();
     const existing = await prisma.cmsText.findUnique({
       where: { key_locale: { key, locale } },
     });
@@ -585,6 +427,7 @@ export class CmsRepository {
             action: 'CMS_TEXT_DRAFT_SAVED',
             entity: `CmsText [${locale}] ${key}`,
             details: `Saved draft value: "${existing?.draftValue ?? 'none'}" -> "${value ?? 'null (original)'}"`,
+            metadata: CMS_AUDIT_METADATA,
           },
         })
         .catch(() => {}),
@@ -594,7 +437,6 @@ export class CmsRepository {
   }
 
   public async discardTextDrafts(keys: string[], locale: string = 'en', actorEmail: string) {
-    await this.ensureTables();
     const now = new Date();
     let discardedCount = 0;
 
@@ -640,6 +482,7 @@ export class CmsRepository {
               action: 'CMS_TEXT_DRAFT_DISCARDED',
               entity: `CmsText [${locale}] ${key}`,
               details: `Discarded draft: "${existing.draftValue}" (reverted to published value: "${existing.publishedValue}")`,
+              metadata: CMS_AUDIT_METADATA,
             },
           })
           .catch(() => {}),
@@ -652,7 +495,6 @@ export class CmsRepository {
   }
 
   public async publishTextDrafts(keys: string[] | undefined, locale: string, actorEmail: string) {
-    await this.ensureTables();
     const now = new Date();
     const whereClause: any = {
       locale,
@@ -678,19 +520,25 @@ export class CmsRepository {
       };
     }
 
+    let publishedCount = 0;
     for (const draft of pendingDrafts) {
+      // Publish exactly the draft that was read: a draft saved meanwhile (newer updatedAt or value) stays a draft
+      // instead of being wiped.
+      const { count } = await prisma.cmsText.updateMany({
+        where: { id: draft.id, hasDraft: true, updatedAt: draft.updatedAt, draftValue: draft.draftValue },
+        data: {
+          publishedValue: draft.draftValue,
+          hasDraft: false,
+          draftValue: null,
+          publishedBy: actorEmail,
+          publishedAt: now,
+          updatedAt: now,
+        },
+      });
+      if (count === 0) continue;
+      publishedCount++;
+
       await Promise.all([
-        prisma.cmsText.update({
-          where: { id: draft.id },
-          data: {
-            publishedValue: draft.draftValue,
-            hasDraft: false,
-            draftValue: null,
-            publishedBy: actorEmail,
-            publishedAt: now,
-            updatedAt: now,
-          },
-        }),
         prisma.cmsTextRevision.create({
           data: {
             key: draft.key,
@@ -708,26 +556,67 @@ export class CmsRepository {
               action: 'CMS_TEXT_PUBLISHED',
               entity: `CmsText [${locale}] ${draft.key}`,
               details: `Published live text: "${draft.publishedValue ?? 'none'}" -> "${draft.draftValue ?? 'null (original)'}"`,
+              metadata: CMS_AUDIT_METADATA,
             },
           })
           .catch(() => {}),
       ]);
     }
 
+    if (publishedCount === 0) {
+      return {
+        version: versionConfig.version,
+        publishedAt: versionConfig.publishedAt,
+        publishedCount: 0,
+      };
+    }
+
     // Increment version only when at least one pending draft was published
-    const nextVersion = versionConfig.version + 1;
     const publishedAtStr = now.toISOString();
-    await this.updateTextVersionConfig(locale, nextVersion, publishedAtStr);
+    const nextVersion = await this.incrementTextVersion(locale, publishedAtStr);
 
     return {
       version: nextVersion,
       publishedAt: publishedAtStr,
-      publishedCount: pendingDrafts.length,
+      publishedCount,
     };
   }
 
+  /**
+   * Next text version of a locale, set with compare-and-set so two publishes at once never get the same number.
+   */
+  private async incrementTextVersion(locale: string, publishedAt: string): Promise<number> {
+    const configKey = `cms_texts_version_${locale}`;
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const row = await prisma.systemConfig.findUnique({ where: { key: configKey } });
+      let current = 1;
+      if (row?.value) {
+        try {
+          current = Number(JSON.parse(row.value)?.version) || 1;
+        } catch {}
+      }
+      const next = current + 1;
+      const value = JSON.stringify({ version: next, publishedAt });
+
+      if (!row) {
+        try {
+          await prisma.systemConfig.create({ data: { key: configKey, value } });
+          return next;
+        } catch {
+          continue; // created by another publish meanwhile: read it again
+        }
+      }
+
+      const { count } = await prisma.systemConfig.updateMany({
+        where: { key: configKey, value: row.value },
+        data: { value },
+      });
+      if (count === 1) return next;
+    }
+    throw new Error('Could not update the CMS text version: other publishes kept changing it. Try again.');
+  }
+
   public async findTextHistory(key: string, locale: string = 'en') {
-    await this.ensureTables();
     return prisma.cmsTextRevision.findMany({
       where: { key, locale },
       select: {

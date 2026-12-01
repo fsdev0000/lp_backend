@@ -1,10 +1,9 @@
 import { Router } from 'express';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../utils/prisma';
 import { z } from 'zod';
 import rateLimit from 'express-rate-limit';
-import crypto from 'crypto';
+import { pseudonymizeIp } from '../../services/attributionService';
 
-const prisma = new PrismaClient();
 export const consentRoutes = Router();
 
 // Rate limit: 10 requests per minute per IP
@@ -31,10 +30,9 @@ const consentSchema = z.object({
   idempotencyKey: z.string().min(1),
 });
 
+// Keyed hash (IP_HASH_SECRET); an unsalted SHA-256 of an IPv4 address can be reversed by trying them all.
 function hashIp(ip: string | undefined): string | null {
-  if (!ip) return null;
-  // Use SHA-256 and truncate to 16 chars for anonymization while retaining enough entropy for abuse tracking
-  return crypto.createHash('sha256').update(ip).digest('hex').substring(0, 16);
+  return pseudonymizeIp(ip);
 }
 
 function minimizeUserAgent(ua: string | undefined): string | null {

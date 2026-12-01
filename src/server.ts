@@ -1,22 +1,37 @@
+// Load .env before any other module reads the environment. Real environment variables win over .env.
+import 'dotenv/config';
 import express from 'express';
 import cors from 'cors';
-import dotenv from 'dotenv';
 import path from 'path';
+import { timingSafeEqual } from 'crypto';
 import swaggerUi from 'swagger-ui-express';
 import { swaggerSpec } from './config/swagger';
 import { apiRoutes } from './api/routes';
+import { isLiveProduction, getAppEnv } from './config/appEnv';
 
-import { createServer } from 'http';
+import { createServer, IncomingMessage } from 'http';
 import { Server } from 'socket.io';
-
-dotenv.config({ override: true }); // Reload env configuration
 
 import { WebSocketServer } from 'ws';
 import { setupLlmWebSocket } from './api/routes/llm';
 
+/**
+ * Express "trust proxy" (TRUST_PROXY). req.ip, and so the login and live-stream rate limits, depend on it.
+ * Default 1: one proxy hop (Traefik). Set it to the real chain, e.g. 2 when Traefik sits in front of the CRM's nginx,
+ * or a comma-separated list of proxy IPs/subnets. "true" trusts every hop, so clients could fake their IP.
+ */
+function parseTrustProxy(raw?: string): boolean | number | string {
+  const value = (raw || '').trim();
+  if (!value) return 1;
+  if (value === 'true') return true;
+  if (value === 'false') return false;
+  if (/^\d+$/.test(value)) return Number(value);
+  return value;
+}
+
 const app = express();
-// Enable trust proxy for Traefik reverse proxy to accurately derive client IP from X-Forwarded-For
-app.set('trust proxy', 1);
+app.set('trust proxy', parseTrustProxy(process.env.TRUST_PROXY));
+app.disable('x-powered-by');
 const PORT = process.env.PORT || 4000;
 const httpServer = createServer(app);
 
@@ -57,8 +72,9 @@ const corsOptions: cors.CorsOptions = {
     if (ALLOWED_ORIGINS.includes(origin)) {
       return callback(null, true);
     }
+    // No CORS headers, so the browser refuses the response; an Error here would turn it into a 500.
     console.warn(`[CORS] Blocked request from unauthorized origin: ${origin}`);
-    return callback(new Error(`CORS policy: origin ${origin} is not allowed`));
+    return callback(null, false);
   },
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'OPTIONS'],
   allowedHeaders: [
@@ -99,9 +115,51 @@ export const io = new Server(httpServer, {
 const wss = new WebSocketServer({ noServer: true });
 setupLlmWebSocket(wss);
 
+// Each voice socket runs Gemini calls, so their number is capped.
+const MAX_LLM_STREAM_CONNECTIONS = 25;
+
+/**
+ * The llm-stream socket is opened by ElevenLabs (the website's voice scan), not by browsers directly.
+ * A browser Origin must be on the allow-list. When VOICE_LLM_WS_TOKEN is set, the upgrade must also carry it
+ * (Authorization: Bearer, x-api-key, or ?token= in the Custom LLM URL configured in ElevenLabs).
+ */
+function isLlmStreamUpgradeAllowed(request: IncomingMessage): boolean {
+  const origin = request.headers.origin;
+  if (origin && !ALLOWED_ORIGINS.includes(origin)) return false;
+
+  const expected = (process.env.VOICE_LLM_WS_TOKEN || '').trim();
+  if (!expected) return true;
+
+  const auth = String(request.headers.authorization || '');
+  const query = new URL(request.url || '/', 'http://localhost').searchParams;
+  const provided = (
+    (auth.startsWith('Bearer ') ? auth.slice(7) : '') ||
+    String(request.headers['x-api-key'] || '') ||
+    query.get('token') ||
+    ''
+  ).trim();
+  const a = Buffer.from(provided);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
+function refuseUpgrade(socket: { write: (s: string) => void; destroy: () => void }, status: string): void {
+  socket.write(`HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+  socket.destroy();
+}
+
 httpServer.on('upgrade', (request, socket, head) => {
   const pathname = request.url ? request.url.split('?')[0] : '';
   if (pathname === '/api/v1/voice/llm-stream') {
+    if (!isLlmStreamUpgradeAllowed(request)) {
+      console.warn(`[VOICE] Refused llm-stream upgrade (origin: ${request.headers.origin || 'none'})`);
+      refuseUpgrade(socket, '403 Forbidden');
+      return;
+    }
+    if (wss.clients.size >= MAX_LLM_STREAM_CONNECTIONS) {
+      refuseUpgrade(socket, '503 Service Unavailable');
+      return;
+    }
     wss.handleUpgrade(request, socket, head, (ws) => {
       wss.emit('connection', ws, request);
     });
@@ -136,6 +194,8 @@ app.use((req, res, next) => {
   if (host.includes('staging') || host.includes('test') || host.includes('hstgr.cloud')) {
     res.setHeader('X-Robots-Tag', 'noindex, nofollow, noarchive');
   }
+  // Browsers must not guess content types (e.g. an uploaded file under /uploads rendered as HTML).
+  res.setHeader('X-Content-Type-Options', 'nosniff');
   next();
 });
 
@@ -145,13 +205,17 @@ app.get('/robots.txt', (_req, res) => {
 });
 
 app.use(cors(corsOptions));
-app.use(
-  express.json({
-    limit: '25mb',
-    verify: (req: any, _res, buf) => {
-      req.rawBody = buf;
-    },
-  })
+
+// Small JSON bodies by default (login and the public forms are parsed before any rate limit).
+// Only the routes that take base64 files in JSON get the large limit.
+const LARGE_JSON_PATHS = [/^\/(api\/v1\/)?internal\//, /\/posts\/[^/]+\/media\/?$/];
+const keepRawBody = (req: any, _res: any, buf: Buffer) => {
+  req.rawBody = buf;
+};
+const smallJson = express.json({ limit: '1mb', verify: keepRawBody });
+const largeJson = express.json({ limit: '25mb', verify: keepRawBody });
+app.use((req, res, next) =>
+  (LARGE_JSON_PATHS.some((re) => re.test(req.path)) ? largeJson : smallJson)(req, res, next)
 );
 app.use(express.text({ type: ['text/*', 'application/x-yaml', 'text/markdown'] }));
 app.use('/uploads', express.static(path.join(process.cwd(), 'uploads')));
@@ -166,11 +230,10 @@ app.use('/api/v1', contactRouter);
 app.use('/attribution', attributionRouter);
 app.use('/api/attribution', attributionRouter);
 app.use('/api/v1/attribution', attributionRouter);
+// B117: the newsletter router is mounted only under /newsletter paths, so /send, /campaigns and /subscribe
+// no longer also answer at /, /api and /api/v1. Used today: /api/v1/newsletter/{pdf,subscribe,unsubscribe,confirm,send}.
 app.use('/api/newsletter', newsletterRouter);
 app.use('/api/v1/newsletter', newsletterRouter);
-app.use('/newsletter', newsletterRouter);
-app.use('/api/v1', newsletterRouter);
-app.use('/api', newsletterRouter);
 app.use('/api/articles', articlesRoutes);
 app.use('/api/v1/articles', articlesRoutes);
 app.use('/unmasked-private', unmaskedPrivateRouter);
@@ -321,10 +384,10 @@ app.get(
 
 // Backend-hosted Terms & Privacy routes under /api/* so verifying the /api/ URL prefix satisfies TikTok URL checks
 app.get(['/api/terms', '/api/v1/terms', '/api/v1/social/tiktok/terms'], (_req, res) => {
-  res.redirect(302, 'https://staging.leadersperformance.ae/terms');
+  res.redirect(302, 'https://leadersperformance.ae/terms');
 });
 app.get(['/api/privacy', '/api/v1/privacy', '/api/v1/social/tiktok/privacy'], (_req, res) => {
-  res.redirect(302, 'https://staging.leadersperformance.ae/privacy');
+  res.redirect(302, 'https://leadersperformance.ae/privacy');
 });
 
 // Stripe Webhook Endpoint (Universal)
@@ -346,7 +409,6 @@ app.get('/api/review/:ref', (req, res) => {
   res.redirect(302, `/api/masterclass/review/${encodeURIComponent(req.params.ref)}`);
 });
 app.use('/api/v1', apiRoutes);
-app.use('/', newsletterRouter);
 
 
 import { swaggerBasicAuth } from './middleware/swaggerAuth';
@@ -357,9 +419,31 @@ app.use('/docs', swaggerBasicAuth, swaggerUi.serve, swaggerUi.setup(swaggerSpec)
 
 app.get('/api/ping', pingHandler);
 
+// JSON errors instead of Express's HTML page, which shows the stack trace outside production.
+app.use((err: any, req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (res.headersSent) {
+    next(err);
+    return;
+  }
+  const status = Number(err?.status || err?.statusCode);
+  const isClientError = status >= 400 && status < 500;
+  if (!isClientError) {
+    console.error(`[Server] Unhandled error on ${req.method} ${req.path}:`, err);
+  }
+  res.status(isClientError ? status : 500).json({
+    success: false,
+    error: isClientError ? (err?.expose ? err.message : 'Bad request') : 'Internal server error',
+  });
+});
+
 import { syncDefaultReferralsToDb } from './services/masterclassReferralService';
 import { ensureAudiobookFromSupabase } from './services/audiobookService';
-import { initAppointmentReminderWorker } from './services/reminderService';
+import {
+  initAppointmentReminderWorker,
+  stopAppointmentReminderWorker,
+  drainAppointmentReminderWorker,
+} from './services/reminderService';
+import { runNotificationRetention } from './modules/automation/notifications/inbox.service';
 
 import { validateAnalyticsCredentials } from './modules/analytics/adapters/credentialValidator';
 import { assertTokenEncryptionKeyConfigured } from './modules/automation/crypto/tokenCrypto';
@@ -367,18 +451,77 @@ import { GscIngestionJob } from './modules/analytics/jobs/gscIngestionJob';
 import { LinkedInAnalyticsSyncJob } from './modules/analytics/jobs/linkedinAnalyticsSyncJob';
 import { InstagramAnalyticsSyncJob } from './modules/analytics/jobs/instagramAnalyticsSyncJob';
 
+const RETENTION_INTERVAL_MS = 24 * 60 * 60 * 1000;
+const SHUTDOWN_GRACE_MS = 8000; // Docker sends SIGKILL 10 s after SIGTERM by default
+let retentionTimer: NodeJS.Timeout | null = null;
+
 httpServer.listen(PORT, () => {
   console.log(`Server is running on port ${PORT}`);
   assertTokenEncryptionKeyConfigured();
   const creds = validateAnalyticsCredentials();
   console.log(`[Startup] Analytics credentials validated on boot: GA4 (${creds.ga4.isConfigured ? 'OK' : 'MISSING'}), GSC (${creds.gsc.isConfigured ? 'OK' : 'MISSING'}), Clarity (${creds.clarity.isConfigured ? 'OK' : 'DECOUPLED'}), GHL (${creds.ghl.isConfigured ? 'OK' : 'WEBHOOK_ONLY'})`);
-  RealtimePollingJob.start();
-  GscIngestionJob.start();
-  LinkedInSchedulerJob.start();
-  LinkedInAnalyticsSyncJob.start();
-  InstagramAnalyticsSyncJob.start();
-  crmHealthService.startHealthDaemon();
+  RealtimePollingJob.start(); // in memory only (live visitors)
+  LinkedInSchedulerJob.start(); // has its own environment guard
+
+  // Local, staging and production share one database: only the live backend runs the jobs that write to it,
+  // send customer emails or alert the admins.
+  if (isLiveProduction()) {
+    GscIngestionJob.start();
+    LinkedInAnalyticsSyncJob.start();
+    InstagramAnalyticsSyncJob.start();
+    crmHealthService.startHealthDaemon();
+    initAppointmentReminderWorker();
+
+    const runRetention = () => {
+      // Inbox rows, sent/failed outbox rows and old used-password markers (B82).
+      runNotificationRetention().catch((e) => console.warn('[Retention] Notification cleanup notice:', e?.message));
+    };
+    setTimeout(runRetention, 60 * 1000).unref();
+    retentionTimer = setInterval(runRetention, RETENTION_INTERVAL_MS);
+
+    if (!(process.env.VOICE_LLM_WS_TOKEN || '').trim()) {
+      console.warn('[Startup] VOICE_LLM_WS_TOKEN is not set: the voice llm-stream socket only checks the Origin.');
+    }
+  } else {
+    console.log(
+      `[Startup] APP_ENV=${getAppEnv()} is not the live backend: GSC/LinkedIn/Instagram sync jobs, the health daemon, the customer-email worker and notification retention are off.`
+    );
+  }
+
   syncDefaultReferralsToDb().catch((e) => console.warn('[Startup] Referral sync notice:', e?.message));
   ensureAudiobookFromSupabase().catch((e) => console.warn('[Startup] Audiobook sync notice:', e?.message));
-  initAppointmentReminderWorker();
 });
+
+// Graceful shutdown: stop the timers so no new batch starts, stop taking requests, and give running work a few
+// seconds before the process ends.
+let shuttingDown = false;
+async function shutdown(signal: string): Promise<void> {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  console.log(`[Shutdown] ${signal} received: stopping jobs and closing the server...`);
+
+  // Open live streams (SSE) keep the server from closing, so the process ends after the grace period at the latest
+  // (counted from the signal, so a long email batch can't push it past Docker's SIGKILL).
+  // Laptops and staging run no customer-email batches, so they stop at once.
+  setTimeout(() => process.exit(0), isLiveProduction() ? SHUTDOWN_GRACE_MS : 0).unref();
+
+  RealtimePollingJob.stop();
+  GscIngestionJob.stop();
+  LinkedInSchedulerJob.stop();
+  LinkedInAnalyticsSyncJob.stop();
+  InstagramAnalyticsSyncJob.stop();
+  crmHealthService.stopHealthDaemon();
+  stopAppointmentReminderWorker();
+  if (retentionTimer) clearInterval(retentionTimer);
+
+  // Let the customer email being sent finish (no new one is claimed) before the server stops taking requests.
+  await drainAppointmentReminderWorker().catch((e) => console.warn('[Shutdown] Reminder drain notice:', e?.message));
+
+  io.disconnectSockets(true);
+  wss.clients.forEach((client) => client.close(1001, 'Server shutting down'));
+  httpServer.close(() => console.log('[Shutdown] HTTP server closed.'));
+  httpServer.closeIdleConnections();
+}
+
+process.on('SIGTERM', () => void shutdown('SIGTERM'));
+process.on('SIGINT', () => void shutdown('SIGINT'));

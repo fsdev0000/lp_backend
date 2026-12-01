@@ -1,6 +1,7 @@
 import { Platform, PublishMode } from '@prisma/client';
 import { normalizeFileNameNfc } from '../storage/storage.service';
 import { normalizeTextForKey } from './calendarParser';
+import { CrmWorkspace, workspaceForPlatform } from '../workspace';
 
 export interface ResolvedChannelInfo {
   known: boolean;
@@ -160,6 +161,42 @@ const BUILTIN_CHANNEL_ALIASES: Record<
   twitter: { platform: 'X', mode: 'MANUAL' },
 };
 
+export interface ChannelAccountCandidate {
+  id: string;
+  platform: Platform;
+  label: string;
+  accountType?: string | null;
+  externalId?: string | null;
+}
+
+function linkedInAccountType(account: ChannelAccountCandidate): string {
+  const externalId = String(account.externalId || '');
+  if (/^urn:li:person:/i.test(externalId)) return 'PERSONAL';
+  if (/^urn:li:organization:/i.test(externalId)) return 'BUSINESS';
+  return String(account.accountType || 'BUSINESS').toUpperCase();
+}
+
+/**
+ * Picks the SocialAccount a channel publishes from (B120/B121). LinkedIn channels of Lionel's workspace go to
+ * the PERSONAL account and those of Leaders Performance to the BUSINESS (company page) account; the person or
+ * organization URN decides the type when it is known. Returns null unless exactly one active account fits, so a
+ * second or reconnected account never silently changes where posts go: a ChannelAlias then names the account.
+ */
+export function resolveAccountForChannel(
+  platform: Platform,
+  channelToken: string | null,
+  activeAccounts: ChannelAccountCandidate[],
+  workspace?: CrmWorkspace | null
+): string | null {
+  let candidates = activeAccounts.filter((a) => a.platform === platform);
+  if (platform === 'LINKEDIN') {
+    const ws = workspace || workspaceForPlatform(platform, channelToken);
+    const wantType = ws === 'leaders_performance' ? 'BUSINESS' : 'PERSONAL';
+    candidates = candidates.filter((a) => linkedInAccountType(a) === wantType);
+  }
+  return candidates.length === 1 ? candidates[0].id : null;
+}
+
 /**
  * Resolves a calendar channel token (and optional contentType such as "Newsletter")
  * into a Platform, PublishMode, and optional SocialAccount ID.
@@ -174,11 +211,7 @@ export function resolveChannelAlias(
     accountId: string | null;
     mode: PublishMode;
   }> = [],
-  activeAccounts: Array<{
-    id: string;
-    platform: Platform;
-    label: string;
-  }> = []
+  activeAccounts: ChannelAccountCandidate[] = []
 ): ResolvedChannelInfo {
   const normalizedAlias = normalizeTextForKey(channelToken);
   const normalizedType = normalizeTextForKey(contentType);
@@ -192,7 +225,14 @@ export function resolveChannelAlias(
       known: true,
       platform: dbMatch.platform,
       mode: dbMatch.mode,
-      accountId: dbMatch.accountId,
+      // An alias naming a deleted or inactive account gives no account rather than aborting the import (B140)
+      accountId: dbMatch.accountId
+        ? activeAccounts.some((a) => a.id === dbMatch.accountId)
+          ? dbMatch.accountId
+          : null
+        : dbMatch.mode === 'AUTO'
+          ? resolveAccountForChannel(dbMatch.platform, channelToken, activeAccounts)
+          : null,
       normalizedAlias,
     };
   }
@@ -213,12 +253,14 @@ export function resolveChannelAlias(
 
   const builtin = BUILTIN_CHANNEL_ALIASES[normalizedAlias];
   if (builtin) {
-    const matchedAccount = activeAccounts.find((a) => a.platform === builtin.platform);
     return {
       known: true,
       platform: builtin.platform,
       mode: builtin.mode,
-      accountId: builtin.mode === 'AUTO' ? matchedAccount?.id ?? null : null,
+      accountId:
+        builtin.mode === 'AUTO'
+          ? resolveAccountForChannel(builtin.platform, channelToken, activeAccounts)
+          : null,
       normalizedAlias,
     };
   }

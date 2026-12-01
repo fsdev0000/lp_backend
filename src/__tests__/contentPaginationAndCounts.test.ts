@@ -37,7 +37,6 @@ describe('Content Studio Pagination and Counts Hardening Suite (>100 items)', ()
   });
 
   beforeEach(() => {
-    ContentService.resetLegacyPurgeState();
     mockPosts.clear();
     mockAuditLogs.clear();
 

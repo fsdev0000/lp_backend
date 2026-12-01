@@ -1,4 +1,5 @@
 import { GscAdapter } from '../adapters/gsc.adapter';
+import { isLiveProduction } from '../../../config/appEnv';
 
 export class GscIngestionJob {
   private static interval: NodeJS.Timeout | null = null;
@@ -8,6 +9,8 @@ export class GscIngestionJob {
 
   public static start(): void {
     if (this.interval) return;
+    // It only writes keyword snapshots to the shared DB, which only the live backend does.
+    if (!isLiveProduction()) return;
 
     // Run initial sync on startup asynchronously in the background
     this.runSync().catch((err) => console.warn('[GscIngestionJob] Initial sync notice:', err?.message));

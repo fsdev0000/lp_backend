@@ -2,6 +2,7 @@ import { Router, Request, Response, NextFunction } from 'express';
 import multer from 'multer';
 import { ContentController } from './controllers/content.controller';
 import { requireApiKey } from '../../middleware/apiKeyAuth';
+import { requireCrmRoles } from '../../middleware/crmRoleAuth';
 
 const router = Router();
 const controller = new ContentController();
@@ -37,7 +38,8 @@ router.post(
 // Approval Desk views & aggregations
 router.get('/approvals/stats', controller.getApprovalStats);
 router.get('/approvals', controller.getApprovalDesk);
-router.get('/audit-logs', controller.getAuditLogs);
+// The Activity log (`activity.view` in the CRM): Super Admins, Admins and Managers, filtered by brand
+router.get('/audit-logs', requireCrmRoles('super_admin', 'admin', 'manager'), controller.getAuditLogs);
 
 // Posts CRUD
 router.get('/posts', controller.listPosts);

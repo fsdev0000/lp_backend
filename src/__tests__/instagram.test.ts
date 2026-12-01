@@ -6,9 +6,9 @@ import { analyticsRoutes } from '../modules/analytics/analytics.routes';
 import { InstagramAdapter } from '../modules/social/adapters/instagram.adapter';
 import { InstagramService } from '../modules/social/services/instagram.service';
 import { InstagramAnalyticsAdapter } from '../modules/analytics/adapters/instagramAnalytics.adapter';
-import { InstagramPublishingService } from '../modules/content/services/instagramPublishing.service';
 import { InstagramAnalyticsSyncJob } from '../modules/analytics/jobs/instagramAnalyticsSyncJob';
 import { Ga4Adapter } from '../modules/analytics/adapters/ga4.adapter';
+import { YouTubeAdapter } from '../modules/analytics/adapters/youtube.adapter';
 import { socialPrisma } from '../modules/social/adapters/linkedin.adapter';
 import {
   generateAuthoritativeSignature,
@@ -30,7 +30,6 @@ describe('Meta Instagram Integration Suite', () => {
   const adapter = new InstagramAdapter();
   const service = new InstagramService();
   const analyticsAdapter = new InstagramAnalyticsAdapter();
-  const publishingService = new InstagramPublishingService();
 
   beforeEach(() => {
     // Item 5: Mock adapter and Prisma to prevent wiping staging database or calling live Meta API during local test runs
@@ -172,7 +171,9 @@ describe('Meta Instagram Integration Suite', () => {
 
   describe('Module B & F: Instagram Analytics & Channel Performance', () => {
     it('GET /api/v1/analytics/social/instagram - returns valid account vitals matching layout contract', async () => {
-      const res = await request(app).get('/api/v1/analytics/social/instagram?range=7d');
+      const res = await request(app)
+        .get('/api/v1/analytics/social/instagram?range=7d')
+        .set('x-api-key', TEST_API_KEY);
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
       expect(res.body.data).toBeDefined();
@@ -187,7 +188,9 @@ describe('Meta Instagram Integration Suite', () => {
     });
 
     it('GET /api/v1/analytics/social/instagram/posts - returns recent Instagram posts and Reels', async () => {
-      const res = await request(app).get('/api/v1/analytics/social/instagram/posts');
+      const res = await request(app)
+        .get('/api/v1/analytics/social/instagram/posts')
+        .set('x-api-key', TEST_API_KEY);
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
       expect(Array.isArray(res.body.posts)).toBe(true);
@@ -200,8 +203,24 @@ describe('Meta Instagram Integration Suite', () => {
       }
     });
 
+    it('GET /api/v1/analytics/social/instagram/posts - answers 502 when Meta fails, never an empty list', async () => {
+      (InstagramAnalyticsAdapter.prototype.getPosts as jest.Mock<any>).mockRejectedValueOnce(
+        new Error('Meta Graph API media (page 1) returned HTTP 500')
+      );
+      const res = await request(app)
+        .get('/api/v1/analytics/social/instagram/posts')
+        .set('x-api-key', TEST_API_KEY);
+      expect(res.status).toBe(502);
+      expect(res.body.success).toBe(false);
+      expect(res.body.posts).toBeUndefined();
+    });
+
     it('GET /api/v1/analytics/channels - dynamically populates Instagram with verified connection and metrics', async () => {
-      const res = await request(app).get('/api/v1/analytics/channels?range=7d');
+      // The channels table also reads YouTube: keep that offline here
+      jest.spyOn(YouTubeAdapter.prototype, 'getChannelAnalytics').mockRejectedValue(new Error('YouTube is not called in tests'));
+      const res = await request(app)
+        .get('/api/v1/analytics/channels?range=7d')
+        .set('x-api-key', TEST_API_KEY);
       expect(res.status).toBe(200);
       expect(res.body.success).toBe(true);
 
@@ -209,7 +228,8 @@ describe('Meta Instagram Integration Suite', () => {
       expect(igRow).toBeDefined();
       expect(igRow.name).toContain('Instagram');
       expect(typeof igRow.connected).toBe('boolean');
-      expect(typeof igRow.websiteVisitors).toBe('number');
+      // null when GA4 didn't answer (no 0 standing in for an unknown number)
+      expect(typeof igRow.websiteVisitors === 'number' || igRow.websiteVisitors === null).toBe(true);
       // If connected, followers is a number or null, never an estimated string
       if (igRow.connected) {
         expect(typeof igRow.followers === 'number' || igRow.followers === null).toBe(true);
@@ -252,49 +272,6 @@ describe('Meta Instagram Integration Suite', () => {
       });
       expect(tamperedVerification.isValid).toBe(false);
       expect(tamperedVerification.reason).toContain('Signature content-hash mismatch');
-    });
-
-    it('Publishing Service - aborts immediately if approval guard fails', async () => {
-      await expect(
-        publishingService.publishToInstagram({
-          caption: 'Unauthorized test caption',
-          mediaUrl: 'https://images.unsplash.com/photo-1507679799987-c73779587ccf',
-          approvalSignature: 'INVALID_SIGNATURE',
-          approvedBy: 'Hacker',
-        })
-      ).rejects.toThrow('Publishing aborted by executive guard');
-    });
-
-    it('Publishing Service - enforces INSTAGRAM_PUBLISHING_ENABLED kill switch', async () => {
-      const prev = process.env.INSTAGRAM_PUBLISHING_ENABLED;
-      process.env.INSTAGRAM_PUBLISHING_ENABLED = 'false';
-      try {
-        const post = {
-          id: 'test-kill-switch-ig',
-          caption: 'Kill switch test caption',
-          mediaUrl: 'https://images.unsplash.com/photo-1507679799987-c73779587ccf',
-        };
-        const validSig = generateAuthoritativeSignature({
-          id: post.id,
-          title: post.caption.slice(0, 50),
-          hook: null,
-          body: post.caption,
-          platform: 'INSTAGRAM',
-          mediaUrl: post.mediaUrl,
-        });
-
-        await expect(
-          publishingService.publishToInstagram({
-            postId: post.id,
-            caption: post.caption,
-            mediaUrl: post.mediaUrl,
-            approvalSignature: validSig,
-            approvedBy: 'Lionel Eersteling (Owner)',
-          })
-        ).rejects.toThrow('INSTAGRAM_PUBLISHING_ENABLED=false');
-      } finally {
-        process.env.INSTAGRAM_PUBLISHING_ENABLED = prev;
-      }
     });
   });
 

@@ -1,22 +1,22 @@
 import { Router } from 'express';
 import { AnalyticsController } from './controllers/analytics.controller';
-import { requireCrmAuth, requireWorkspaceAuth } from '../../middleware/crmRoleAuth';
+import { requireCrmAuth, requireWorkspaceAuth, requireCrmRoles } from '../../middleware/crmRoleAuth';
 
 export const clarityRoutes = Router();
 const controller = new AnalyticsController();
-
-/**
- * @route POST /api/v1/clarity/webhook
- * @desc Ingest external session payload or client telemetry event
- * @access Public Webhook
- */
-clarityRoutes.post('/webhook', controller.ingestClarityWebhook);
 
 /**
  * Issue 4.1: Protect Clarity recording, session, and analytics endpoints
  */
 clarityRoutes.use(requireCrmAuth);
 clarityRoutes.use(requireWorkspaceAuth);
+
+/**
+ * @route POST /api/v1/clarity/webhook
+ * @desc Ingest external session payload or client telemetry event
+ * @access Protected (CRM session); it writes telemetry rows, so it is no longer public
+ */
+clarityRoutes.post('/webhook', controller.ingestClarityWebhook);
 
 /**
  * @route GET /api/v1/clarity/analytics
@@ -28,7 +28,7 @@ clarityRoutes.get('/analytics', controller.getClarityAnalytics);
  * @route POST /api/v1/clarity/refresh
  * @desc Request a controlled refresh for an authorized website
  */
-clarityRoutes.post('/refresh', controller.refreshClarityAnalytics);
+clarityRoutes.post('/refresh', requireCrmRoles('admin'), controller.refreshClarityAnalytics);
 
 /**
  * @route GET /api/v1/clarity/recordings

@@ -55,6 +55,7 @@ class ConcurrentRuntimeManager {
   private voiceSessions = new Map<string, VoiceSessionState>();
   private readonly TTL_MS = 1000 * 60 * 60 * 6; // 6-hour memory session retention
   private readonly TURN_LOCK_TIMEOUT_MS = 8000; // 8-second turn lock window
+  private readonly MAX_SESSIONS = 1000; // memory cap per map: the oldest session is dropped first
 
   public getSession(sessionId: string): FounderSessionState | undefined {
     this.cleanupExpired();
@@ -69,6 +70,10 @@ class ConcurrentRuntimeManager {
     this.cleanupExpired();
     let session = this.sessions.get(sessionId);
     if (!session) {
+      if (this.sessions.size >= this.MAX_SESSIONS) {
+        const oldest = this.sessions.keys().next().value;
+        if (oldest !== undefined) this.sessions.delete(oldest);
+      }
       session = {
         sessionId,
         conversationId,
@@ -238,6 +243,10 @@ class ConcurrentRuntimeManager {
   public getOrCreateVoiceState(sessionId: string): VoiceSessionState {
     let state = this.voiceSessions.get(sessionId);
     if (!state) {
+      if (this.voiceSessions.size >= this.MAX_SESSIONS) {
+        const oldest = this.voiceSessions.keys().next().value;
+        if (oldest !== undefined) this.voiceSessions.delete(oldest);
+      }
       state = {
         sessionId,
         lastUserSpeechTime: Date.now(),

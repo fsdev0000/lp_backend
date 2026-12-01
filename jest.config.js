@@ -4,5 +4,6 @@ module.exports = {
   },
   testEnvironment: 'node',
   testMatch: ['**/__tests__/**/*.test.ts'],
-  setupFiles: ['dotenv/config'],
+  // dotenv first: the database guard (O3) must see the URL from .env too
+  setupFiles: ['dotenv/config', '<rootDir>/jest.dbGuard.js'],
 };

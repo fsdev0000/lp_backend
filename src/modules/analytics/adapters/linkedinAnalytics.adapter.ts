@@ -1,29 +1,40 @@
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../../../utils/prisma';
 import {
   ILinkedInAnalyticsAdapter,
   LinkedInAnalyticsData,
   LinkedInPostDetailRow,
 } from './interfaces';
 import { LiveErrorBoundary } from './liveErrorBoundary';
-import { resolveWindow } from '../utils/dateRange';
+import { fetchWithTimeout } from './fetchWithTimeout';
+import { resolveWindow, getDubaiTodayString, formatDubaiDateString } from '../utils/dateRange';
 import {
   DEFAULT_LINKEDIN_ORGANIZATION_URN,
   getLinkedInApiVersion,
   getLinkedInVanityName,
+  LINKEDIN_MEMBER_PLATFORM,
   LINKEDIN_PAGE_PLATFORM,
 } from '../../social/config/linkedin.config';
 import { safeDecryptToken } from '../../automation/crypto/tokenCrypto';
+import { isLiveProduction } from '../../../config/appEnv';
 
-export const analyticsPrisma = new PrismaClient();
+export const analyticsPrisma = prisma;
 
 interface LinkedInCacheEntry {
   data: LinkedInAnalyticsData;
   cachedAt: number;
 }
 
+/** Page posts fetched per call (`count` of LinkedIn's posts finder). */
+const PAGE_POSTS_COUNT = 20;
+/** A forced refresh still reuses page posts fetched this recently, so one sync or CRM refresh fetches them once. */
+const POSTS_REUSE_MS = 60 * 1000;
+
 export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
   private static cache: Record<string, LinkedInCacheEntry> = {};
-  private static postsCache: { data: LinkedInPostDetailRow[]; cachedAt: number } | null = null;
+  private static postsCache: { data: LinkedInPostDetailRow[]; cachedAt: number; oldestModifiedAt: number | null } | null = null;
+  private static postsInFlight: Promise<LinkedInPostDetailRow[]> | null = null;
+  private static personalCache: Record<string, { data: any; cachedAt: number }> = {};
+  private static personalPostsCache: { data: LinkedInPostDetailRow[]; cachedAt: number } | null = null;
   private static resolvedOrgUrn: string | null = null;
   private readonly cacheTtlMs = 60 * 60 * 1000; // 1-hour cache for connected responses
 
@@ -33,6 +44,8 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
   public static clearCache(): void {
     this.cache = {};
     this.postsCache = null;
+    this.personalCache = {};
+    this.personalPostsCache = null;
     this.resolvedOrgUrn = null;
   }
 
@@ -75,7 +88,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
       const url = `https://api.linkedin.com/rest/organizations?q=vanityName&vanityName=${encodeURIComponent(
         vanityName
       )}`;
-      const res = await fetch(url, { headers });
+      const res = await fetchWithTimeout(url, { headers });
       if (res.ok) {
         const data = (await res.json()) as any;
         const orgId = data?.elements?.[0]?.id;
@@ -90,7 +103,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
     }
 
     try {
-      const aclRes = await fetch('https://api.linkedin.com/rest/organizationAcls?q=roleAssignee', { headers });
+      const aclRes = await fetchWithTimeout('https://api.linkedin.com/rest/organizationAcls?q=roleAssignee', { headers });
       if (aclRes.ok) {
         const aclData = (await aclRes.json()) as any;
         const firstOrgUrn: string | undefined = aclData.elements?.find(
@@ -116,15 +129,9 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
     try {
       let conn: any = null;
       if (accountType === 'PERSONAL') {
+        // Only Lionel's LinkedIn member row: matching on his name also picked the TikTok or Instagram row.
         conn = await (analyticsPrisma as any).socialAccountConnection.findFirst({
-          where: {
-            OR: [
-              { accountUrn: { startsWith: 'urn:li:person:' } },
-              { accountName: { contains: 'Lionel', mode: 'insensitive' } },
-              { platform: 'LINKEDIN' },
-            ],
-          },
-          orderBy: { updatedAt: 'desc' },
+          where: { platform: LINKEDIN_MEMBER_PLATFORM, status: { not: 'DISCONNECTED' } },
         });
       } else {
         conn = await (analyticsPrisma as any).socialAccountConnection.findFirst({
@@ -220,7 +227,13 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
       };
     }
 
-    const startMs = new Date(`${win.startDate}T00:00:00Z`).getTime();
+    // LinkedIn keeps about 12 months of page statistics, so longer ranges ("All time") cover the last 12 months.
+    const [ty, tm, td] = getDubaiTodayString().split('-').map(Number);
+    const oldestStatsDate = new Date(Date.UTC(ty - 1, tm - 1, td + 1)).toISOString().slice(0, 10);
+    const statsStartDate = win.startDate < oldestStatsDate ? oldestStatsDate : win.startDate;
+    const rangeLabel = statsStartDate === win.startDate ? win.range : 'last 12 months';
+
+    const startMs = new Date(`${statsStartDate}T00:00:00Z`).getTime();
     const endMs = new Date(`${win.endDate}T23:59:59Z`).getTime();
     const headers = {
       Authorization: `Bearer ${token}`,
@@ -229,6 +242,14 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
     };
 
     try {
+      // A statistics call LinkedIn answered; with none, LinkedIn failed and the result must not look live.
+      let statsAnswered = false;
+      let lastStatsStatus: number | null = null;
+      const noteStats = (res: Response) => {
+        if (res.ok) statsAnswered = true;
+        else lastStatsStatus = res.status;
+      };
+
       // 2. Fetch Follower Statistics & Network Size (Total Followers + Growth)
       let followers: number | null = null;
       let followerGrowth: number | null = null;
@@ -238,7 +259,8 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
           orgUrn
         )}&timeIntervals=(timeGranularityType:DAY,timeRange:(start:${startMs},end:${endMs}))`;
 
-        const fRes = await fetch(followerStatsUrl, { headers });
+        const fRes = await fetchWithTimeout(followerStatsUrl, { headers });
+        noteStats(fRes);
         if (fRes.ok) {
           const fData = (await fRes.json()) as any;
           let netGains = 0;
@@ -260,9 +282,10 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
         const networkUrl = `https://api.linkedin.com/v2/networkSizes/${encodeURIComponent(
           orgUrn
         )}?edgeType=CompanyFollowedByMember`;
-        const netRes = await fetch(networkUrl, {
+        const netRes = await fetchWithTimeout(networkUrl, {
           headers: { Authorization: `Bearer ${token}` },
         });
+        noteStats(netRes);
 
         if (netRes.ok) {
           const netData = (await netRes.json()) as any;
@@ -285,7 +308,8 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
           orgUrn
         )}&timeIntervals=(timeGranularityType:DAY,timeRange:(start:${startMs},end:${endMs}))`;
 
-        const sRes = await fetch(shareStatsUrl, { headers });
+        const sRes = await fetchWithTimeout(shareStatsUrl, { headers });
+        noteStats(sRes);
         if (sRes.ok) {
           const sData = (await sRes.json()) as any;
           const elements = sData.elements || [];
@@ -346,7 +370,8 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
           orgUrn
         )}&timeIntervals=(timeGranularityType:DAY,timeRange:(start:${startMs},end:${endMs}))`;
 
-        const pRes = await fetch(pageStatsUrl, { headers });
+        const pRes = await fetchWithTimeout(pageStatsUrl, { headers });
+        noteStats(pRes);
         if (pRes.ok) {
           const pData = (await pRes.json()) as any;
           let views = 0;
@@ -371,12 +396,31 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
         console.warn('[LinkedInAnalyticsAdapter] Page stats notice:', err?.message);
       }
 
-      // 5. Fetch Page Posts to derive postsInRange
-      const recentPosts = await this.getPosts(forceRefresh).catch(() => []);
-      const postsInRange = recentPosts.filter((p) => {
-        const pDate = p.publishedAt ? p.publishedAt.slice(0, 10) : '';
-        return pDate >= win.startDate && pDate <= win.endDate;
-      }).length;
+      if (!statsAnswered) {
+        throw new Error(
+          `LinkedIn answered none of the page statistics calls${lastStatsStatus ? ` (last HTTP ${lastStatsStatus})` : ''}`
+        );
+      }
+
+      // 5. Fetch Page Posts to derive postsInRange (null when the posts failed, or when the fetched posts may not
+      // reach back to the start of the range)
+      let recentPosts: LinkedInPostDetailRow[] = [];
+      let postsInRange: number | null = null;
+      try {
+        recentPosts = await this.getPosts(forceRefresh);
+        const oldestModifiedAt = LinkedInAnalyticsAdapter.postsCache?.oldestModifiedAt ?? null;
+        const coversRange =
+          recentPosts.length < PAGE_POSTS_COUNT ||
+          (oldestModifiedAt !== null && formatDubaiDateString(new Date(oldestModifiedAt)) < win.startDate);
+        if (coversRange) {
+          postsInRange = recentPosts.filter((p) => {
+            const pDate = p.publishedAt ? formatDubaiDateString(p.publishedAt) : '';
+            return pDate >= win.startDate && pDate <= win.endDate;
+          }).length;
+        }
+      } catch (postsErr: any) {
+        console.warn('[LinkedInAnalyticsAdapter] Page posts notice:', postsErr?.message);
+      }
 
       const result: LinkedInAnalyticsData = {
         organizationId: orgUrn.replace(/^urn:li:organization:/, ''),
@@ -399,7 +443,8 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
         postsInRange,
         recentPosts: recentPosts.slice(0, 10),
         range: win.range,
-        startDate: win.startDate,
+        rangeLabel,
+        startDate: statsStartDate,
         endDate: win.endDate,
         cachedAt: new Date().toISOString(),
         isCached: false,
@@ -411,8 +456,9 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
         cachedAt: now,
       };
 
-      // Persist updated followersCount, lastSyncAt, and analytics snapshot to DB
+      // Persist updated followersCount, lastSyncAt, and analytics snapshot to DB (shared DB: the live backend only)
       try {
+        if (!isLiveProduction()) return result;
         if (conn) {
           await analyticsPrisma.socialAccountConnection?.update?.({
             where: { platform: LINKEDIN_PAGE_PLATFORM },
@@ -447,6 +493,8 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
           ...LinkedInAnalyticsAdapter.cache[cacheKey].data,
           isCached: true,
           isFallback: true,
+          isStale: true,
+          error: err?.message,
         };
       }
 
@@ -475,6 +523,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
         cachedAt: new Date().toISOString(),
         isCached: false,
         isFallback: true,
+        error: err?.message,
       };
     }
   }
@@ -486,6 +535,11 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
   public async getPersonalAnalytics(range = '7d', forceRefresh = false): Promise<any> {
     const win = resolveWindow(range, 1);
     const now = Date.now();
+    const cached = LinkedInAnalyticsAdapter.personalCache[win.range];
+    if (!forceRefresh && cached && now - cached.cachedAt < this.cacheTtlMs) {
+      return { ...cached.data, isCached: true };
+    }
+
     const conn = await this.getActiveConnection('PERSONAL');
     const token = conn?.accessToken || process.env.LINKEDIN_ACCESS_TOKEN || '';
     const isTokenValid = Boolean(
@@ -500,6 +554,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
     let reshares: number | null = null;
     let dailyImpressions: Array<{ date: string; count: number }> = [];
     let postCount = 0;
+    let answered = false;
 
     if (isTokenValid && token) {
       const apiVersion = getLinkedInApiVersion();
@@ -512,8 +567,9 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
       // 1. Follower count
       try {
         const countUrl = 'https://api.linkedin.com/rest/memberFollowersCount?q=me';
-        const countRes = await fetch(countUrl, { headers });
+        const countRes = await fetchWithTimeout(countUrl, { headers });
         if (countRes.ok) {
+          answered = true;
           const countData = (await countRes.json()) as any;
           const directCount = countData?.elements?.[0]?.memberFollowersCount;
           if (typeof directCount === 'number') {
@@ -529,7 +585,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
           const netUrl = `https://api.linkedin.com/v2/networkSizes/${encodeURIComponent(
             conn.accountUrn
           )}?edgeType=MemberFollowedByMember`;
-          const netRes = await fetch(netUrl, {
+          const netRes = await fetchWithTimeout(netUrl, {
             headers: { Authorization: `Bearer ${token}` },
           });
           if (netRes.ok) {
@@ -556,8 +612,9 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
         metricTypes.map(async ({ type, assign }) => {
           try {
             const url = `https://api.linkedin.com/rest/memberCreatorPostAnalytics?q=me&queryType=${type}&aggregation=TOTAL`;
-            const res = await fetch(url, { headers });
+            const res = await fetchWithTimeout(url, { headers });
             if (res.ok) {
+              answered = true;
               const d = (await res.json()) as any;
               const count = d?.elements?.[0]?.count;
               if (typeof count === 'number') assign(count);
@@ -572,7 +629,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
       try {
         const dailyUrl =
           'https://api.linkedin.com/rest/memberCreatorPostAnalytics?q=me&queryType=IMPRESSION&aggregation=DAILY';
-        const dRes = await fetch(dailyUrl, { headers });
+        const dRes = await fetchWithTimeout(dailyUrl, { headers });
         if (dRes.ok) {
           const dData = (await dRes.json()) as any;
           if (Array.isArray(dData?.elements)) {
@@ -611,7 +668,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
         ? parseFloat(((totalInteractions / impressions) * 100).toFixed(2))
         : null;
 
-    return {
+    const result = {
       accountType: 'PERSONAL',
       profileUrn: conn?.accountUrn || 'urn:li:person:lionel-eersteling',
       name: conn?.accountName || 'Lionel Eersteling',
@@ -630,6 +687,12 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
       startDate: win.startDate,
       endDate: win.endDate,
     };
+
+    // Cached like the company page, but only when LinkedIn answered: a failed read is retried on the next request.
+    if (result.connected && answered) {
+      LinkedInAnalyticsAdapter.personalCache[win.range] = { data: result, cachedAt: now };
+    }
+    return result;
   }
 
   /**
@@ -642,13 +705,23 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
     const now = Date.now();
 
     if (
-      !forceRefresh &&
       LinkedInAnalyticsAdapter.postsCache &&
-      now - LinkedInAnalyticsAdapter.postsCache.cachedAt < this.cacheTtlMs
+      now - LinkedInAnalyticsAdapter.postsCache.cachedAt < (forceRefresh ? POSTS_REUSE_MS : this.cacheTtlMs)
     ) {
       return LinkedInAnalyticsAdapter.postsCache.data;
     }
 
+    // Callers at the same moment (the sync job's ranges, a CRM tab) share one request to LinkedIn.
+    if (!LinkedInAnalyticsAdapter.postsInFlight) {
+      LinkedInAnalyticsAdapter.postsInFlight = this.fetchPosts(now).finally(() => {
+        LinkedInAnalyticsAdapter.postsInFlight = null;
+      });
+    }
+    return LinkedInAnalyticsAdapter.postsInFlight;
+  }
+
+  /** Throws when the page isn't connected or LinkedIn fails, so a failure never reads as "no posts". */
+  private async fetchPosts(now: number): Promise<LinkedInPostDetailRow[]> {
     const conn = await this.getActiveConnection();
     const envToken =
       process.env.LINKEDIN_PAGE_ACCESS_TOKEN?.trim() ||
@@ -660,12 +733,12 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
     );
 
     if (!isTokenValid) {
-      return [];
+      throw new Error('The LinkedIn company page is not connected (no valid access token).');
     }
 
     const orgUrn = await this.resolveOrganizationUrnFromApi(token, conn?.accountUrn);
     if (!orgUrn) {
-      return [];
+      throw new Error('The LinkedIn organization for the company page could not be resolved.');
     }
 
     const apiVersion = getLinkedInApiVersion();
@@ -679,16 +752,22 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
       // 1. Query organization posts via LinkedIn REST API
       const postsUrl = `https://api.linkedin.com/rest/posts?author=${encodeURIComponent(
         orgUrn
-      )}&q=author&count=20&sortBy=LAST_MODIFIED`;
+      )}&q=author&count=${PAGE_POSTS_COUNT}&sortBy=LAST_MODIFIED`;
 
       const postsRows: LinkedInPostDetailRow[] = [];
-      const res = await fetch(postsUrl, { headers });
+      // The least recently modified post fetched: older posts weren't fetched (lets callers tell whether a range is covered).
+      let oldestModifiedAt: number | null = null;
+      const noteModified = (time: unknown) => {
+        if (typeof time === 'number' && (oldestModifiedAt === null || time < oldestModifiedAt)) oldestModifiedAt = time;
+      };
+      const res = await fetchWithTimeout(postsUrl, { headers });
 
       if (res.ok) {
         const data = (await res.json()) as any;
         for (const item of data.elements || []) {
           const postUrn = String(item.id || '').trim();
           if (!postUrn.startsWith('urn:li:')) continue;
+          noteModified(item.lastModifiedAt);
 
           const commentary = item.commentary || item.title || '';
           const publishedAt = item.publishedAt ? new Date(item.publishedAt).toISOString() : new Date().toISOString();
@@ -716,8 +795,8 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
         // Fallback to UGC Posts API for the organization page
         const ugcUrl = `https://api.linkedin.com/v2/ugcPosts?q=authors&authors=List(${encodeURIComponent(
           orgUrn
-        )})&count=20`;
-        const ugcRes = await fetch(ugcUrl, {
+        )})&count=${PAGE_POSTS_COUNT}`;
+        const ugcRes = await fetchWithTimeout(ugcUrl, {
           headers: {
             Authorization: `Bearer ${token}`,
             'LinkedIn-Version': apiVersion,
@@ -730,6 +809,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
           for (const item of ugcData.elements || []) {
             const postUrn = String(item.id || '').trim();
             if (!postUrn.startsWith('urn:li:')) continue;
+            noteModified(item.lastModified?.time);
 
             const shareContent = item.specificContent?.['com.linkedin.ugc.ShareContent'];
             const text = shareContent?.shareCommentary?.text || '';
@@ -753,6 +833,8 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
               url: `https://www.linkedin.com/feed/update/${encodeURIComponent(postUrn)}`,
             });
           }
+        } else {
+          throw new Error(`LinkedIn page posts returned HTTP ${res.status} (ugcPosts HTTP ${ugcRes.status})`);
         }
       }
 
@@ -812,12 +894,13 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
       LinkedInAnalyticsAdapter.postsCache = {
         data: postsRows,
         cachedAt: now,
+        oldestModifiedAt,
       };
 
       return postsRows;
     } catch (err: any) {
       console.warn('[LinkedInAnalyticsAdapter] getPosts notice:', err?.message);
-      return [];
+      throw err;
     }
   }
 
@@ -854,7 +937,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
       }
 
       const statsUrl = `https://api.linkedin.com/rest/organizationalEntityShareStatistics?${params.join('&')}`;
-      const statsRes = await fetch(statsUrl, { headers });
+      const statsRes = await fetchWithTimeout(statsUrl, { headers });
       if (!statsRes.ok) {
         return;
       }
@@ -910,6 +993,11 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
    */
   public async getPersonalPosts(forceRefresh = false): Promise<LinkedInPostDetailRow[]> {
     const now = Date.now();
+    const cached = LinkedInAnalyticsAdapter.personalPostsCache;
+    if (!forceRefresh && cached && now - cached.cachedAt < this.cacheTtlMs) {
+      return cached.data;
+    }
+
     const conn = await this.getActiveConnection('PERSONAL');
     const token = conn?.accessToken;
     const isTokenValid = Boolean(
@@ -917,7 +1005,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
     );
 
     if (!isTokenValid || !conn?.accountUrn) {
-      return [];
+      throw new Error('Lionel’s LinkedIn profile is not connected (no valid access token).');
     }
 
     const apiVersion = getLinkedInApiVersion();
@@ -929,9 +1017,10 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
 
     try {
       const postsRows: LinkedInPostDetailRow[] = [];
+      let apiAnswered = false;
 
       // 1. Try /rest/posts with viewContext=AUTHOR
-      let res = await fetch(
+      let res = await fetchWithTimeout(
         `https://api.linkedin.com/rest/posts?author=${encodeURIComponent(
           conn.accountUrn
         )}&q=author&viewContext=AUTHOR&count=20&sortBy=LAST_MODIFIED`,
@@ -940,7 +1029,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
 
       // If viewContext=AUTHOR failed, try plain author finder
       if (!res.ok) {
-        res = await fetch(
+        res = await fetchWithTimeout(
           `https://api.linkedin.com/rest/posts?author=${encodeURIComponent(
             conn.accountUrn
           )}&q=author&count=20&sortBy=LAST_MODIFIED`,
@@ -949,6 +1038,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
       }
 
       if (res.ok) {
+        apiAnswered = true;
         const data = (await res.json()) as any;
         for (const item of data.elements || []) {
           const postUrn = String(item.id || '').trim();
@@ -982,11 +1072,12 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
 
         // 2. Fallback to /v2/ugcPosts
         try {
-          const ugcRes = await fetch(
+          const ugcRes = await fetchWithTimeout(
             `https://api.linkedin.com/v2/ugcPosts?q=authors&authors=List(${encodeURIComponent(conn.accountUrn)})&count=20`,
             { headers: { Authorization: `Bearer ${token}`, 'X-Restli-Protocol-Version': '2.0.0' } }
           );
           if (ugcRes.ok) {
+            apiAnswered = true;
             const ugcData = (await ugcRes.json()) as any;
             for (const item of ugcData.elements || []) {
               const postUrn = String(item.id || '').trim();
@@ -1020,11 +1111,12 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
         // 3. Fallback to /v2/shares
         if (postsRows.length === 0) {
           try {
-            const sharesRes = await fetch(
+            const sharesRes = await fetchWithTimeout(
               `https://api.linkedin.com/v2/shares?q=owners&owners=List(${encodeURIComponent(conn.accountUrn)})&count=20`,
               { headers: { Authorization: `Bearer ${token}`, 'X-Restli-Protocol-Version': '2.0.0' } }
             );
             if (sharesRes.ok) {
+              apiAnswered = true;
               const sData = (await sharesRes.json()) as any;
               for (const item of sData.elements || []) {
                 const postUrn = String(item.id || '').trim();
@@ -1054,6 +1146,9 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
           }
         }
       }
+
+      // Rows read from LinkedIn come first; the DB rows merged below carry their own numbers (or none).
+      const apiRows = postsRows.slice();
 
       // 4. Merge published socialPost records from DB
       try {
@@ -1147,15 +1242,16 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
         console.warn('[LinkedInAnalyticsAdapter] CRM Post query notice:', crmErr?.message);
       }
 
-      // 5. Populate personal creator metrics if available (memberCreatorPostAnalytics & socialMetadata)
-      if (postsRows.length > 0) {
+      // 5. Populate personal creator metrics if available (memberCreatorPostAnalytics & socialMetadata),
+      // for every row read from LinkedIn, five posts at a time
+      for (let i = 0; i < apiRows.length; i += 5) {
         await Promise.all(
-          postsRows.slice(0, 10).map(async (row) => {
+          apiRows.slice(i, i + 5).map(async (row) => {
             if (!row.urn || !row.urn.startsWith('urn:li:')) return;
             try {
               // A. Social metadata (reactions, comments)
               try {
-                const metaRes = await fetch(
+                const metaRes = await fetchWithTimeout(
                   `https://api.linkedin.com/rest/socialMetadata/${encodeURIComponent(row.urn)}`,
                   { headers }
                 );
@@ -1184,7 +1280,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
               for (const t of types) {
                 try {
                   const caUrl = `https://api.linkedin.com/rest/memberCreatorPostAnalytics?q=entity&entity=${entityTuple}&queryType=${t}&aggregation=TOTAL`;
-                  const caRes = await fetch(caUrl, { headers });
+                  const caRes = await fetchWithTimeout(caUrl, { headers });
                   if (caRes.ok) {
                     const caData = (await caRes.json()) as any;
                     const count = caData?.elements?.[0]?.count;
@@ -1209,11 +1305,19 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
         );
       }
 
+      // LinkedIn failed and there is nothing else to show: an error, not "LinkedIn returned no posts"
+      if (!apiAnswered && postsRows.length === 0) {
+        throw new Error(`LinkedIn didn’t return Lionel’s posts (HTTP ${res.status})`);
+      }
+
       postsRows.sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
+      if (apiAnswered) {
+        LinkedInAnalyticsAdapter.personalPostsCache = { data: postsRows, cachedAt: now };
+      }
       return postsRows;
     } catch (err: any) {
       console.warn('[LinkedInAnalyticsAdapter] getPersonalPosts notice:', err?.message);
-      return [];
+      throw err;
     }
   }
 
@@ -1242,7 +1346,7 @@ export class LinkedInAnalyticsAdapter implements ILinkedInAnalyticsAdapter {
     }
 
     try {
-      const res = await fetch(
+      const res = await fetchWithTimeout(
         `https://api.linkedin.com/v2/networkSizes/${encodeURIComponent(orgUrn)}?edgeType=CompanyFollowedByMember`,
         {
           headers: { Authorization: `Bearer ${conn.accessToken}` },

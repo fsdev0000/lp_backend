@@ -7,7 +7,6 @@ import {
   isBookInvoiceEmailSent,
   handleTextBookWebhookSession,
   getBackendUrl,
-  resolveStaffBookDownloadUrl,
 } from '../services/bookInvoiceEmailService';
 import { upsertContact, sendEmail } from '../services/ghl';
 
@@ -133,11 +132,14 @@ describe('Reset by Discipline Text Version Invoice Emails (English & Dutch)', ()
       expect(html).toContain(testEmail);
       expect(html).toContain('19.99');
       expect(html).toContain('US $19.99');
-      expect(html).toContain(testSessionIdEn);
       expect(html).toContain('pi_test_staff_en_123');
-      expect(html).toContain('Download Book PDF');
       expect(html).toContain('Download PDF Invoice');
-      // Staff email only contains invoice and download action buttons (table rows removed)
+      // N15: no buyer credential: no Checkout session id and no PDF download link
+      expect(html).not.toContain(testSessionIdEn);
+      expect(html).not.toContain('session_id=');
+      expect(html).not.toContain('/api/download');
+      expect(html).not.toContain('Download Book PDF');
+      // Staff email only contains invoice action buttons (table rows removed)
       expect(html).not.toContain('INVOICE DOWNLOAD');
       expect(html).not.toContain('BOOK DOWNLOAD');
       expect(html).not.toContain('Reply to Customer');
@@ -167,10 +169,13 @@ describe('Reset by Discipline Text Version Invoice Emails (English & Dutch)', ()
       expect(html).toContain('US $19.99');
       expect(html).toContain('Nederlandse Editie');
       expect(html).toContain('Download PDF Factuur');
-      expect(html).toContain('Download Boek PDF');
-      // Staff email has direct backend download link
-      expect(html).toContain(`/api/download?session_id=${encodeURIComponent(testSessionIdNl)}`);
-      // Staff email only contains invoice and download action buttons (table rows removed)
+      expect(html).toContain('pi_test_staff_nl_123');
+      // N15: no buyer credential: no Checkout session id and no PDF download link
+      expect(html).not.toContain(testSessionIdNl);
+      expect(html).not.toContain('session_id=');
+      expect(html).not.toContain('/api/download');
+      expect(html).not.toContain('Download Boek PDF');
+      // Staff email only contains invoice action buttons (table rows removed)
       expect(html).not.toContain('FACTUUR DOWNLOADEN');
       expect(html).not.toContain('BOEK DOWNLOADEN');
       expect(html).not.toContain('Klant Beantwoorden');
@@ -336,20 +341,20 @@ describe('Reset by Discipline Text Version Invoice Emails (English & Dutch)', ()
     });
   });
 
-  describe('4. Dynamic Backend URL & Staff Download URL Resolution', () => {
+  describe('4. Dynamic Backend URL Resolution', () => {
     const originalEnv = { ...process.env };
 
     afterEach(() => {
       process.env = { ...originalEnv };
     });
 
-    it('resolves staff download URL to staging domain when on staging', () => {
+    it('resolves the backend URL to the staging domain when on staging', () => {
       process.env.FRONTEND_URL = 'https://staging.leadersperformance.ae';
       process.env.BACKEND_URL = 'https://staging.leadersperformance.ae';
 
-      const downloadUrl = resolveStaffBookDownloadUrl('cs_test_abc123');
-      expect(downloadUrl).toBe('https://staging.leadersperformance.ae/api/download?session_id=cs_test_abc123');
-      expect(downloadUrl).not.toContain('api.leadersperformance.ae');
+      const backendUrl = getBackendUrl('cs_test_abc123');
+      expect(backendUrl).toBe('https://staging.leadersperformance.ae');
+      expect(backendUrl).not.toContain('api.leadersperformance.ae');
     });
 
     it('prevents accidental routing to production api.leadersperformance.ae when on staging or test mode', () => {
@@ -357,9 +362,9 @@ describe('Reset by Discipline Text Version Invoice Emails (English & Dutch)', ()
       // Even if BACKEND_URL was incorrectly set to production api domain
       process.env.BACKEND_URL = 'https://api.leadersperformance.ae';
 
-      const downloadUrl = resolveStaffBookDownloadUrl('cs_test_abc123');
-      expect(downloadUrl).toBe('https://staging.leadersperformance.ae/api/download?session_id=cs_test_abc123');
-      expect(downloadUrl).not.toContain('api.leadersperformance.ae');
+      const backendUrl = getBackendUrl('cs_test_abc123');
+      expect(backendUrl).toBe('https://staging.leadersperformance.ae');
+      expect(backendUrl).not.toContain('api.leadersperformance.ae');
     });
 
     it('dynamically respects custom BACKEND_URL without hardcoding', () => {

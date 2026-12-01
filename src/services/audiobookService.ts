@@ -3,13 +3,12 @@ import path from 'path';
 import crypto from 'crypto';
 import { Request, Response } from 'express';
 import Stripe from 'stripe';
-import { PrismaClient } from '@prisma/client';
+import { prisma } from '../utils/prisma';
 import { createClient } from '@supabase/supabase-js';
-import { getStripeClient, isProductionEnvironment, recordEventProcessed, isEventProcessed } from './stripeWebhookService';
+import { getStripeClient, isProductionEnvironment, recordEventProcessed, isEventProcessed, maskIdentifier } from './stripeWebhookService';
+import { isPurchaseModeAccepted, retrieveCheckoutSessionCached } from './stripeWebhookEnv';
 import { upsertContact, sendEmail } from './ghl';
-import { getFrontendUrl, getBackendUrl } from './bookInvoiceEmailService';
-
-const prisma = new PrismaClient();
+import { getFrontendUrl, getBackendUrl, formatPurchaseAmount } from './bookInvoiceEmailService';
 
 export const DEFAULT_BOOK_ID = 'reset-by-discipline';
 
@@ -41,13 +40,11 @@ export function isValidBookId(bookId: string | undefined): boolean {
  * Resolves the Stripe Price ID for the English Audiobook.
  */
 export function getAudiobookPriceId(): string {
-  const priceId =
-    process.env.STRIPE_AUDIOBOOK_PRICE_ID_EN ||
-    process.env.STRIPE_AUDIOBOOK_PRICE_ID ||
-    process.env.STRIPE_BOOK_PRICE_ID_EN;
+  // N11: never the PDF book's price (STRIPE_BOOK_PRICE_ID_EN): a missing audiobook price fails closed.
+  const priceId = process.env.STRIPE_AUDIOBOOK_PRICE_ID_EN || process.env.STRIPE_AUDIOBOOK_PRICE_ID;
 
   if (!priceId) {
-    throw new Error('STRIPE_AUDIOBOOK_PRICE_ID_EN (or STRIPE_BOOK_PRICE_ID_EN) is not configured');
+    throw new Error('STRIPE_AUDIOBOOK_PRICE_ID_EN is not configured');
   }
   return priceId;
 }
@@ -309,6 +306,26 @@ export function streamAudioFile(
   stream.pipe(res);
 }
 
+/** Our own sites, the only places a checkout may return to (B112). */
+function getAllowedCheckoutReturnOrigins(): string[] {
+  const origins = [
+    'https://leadersperformance.ae',
+    'https://www.leadersperformance.ae',
+    'https://staging.leadersperformance.ae',
+  ];
+  if (process.env.FRONTEND_URL) {
+    try {
+      origins.push(new URL(process.env.FRONTEND_URL).origin);
+    } catch {
+      // not a URL: ignored
+    }
+  }
+  if (process.env.NODE_ENV !== 'production') {
+    origins.push('http://localhost:3000', 'http://localhost:5173', 'http://localhost:8080');
+  }
+  return origins;
+}
+
 /**
  * Creates a Stripe Hosted Checkout Session for the English Audiobook.
  */
@@ -329,16 +346,28 @@ export async function createAudiobookCheckoutSession(
   const priceId = getAudiobookPriceId();
   const stripe = getStripeClient();
 
+  // B112: Stripe sends the buyer (with their session_id) back only to one of our own sites. Origin/Referer pick
+  // among them (www, staging, local dev); anything else falls back to FRONTEND_URL.
   let originBase: string | null = null;
   if (params.origin) {
     try {
       originBase = new URL(params.origin).origin;
     } catch {
-      originBase = params.origin.replace(/\/$/, '');
+      originBase = null;
     }
   }
-  const frontendUrl = (originBase || process.env.FRONTEND_URL || 'http://localhost:8080').replace(/\/$/, '');
-  const returnPath = params.returnPath || `/knowledge?book-name=${normalized}&product=audiobook`;
+  const allowedOrigins = getAllowedCheckoutReturnOrigins();
+  const frontendUrl = (
+    originBase && allowedOrigins.includes(originBase) ? originBase : process.env.FRONTEND_URL || 'http://localhost:8080'
+  ).replace(/\/$/, '');
+  // Only a path on that site ("/…", never "//host" or "@host").
+  const requestedPath = typeof params.returnPath === 'string' ? params.returnPath.trim() : '';
+  const returnPath =
+    requestedPath && requestedPath.length <= 500 && /^\/(?![\/\\])/.test(requestedPath)
+      ? requestedPath
+      : `/knowledge?book-name=${normalized}&product=audiobook`;
+  const customerEmail = params.customerEmail ? params.customerEmail.trim().slice(0, 254) : undefined;
+  const customerName = params.customerName ? params.customerName.trim().slice(0, 200) : undefined;
 
   const accessToken = generateAccessToken();
 
@@ -361,7 +390,7 @@ export async function createAudiobookCheckoutSession(
         quantity: 1,
       },
     ],
-    customer_email: params.customerEmail || undefined,
+    customer_email: customerEmail || undefined,
     success_url: `${frontendUrl}/payment-success?session_id={CHECKOUT_SESSION_ID}&book=${normalized}&product=audiobook&from=${encodeURIComponent(
       returnPath
     )}`,
@@ -390,8 +419,8 @@ export async function createAudiobookCheckoutSession(
         paymentStatus: 'pending',
         accessGranted: false,
         accessToken,
-        customerEmail: params.customerEmail || null,
-        customerName: params.customerName || null,
+        customerEmail: customerEmail || null,
+        customerName: customerName || null,
         currency: session.currency || 'usd',
       },
     });
@@ -428,7 +457,13 @@ export async function checkPurchaseAccess(
       where: { accessToken: query.token },
     });
 
-    if (purchase && purchase.bookId === normalized && purchase.accessGranted && purchase.paymentStatus === 'paid') {
+    if (
+      purchase &&
+      purchase.bookId === normalized &&
+      purchase.accessGranted &&
+      purchase.paymentStatus === 'paid' &&
+      isPurchaseModeAccepted(undefined, purchase.stripeSessionId)
+    ) {
       if (purchase.expiresAt && purchase.expiresAt < new Date()) {
         return { hasAccess: false, bookId: normalized, message: 'Access entitlement has expired' };
       }
@@ -450,7 +485,12 @@ export async function checkPurchaseAccess(
       where: { stripeSessionId: query.sessionId },
     });
 
-    if (purchase && purchase.accessGranted && purchase.paymentStatus === 'paid') {
+    if (
+      purchase &&
+      purchase.accessGranted &&
+      purchase.paymentStatus === 'paid' &&
+      isPurchaseModeAccepted(undefined, purchase.stripeSessionId)
+    ) {
       return {
         hasAccess: true,
         bookId: normalized,
@@ -463,9 +503,8 @@ export async function checkPurchaseAccess(
     // Direct Stripe verification if pending or record was missed
     try {
       const stripe = getStripeClient();
-      const session = await stripe.checkout.sessions.retrieve(query.sessionId, {
-        expand: ['line_items'],
-      });
+      // N6: shares the short session cache with the success page's other lookups.
+      const session = await retrieveCheckoutSessionCached(stripe, query.sessionId, ['line_items']);
 
       if (session && session.payment_status === 'paid') {
         const isAudiobook =
@@ -572,6 +611,11 @@ export async function verifyEntitlementForStream(
       return { valid: false, error: 'Payment has not been confirmed for this purchase' };
     }
 
+    // B104: the Checkout Session id records the Stripe mode (cs_test_ / cs_live_); the live backend needs live.
+    if (!isPurchaseModeAccepted(undefined, purchase.stripeSessionId)) {
+      return { valid: false, error: 'Payment has not been confirmed for this purchase' };
+    }
+
     if (purchase.expiresAt && purchase.expiresAt < new Date()) {
       return { valid: false, error: 'Purchase entitlement has expired' };
     }
@@ -607,7 +651,7 @@ export async function handleAudiobookWebhookSession(
     return false; // Not an audiobook session
   }
 
-  console.log(`[Audiobook Webhook] Processing event ${eventId} (${eventType}) for session ${sessionId}`);
+  console.log(`[Audiobook Webhook] Processing event ${eventId} (${eventType}) for session ${maskIdentifier(sessionId)}`);
 
   const paymentIntentId =
     typeof session.payment_intent === 'string'
@@ -622,7 +666,11 @@ export async function handleAudiobookWebhookSession(
     const isPaid = session.payment_status === 'paid';
     let accessToken = purchase?.accessToken;
 
-    if (purchase) {
+    if (purchase && !isPaid && purchase.paymentStatus === 'paid') {
+      // N10: an unpaid snapshot (a retried checkout.session.completed after async_payment_succeeded) never
+      // takes a paid purchase back.
+      accessToken = purchase.accessToken;
+    } else if (purchase) {
       await prisma.audiobookPurchase.update({
         where: { id: purchase.id },
         data: {
@@ -658,7 +706,8 @@ export async function handleAudiobookWebhookSession(
 
     // Dispatch confirmation email to customer (with Stripe invoice) and staff alert to info@leadersperformance.ae
     const recipientEmail = customerEmail || purchase?.customerEmail;
-    if (isPaid && recipientEmail) {
+    // N8: the success page may have sent them already (AUDIOBOOK_INVOICE_EMAIL_SENT).
+    if (isPaid && recipientEmail && !(await isAudiobookInvoiceEmailSent(sessionId))) {
       let invoiceNumber: string | null = null;
       let hostedInvoiceUrl: string | null = null;
       let invoicePdf: string | null = null;
@@ -811,13 +860,9 @@ function formatDubaiDate(date?: Date | string | null): string {
 }
 
 /**
- * Resolves direct PDF invoice download URL from Stripe invoice data.
+ * The Stripe invoice PDF (or hosted invoice) URL, or null when Stripe gave none.
  */
-function resolveInvoiceDownloadUrl(
-  invoicePdf?: string | null,
-  hostedInvoiceUrl?: string | null,
-  sessionId?: string
-): string {
+function resolveStripeInvoiceUrl(invoicePdf?: string | null, hostedInvoiceUrl?: string | null): string | null {
   if (invoicePdf && invoicePdf.startsWith('http')) {
     return invoicePdf;
   }
@@ -829,6 +874,21 @@ function resolveInvoiceDownloadUrl(
       return `${hostedInvoiceUrl.replace(/\/$/, '')}/pdf`;
     }
     return hostedInvoiceUrl;
+  }
+  return null;
+}
+
+/**
+ * Resolves direct PDF invoice download URL from Stripe invoice data (the customer's success page without one).
+ */
+function resolveInvoiceDownloadUrl(
+  invoicePdf?: string | null,
+  hostedInvoiceUrl?: string | null,
+  sessionId?: string
+): string {
+  const stripeInvoiceUrl = resolveStripeInvoiceUrl(invoicePdf, hostedInvoiceUrl);
+  if (stripeInvoiceUrl) {
+    return stripeInvoiceUrl;
   }
   const frontendUrl = getFrontendUrl();
   return `${frontendUrl}/payment-success?session_id=${encodeURIComponent(
@@ -843,9 +903,9 @@ export function buildAudiobookInvoiceEmailHtml(data: AudiobookInvoiceEmailData):
   const rawTemplate = loadAudiobookTemplate('audiobook-invoice-confirmation.html');
   const frontendUrl = getFrontendUrl();
   const backendUrl = getBackendUrl(data.stripeSessionId);
+  // N15: the access token alone opens the audiobook page; the Stripe session id stays out of the link
   const tokenParam = data.accessToken ? `&token=${encodeURIComponent(data.accessToken)}` : '';
-  const sessionParam = data.stripeSessionId ? `&session_id=${encodeURIComponent(data.stripeSessionId)}` : '';
-  const audiobookUrl = `${frontendUrl}/knowledge?book-name=reset-by-discipline&product=audiobook&format=audiobook${tokenParam}${sessionParam}#reset-by-discipline`;
+  const audiobookUrl = `${frontendUrl}/knowledge?book-name=reset-by-discipline&product=audiobook&format=audiobook${tokenParam}#reset-by-discipline`;
   const directDownloadUrl = `${backendUrl}/api/v1/books/reset-by-discipline/audio?token=${encodeURIComponent(
     data.accessToken
   )}&download=true`;
@@ -878,6 +938,7 @@ export function buildAudiobookInvoiceEmailHtml(data: AudiobookInvoiceEmailData):
       .replace(/{{full_name}}/g, fullName)
       .replace(/{{email}}/g, email)
       .replace(/{{paid_at}}/g, escapeHtml(paidAtFormatted))
+      .replace(/US \$\{\{amount_paid_formatted\}\}/g, () => formatPurchaseAmount(amountPaidCents, data.currency))
       .replace(/{{amount_paid_formatted}}/g, amountPaidFormatted)
       .replace(/{{audiobook_url}}/g, escapeHtml(audiobookUrl))
       .replace(/{{direct_download_url}}/g, escapeHtml(directDownloadUrl))
@@ -887,7 +948,7 @@ export function buildAudiobookInvoiceEmailHtml(data: AudiobookInvoiceEmailData):
 
   return `<!DOCTYPE html><html><body><h1>Reset by Discipline Audiobook - Invoice</h1><p>Invoice: ${escapeHtml(
     invoiceNumber
-  )}</p><p>Amount: US $${amountPaidFormatted}</p><p><a href="${escapeHtml(
+  )}</p><p>Amount: ${formatPurchaseAmount(amountPaidCents, data.currency)}</p><p><a href="${escapeHtml(
     invoiceDownloadUrl
   )}">Download Tax Invoice (PDF)</a></p><p><a href="${escapeHtml(
     audiobookUrl
@@ -908,19 +969,20 @@ export function buildAudiobookStaffAlertHtml(data: AudiobookInvoiceEmailData): s
   const amountPaidCents = data.amountPaidCents ?? 999;
   const amountPaidFormatted = (amountPaidCents / 100).toFixed(2);
   const currency = escapeHtml((data.currency || 'usd').toUpperCase());
-  const invoiceDownloadUrl = resolveInvoiceDownloadUrl(
-    data.invoicePdf,
-    data.hostedInvoiceUrl,
-    data.stripeSessionId
-  );
+  // N15: staff get the facts and Stripe's invoice, never the buyer's access token, an MP3 link with it, or a link
+  // with the Checkout session id (which also unlocks the audiobook)
+  const invoiceDownloadUrl = resolveStripeInvoiceUrl(data.invoicePdf, data.hostedInvoiceUrl);
 
-  let staffActionButtonsHtml = `
+  let staffActionButtonsHtml = '';
+  if (invoiceDownloadUrl) {
+    staffActionButtonsHtml += `
     <td style="padding-right: 12px; padding-bottom: 10px;">
       <a href="${escapeHtml(invoiceDownloadUrl)}" target="_blank" style="display: inline-block; background-color: #021329; border: 1px solid #d0a35a; color: #d0a35a; text-decoration: none; font-family: 'Inter', Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 20px; padding: 12px 22px; text-align: center; border-radius: 2px;">
         Download PDF Invoice&nbsp;&nbsp;&darr;
       </a>
     </td>
   `;
+  }
 
   if (data.hostedInvoiceUrl && data.hostedInvoiceUrl !== invoiceDownloadUrl) {
     staffActionButtonsHtml += `
@@ -932,38 +994,25 @@ export function buildAudiobookStaffAlertHtml(data: AudiobookInvoiceEmailData): s
     `;
   }
 
-  const backendUrl = getBackendUrl(data.stripeSessionId);
-  const directAudioDownloadUrl = `${backendUrl}/api/v1/books/reset-by-discipline/audio?token=${encodeURIComponent(
-    data.accessToken
-  )}&download=true`;
-
-  staffActionButtonsHtml += `
-    <td style="padding-right: 12px; padding-bottom: 10px;">
-      <a href="${escapeHtml(directAudioDownloadUrl)}" target="_blank" style="display: inline-block; background-color: transparent; border: 1px solid #021329; color: #010d20; text-decoration: none; font-family: 'Inter', Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 20px; padding: 12px 22px; text-align: center; border-radius: 2px;">
-        Download Audio (MP3)&nbsp;&nbsp;&darr;
-      </a>
-    </td>
-  `;
-
   if (rawTemplate) {
     return rawTemplate
       .replace(/{{headline}}/g, `[Staff Alert] Audiobook Purchased: ${fullName} (Invoice ${escapeHtml(invoiceNumber)})`)
       .replace(/{{full_name}}/g, fullName)
       .replace(/{{email}}/g, email)
       .replace(/{{paid_at}}/g, escapeHtml(paidAtFormatted))
+      .replace(/US \$\{\{amount_paid_formatted\}\}/g, () => formatPurchaseAmount(amountPaidCents, data.currency))
       .replace(/{{amount_paid_formatted}}/g, amountPaidFormatted)
       .replace(/{{currency}}/g, currency)
       .replace(/{{invoice_number}}/g, escapeHtml(invoiceNumber))
-      .replace(/{{stripe_session_id}}/g, escapeHtml(data.stripeSessionId))
       .replace(/{{stripe_payment_intent_id}}/g, escapeHtml(data.stripePaymentIntentId || 'N/A'))
-      .replace(/{{access_token}}/g, escapeHtml(data.accessToken))
-      .replace(/{{invoice_download_url}}/g, escapeHtml(invoiceDownloadUrl))
       .replace(/{{staff_action_buttons_html}}/g, staffActionButtonsHtml);
   }
 
-  return `<!DOCTYPE html><html><body><h1>[Staff Alert] New Audiobook Purchase</h1><p>Customer: ${fullName} (${email})</p><p>Amount: US $${amountPaidFormatted} ${currency}</p><p>Invoice: ${escapeHtml(
+  return `<!DOCTYPE html><html><body><h1>[Staff Alert] New Audiobook Purchase</h1><p>Customer: ${fullName} (${email})</p><p>Amount: ${formatPurchaseAmount(amountPaidCents, data.currency)} ${currency}</p><p>Invoice: ${escapeHtml(
     invoiceNumber
-  )}</p><p><a href="${escapeHtml(invoiceDownloadUrl)}">Download PDF Invoice</a></p></body></html>`;
+  )}</p><p>Paid: ${escapeHtml(paidAtFormatted)}</p>${
+    invoiceDownloadUrl ? `<p><a href="${escapeHtml(invoiceDownloadUrl)}">Download PDF Invoice</a></p>` : ''
+  }</body></html>`;
 }
 
 /**
@@ -1010,7 +1059,7 @@ export async function sendAudiobookPurchaseEmails(
     });
 
     if (staffContactId) {
-      const staffSubject = `[Audiobook Purchased] ${data.customerName || 'Customer'} (${data.customerEmail}) — US $${amountPaidFormatted} — Invoice ${invoiceNumber}`;
+      const staffSubject = `[Audiobook Purchased] ${data.customerName || 'Customer'} (${data.customerEmail}) — ${formatPurchaseAmount(amountPaidCents, data.currency)} — Invoice ${invoiceNumber}`;
       const staffHtml = buildAudiobookStaffAlertHtml(data);
       await sendEmail(staffContactId, staffSubject, staffHtml);
       console.log(`[Audiobook Invoice] Staff sale alert delivered to: info@leadersperformance.ae`);

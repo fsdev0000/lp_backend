@@ -11,7 +11,8 @@ export class PublisherController {
    */
   public runPublisher = async (req: Request, res: Response): Promise<void> => {
     try {
-      const now = req.body?.now ? new Date(req.body.now) : new Date();
+      // Always the server's clock: a `now` from the request could publish posts early or mark them MISSED.
+      const now = new Date();
       const dryRun = req.body?.dryRun !== undefined ? Boolean(req.body.dryRun) : undefined;
       const summary = await publisherService.run({ now, dryRun });
       const outbox = await notificationService.dispatchPendingOutbox();

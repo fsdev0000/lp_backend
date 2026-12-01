@@ -1,3 +1,4 @@
+import { randomUUID } from 'crypto';
 import { Request, Response } from 'express';
 import { Platform, PublishMode } from '@prisma/client';
 import { automationPrisma } from '../state/transition';
@@ -6,8 +7,23 @@ import { digestService } from '../hardening/digest.service';
 import { maintenanceService } from '../hardening/maintenance.service';
 import { inventoryService } from '../hardening/inventory.service';
 import { calendarVerificationService } from '../hardening/calendarVerification.service';
-import { notificationService, getRecipientLists, buildLeadersPerformanceWorkflowErrorHtml } from '../notifications/notification.service';
-import { sendSmtpEmail } from '../notifications/smtpDispatcher';
+import { notificationService } from '../notifications/notification.service';
+
+/**
+ * Answers 403 unless the signed-in CRM user has one of `roles` (the routes' role lists also let in
+ * roles that must not see or change accounts).
+ */
+function requireRole(req: Request, res: Response, roles: string[]): boolean {
+  if (req.crmUser && roles.includes(req.crmUser.role)) return true;
+  res.status(req.crmUser ? 403 : 401).json({
+    success: false,
+    code: req.crmUser ? 'FORBIDDEN_ROLE' : 'UNAUTHORIZED',
+    error: req.crmUser
+      ? `Role "${req.crmUser.role}" is not permitted to perform this action.`
+      : 'Authentication required.',
+  });
+  return false;
+}
 
 export class HardeningController {
   /**
@@ -191,6 +207,7 @@ export class HardeningController {
         },
       });
 
+      // Queued in the outbox only: its dispatcher sends it with the dry-run rules and retries a failed send (B56)
       const queued = await notificationService.queueJobFailed({
         workflowName,
         failedNode,
@@ -199,35 +216,10 @@ export class HardeningController {
         executionUrl,
         isTest,
       });
-
-      // Dispatch emergency crash notification via verified SMTP with Leaders Performance branding
-      try {
-        const admins = getRecipientLists().admin
-          .filter(
-            (e) =>
-              !e.toLowerCase().includes('lionel') &&
-              !e.toLowerCase().includes('asad') &&
-              !e.toLowerCase().includes('sarath@leadersperformance.ae')
-          );
-        if (admins.length > 0) {
-          const html = buildLeadersPerformanceWorkflowErrorHtml({
-            workflowName,
-            failedNode,
-            errorMessage,
-            executionId,
-            executionUrl,
-            isTest,
-          });
-          await sendSmtpEmail({
-            to: admins,
-            subject: queued.notification.subject,
-            html,
-          });
-          await notificationService.markSent(queued.notification.id);
-        }
-      } catch (emailErr: any) {
-        console.error('[HardeningController] Failed to dispatch crash email via SMTP:', emailErr?.message);
-      }
+      // Send it now: the outbox is otherwise only dispatched after a successful publisher run, which may be what is failing
+      await notificationService.dispatchPendingOutbox().catch((err: any) => {
+        console.error('[HardeningController] dispatchPendingOutbox error:', err?.message);
+      });
 
       res.status(200).json({
         success: true,
@@ -252,6 +244,8 @@ export class HardeningController {
    * token expiry, channel aliases, folder rules, recent JobRuns, and read-only env settings.
    */
   public listAccountsAndSettings = async (req: Request, res: Response): Promise<void> => {
+    // External ids, token expiry, aliases, JobRun errors and email settings: admins only (B140)
+    if (!requireRole(req, res, ['super_admin', 'admin'])) return;
     try {
       const page = Math.max(Number(req.query.page) || 1, 1);
       const limit = Math.min(Math.max(Number(req.query.limit) || 50, 1), 100);
@@ -336,6 +330,14 @@ export class HardeningController {
    * Admin creates or updates a connected SocialAccount (encrypting tokens with AES-256-GCM) or adds a ChannelAlias.
    */
   public upsertAccountOrAlias = async (req: Request, res: Response): Promise<void> => {
+    // Changing where approved posts publish: Super Admin only, and every change is audited (B86)
+    if (!requireRole(req, res, ['super_admin'])) return;
+    const actor = req.crmUser!.email;
+    const audit = (action: string, entity: string, details: string, metadata: Record<string, any>) =>
+      automationPrisma.socialAuditLog.create({
+        data: { actor, action, entity, details, ipAddress: req.ip || null, metadata },
+      });
+
     try {
       if (req.body?.alias) {
         const cleanAlias = String(req.body.alias).toLowerCase().trim();
@@ -343,11 +345,38 @@ export class HardeningController {
         const mode = String(req.body.mode || 'AUTO').toUpperCase() as PublishMode;
         const accountId = req.body.accountId ? String(req.body.accountId) : null;
 
-        const aliasRow = await automationPrisma.channelAlias.upsert({
-          where: { alias: cleanAlias },
-          update: { platform, mode, accountId },
-          create: { alias: cleanAlias, platform, mode, accountId },
-        });
+        // An alias may only name an existing account of its platform, so it never dangles (B140)
+        if (accountId) {
+          const target = await automationPrisma.socialAccount.findUnique({ where: { id: accountId } });
+          if (!target || target.platform !== platform) {
+            res.status(400).json({
+              success: false,
+              code: 'VALIDATION_ERROR',
+              error: `accountId must be an existing ${platform} account.`,
+            });
+            return;
+          }
+        }
+
+        const previous = await automationPrisma.channelAlias.findUnique({ where: { alias: cleanAlias } });
+        const [aliasRow] = await automationPrisma.$transaction([
+          automationPrisma.channelAlias.upsert({
+            where: { alias: cleanAlias },
+            update: { platform, mode, accountId },
+            create: { alias: cleanAlias, platform, mode, accountId },
+          }),
+          audit(
+            'CRM_CHANNEL_ALIAS_SAVED',
+            `ChannelAlias "${cleanAlias}"`,
+            `Channel alias "${cleanAlias}" set to ${platform}/${mode}, account ${accountId || 'none'}`,
+            {
+              before: previous
+                ? { platform: previous.platform, mode: previous.mode, accountId: previous.accountId }
+                : null,
+              after: { platform, mode, accountId },
+            }
+          ),
+        ]);
 
         res.status(200).json({
           success: true,
@@ -379,52 +408,100 @@ export class HardeningController {
         ? new Date(req.body.tokenExpiresAt)
         : undefined;
 
+      const accountSelect = {
+        id: true,
+        platform: true,
+        label: true,
+        externalId: true,
+        tokenExpiresAt: true,
+        isActive: true,
+        createdAt: true,
+        updatedAt: true,
+      } as const;
+      // What changed, never the token values
+      const auditFields = {
+        platform,
+        label,
+        externalId,
+        accessTokenChanged: tokenEncrypted !== undefined,
+        refreshTokenChanged: refreshEncrypted !== undefined,
+        isActive: req.body?.isActive !== undefined ? Boolean(req.body.isActive) : undefined,
+      };
+
       let account;
       if (req.body?.id) {
-        account = await automationPrisma.socialAccount.update({
-          where: { id: String(req.body.id) },
-          data: {
-            platform,
-            label,
-            externalId,
-            ...(tokenEncrypted !== undefined ? { tokenEncrypted } : {}),
-            ...(refreshEncrypted !== undefined ? { refreshEncrypted } : {}),
-            ...(tokenExpiresAt !== undefined ? { tokenExpiresAt } : {}),
-            isActive: req.body?.isActive !== undefined ? Boolean(req.body.isActive) : true,
-          },
-          select: {
-            id: true,
-            platform: true,
-            label: true,
-            externalId: true,
-            tokenExpiresAt: true,
-            isActive: true,
-            createdAt: true,
-            updatedAt: true,
-          },
+        const accountId = String(req.body.id);
+        const previous = await automationPrisma.socialAccount.findUnique({
+          where: { id: accountId },
+          select: accountSelect,
         });
+        if (!previous) {
+          res.status(404).json({ success: false, code: 'NOT_FOUND', error: `Account ${accountId} not found.` });
+          return;
+        }
+        [account] = await automationPrisma.$transaction([
+          automationPrisma.socialAccount.update({
+            where: { id: accountId },
+            data: {
+              platform,
+              label,
+              externalId,
+              ...(tokenEncrypted !== undefined ? { tokenEncrypted } : {}),
+              ...(refreshEncrypted !== undefined ? { refreshEncrypted } : {}),
+              ...(tokenExpiresAt !== undefined ? { tokenExpiresAt } : {}),
+              // Left as it is unless sent: an update must not reactivate a retired account (B120)
+              ...(req.body?.isActive !== undefined ? { isActive: Boolean(req.body.isActive) } : {}),
+            },
+            select: accountSelect,
+          }),
+          audit(
+            'CRM_SOCIAL_ACCOUNT_UPDATED',
+            `SocialAccount ${accountId}`,
+            `Account "${label}" (${platform}) updated`,
+            {
+              before: {
+                platform: previous.platform,
+                label: previous.label,
+                externalId: previous.externalId,
+                isActive: previous.isActive,
+              },
+              after: auditFields,
+            }
+          ),
+        ]);
       } else {
-        account = await automationPrisma.socialAccount.create({
-          data: {
-            platform,
-            label,
-            externalId,
-            tokenEncrypted: tokenEncrypted ?? null,
-            refreshEncrypted: refreshEncrypted ?? null,
-            tokenExpiresAt: tokenExpiresAt ?? null,
-            isActive: true,
-          },
-          select: {
-            id: true,
-            platform: true,
-            label: true,
-            externalId: true,
-            tokenExpiresAt: true,
-            isActive: true,
-            createdAt: true,
-            updatedAt: true,
-          },
-        });
+        // A second row for the same platform account makes the publish account ambiguous (B120)
+        const duplicate = await automationPrisma.socialAccount.findFirst({ where: { platform, externalId } });
+        if (duplicate) {
+          res.status(409).json({
+            success: false,
+            code: 'ACCOUNT_EXISTS',
+            error: `A ${platform} account with this externalId already exists (id ${duplicate.id}); update it instead.`,
+          });
+          return;
+        }
+        const accountId = randomUUID();
+        [account] = await automationPrisma.$transaction([
+          automationPrisma.socialAccount.create({
+            data: {
+              id: accountId,
+              platform,
+              label,
+              externalId,
+              tokenEncrypted: tokenEncrypted ?? null,
+              refreshEncrypted: refreshEncrypted ?? null,
+              tokenExpiresAt: tokenExpiresAt ?? null,
+              isActive: true,
+            },
+            select: accountSelect,
+          }),
+          audit(
+            'CRM_SOCIAL_ACCOUNT_CREATED',
+            `SocialAccount ${accountId}`,
+            `Account "${label}" (${platform}) created`,
+            { after: auditFields }
+          ),
+        ]);
       }
 
       res.status(200).json({

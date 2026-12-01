@@ -32,6 +32,17 @@ jest.mock('../services/email', () => {
 });
 
 import { apiRoutes } from '../api/routes/index';
+import { generateCrmSessionToken } from '../utils/sessionToken';
+
+// The review dossier and its PDF need a CRM session for Leaders Performance (no NODE_ENV=test bypass any more)
+const CRM_AUTH = `Bearer ${generateCrmSessionToken({
+  id: 'test-scan-reviewer',
+  email: 'reviewer@leadersperformance.ae',
+  name: 'Scan Reviewer',
+  role: 'super_admin',
+  workspaces: ['leaders_performance', 'lionel_eersteling'],
+  roleVersion: 2,
+})}`;
 
 const prisma = new PrismaClient();
 const app = express();
@@ -277,7 +288,7 @@ describe('Founder Pressure Scan V1.0 — Backend Test Suite', () => {
 
     const ref = createRes.body.referenceNumber;
 
-    const getRes = await request(app).get(`/api/v1/scan/review/${ref}`);
+    const getRes = await request(app).get(`/api/v1/scan/review/${ref}`).set('Authorization', CRM_AUTH);
     expect(getRes.status).toBe(200);
     expect(getRes.body.referenceNumber).toBe(ref);
     expect(getRes.body.answers.length).toBe(10);
@@ -285,6 +296,7 @@ describe('Founder Pressure Scan V1.0 — Backend Test Suite', () => {
 
     const patchRes = await request(app)
       .patch(`/api/v1/scan/review/${ref}`)
+      .set('Authorization', CRM_AUTH)
       .send({
         reviewerNotes: 'Validated for strategic exploration around Founder Involvement.',
         reviewerDecision: 'Approved for Consultation',
@@ -303,7 +315,7 @@ describe('Founder Pressure Scan V1.0 — Backend Test Suite', () => {
       .send(validPayload(Array(10).fill(5), 'pdf@company.ae'));
 
     const ref = createRes.body.referenceNumber;
-    const pdfRes = await request(app).get(`/api/v1/scan/review/${ref}/pdf`);
+    const pdfRes = await request(app).get(`/api/v1/scan/review/${ref}/pdf`).set('Authorization', CRM_AUTH);
 
     expect(pdfRes.status).toBe(200);
     expect(pdfRes.headers['content-type']).toBe('application/pdf');

@@ -1,9 +1,15 @@
-import { describe, it, expect, jest, beforeEach } from '@jest/globals';
+import { describe, it, expect, jest, beforeEach, afterAll } from '@jest/globals';
 import request from 'supertest';
 import express from 'express';
 import contentRoutes from '../modules/content/content.routes';
 import { LinkedInAdapter } from '../modules/social/adapters/linkedin.adapter';
 import { contentPrisma } from '../modules/content/services/content.service';
+import {
+  CONTENT_MEDIA_BUCKET,
+  getSupabaseUrl,
+  resetSupabaseStorageClient,
+  setMockSupabaseStorageClient,
+} from '../services/supabaseStorageService';
 
 jest.setTimeout(30000);
 
@@ -11,14 +17,35 @@ const app = express();
 app.use(express.json());
 app.use('/api/v1/content', contentRoutes);
 
-const TEST_API_KEY = process.env.ARTICLES_API_KEY || 'b8f9c1a2d4e7465b90a3f8c2e1d5b';
+// /content needs a CRM key or session: ARTICLES_API_KEY is scoped to /articles and gets 403 here
+process.env.ADMIN_API_KEY = 'test-content-media-admin-key';
+const TEST_API_KEY = process.env.ADMIN_API_KEY;
+
+// Content Studio media lives only in the content-media bucket (no local /uploads fallback since P1)
+const contentMediaUrl = (key: string) => `${getSupabaseUrl()}/storage/v1/object/public/${CONTENT_MEDIA_BUCKET}/${key}`;
 
 describe('Content Studio Media Upload & LinkedIn Publishing Matrix', () => {
   const linkedinAdapter = new LinkedInAdapter();
   const mockPostsStore = new Map<string, any>();
 
+  const storageUploads: string[] = [];
+
   beforeEach(() => {
     mockPostsStore.clear();
+    storageUploads.length = 0;
+
+    // Never upload to the real bucket
+    setMockSupabaseStorageClient({
+      storage: {
+        from: (bucket: string) => ({
+          upload: async (key: string) => {
+            storageUploads.push(`${bucket}/${key}`);
+            return { data: { path: key }, error: null };
+          },
+          getPublicUrl: (key: string) => ({ data: { publicUrl: contentMediaUrl(key) } }),
+        }),
+      },
+    });
 
     jest.spyOn(contentPrisma.socialPost, 'deleteMany').mockResolvedValue({ count: 0 } as any);
     jest.spyOn(contentPrisma.socialAuditLog, 'deleteMany').mockResolvedValue({ count: 0 } as any);
@@ -34,6 +61,10 @@ describe('Content Studio Media Upload & LinkedIn Publishing Matrix', () => {
       mockPostsStore.set(created.id, created);
       return created;
     }) as any);
+  });
+
+  afterAll(() => {
+    resetSupabaseStorageClient();
   });
 
   describe('1. Upload Endpoint: POST /api/v1/content/media', () => {
@@ -60,8 +91,31 @@ describe('Content Studio Media Upload & LinkedIn Publishing Matrix', () => {
       expect(res.body.mediaType).toBe('image');
       expect(res.body.mediaUrl).toBeDefined();
       expect(typeof res.body.mediaUrl).toBe('string');
+      expect(res.body.mediaUrl.startsWith(contentMediaUrl('images/'))).toBe(true);
       expect(res.body.fileName).toBe('founder_cover.png');
       expect(res.body.size).toBe(dummyPng.length);
+      expect(storageUploads).toHaveLength(1);
+    });
+
+    it('fails with 500 instead of saving to local /uploads when storage is unavailable', async () => {
+      setMockSupabaseStorageClient({
+        storage: {
+          from: () => ({
+            upload: async () => ({ data: null, error: { message: 'bucket offline' } }),
+            getPublicUrl: () => ({ data: { publicUrl: '' } }),
+          }),
+        },
+      });
+      const dummyPng = Buffer.from('89504e470d0a1a0a0000000d49484452000000010000000108060000001f15c489', 'hex');
+
+      const res = await request(app)
+        .post('/api/v1/content/media')
+        .set('x-api-key', TEST_API_KEY)
+        .attach('file', dummyPng, { filename: 'founder_cover.png', contentType: 'image/png' });
+
+      expect(res.status).toBe(500);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error).toContain('storage service is unavailable');
     });
 
     it('accepts JPG image and returns mediaUrl, mediaType="image", fileName, and size', async () => {
@@ -141,7 +195,7 @@ describe('Content Studio Media Upload & LinkedIn Publishing Matrix', () => {
         .set('x-api-key', TEST_API_KEY)
         .send({
           title: 'Image Post Inferred From Extension',
-          mediaUrl: 'https://staging.leadersperformance.ae/uploads/content/images/header.jpg',
+          mediaUrl: contentMediaUrl('images/header.jpg'),
           requireApproval: false,
         });
 
@@ -156,13 +210,28 @@ describe('Content Studio Media Upload & LinkedIn Publishing Matrix', () => {
         .set('x-api-key', TEST_API_KEY)
         .send({
           title: 'Video Post Inferred From Extension',
-          mediaUrl: 'https://staging.leadersperformance.ae/uploads/content/videos/clip.mp4',
+          mediaUrl: contentMediaUrl('videos/clip.mp4'),
           requireApproval: false,
         });
 
       expect(res.status).toBe(201);
       expect(res.body.success).toBe(true);
       expect(res.body.data.mediaType).toBe('video');
+    });
+
+    it('rejects image and video links that are not Content Studio uploads (e.g. old /uploads URLs) with HTTP 400', async () => {
+      const res = await request(app)
+        .post('/api/v1/content/posts')
+        .set('x-api-key', TEST_API_KEY)
+        .send({
+          title: 'Image Post With Old Local Upload URL',
+          mediaUrl: 'https://staging.leadersperformance.ae/uploads/content/images/header.jpg',
+          requireApproval: false,
+        });
+
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error).toContain('must be uploaded through Content Studio');
     });
 
     it('respects explicitly provided mediaType ("article", "image", "video")', async () => {

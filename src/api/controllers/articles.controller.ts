@@ -2,20 +2,15 @@ import { Request, Response } from 'express';
 import { articlesService, ArticlesService } from '../services/articles.service';
 
 /**
- * Resolves requested locale strictly with priority:
+ * Resolves requested locale strictly:
  * 1. Query parameter (?locale=nl or ?locale=en)
- * 2. Header (x-locale: nl or x-locale: en)
- * 3. Default 'en'
- * (Never guesses from Referer or Accept-Language)
+ * 2. Default 'en'
+ * Only the URL picks the language, so shared caches (Cache-Control: public) can't serve one language for
+ * another. (Never guesses from headers, Referer or Accept-Language.)
  */
 function resolveLocale(req: Request): string {
   if (req.query.locale && typeof req.query.locale === 'string') {
     const loc = req.query.locale.trim().toLowerCase();
-    if (loc === 'nl' || loc === 'en') return loc;
-  }
-  const xLocale = req.headers['x-locale'];
-  if (typeof xLocale === 'string') {
-    const loc = xLocale.trim().toLowerCase();
     if (loc === 'nl' || loc === 'en') return loc;
   }
   return 'en';
@@ -186,7 +181,7 @@ export class ArticlesController {
         return res.status(404).json({ error: 'Article not found' });
       }
 
-      // Kicks off async translation
+      // Kicks off async translation (forced: the saved English is translated even when the hash is unchanged)
       this.service.triggerAutoTranslation({
         slug: article.slug,
         title: article.title,
@@ -199,7 +194,7 @@ export class ArticlesController {
         author: article.author || undefined,
         publish_date: article.publish_date || undefined,
         reading_time: article.reading_time || undefined,
-      }).catch((err) => {
+      }, { force: true }).catch((err) => {
         console.error('[articles] Retry translation error:', err);
       });
 
@@ -213,6 +208,7 @@ export class ArticlesController {
   /**
    * POST /api/articles/:slug/translation/approve
    * Management endpoint to approve a pending_review translation, marking it completed and live.
+   * Body: { review_hash: <from GET /translation>, approved_by: <reviewer name or email> }.
    */
   approveTranslation = async (req: Request, res: Response) => {
     try {
@@ -222,9 +218,13 @@ export class ArticlesController {
         return res.status(400).json({ error: 'Missing slug parameter' });
       }
 
-      const success = await this.service.approveTranslation(slug, 'nl');
-      if (!success) {
-        return res.status(404).json({ error: 'Article or Dutch translation not found' });
+      const body = req.body && typeof req.body === 'object' ? req.body : {};
+      const result = await this.service.approveTranslation(slug, 'nl', {
+        reviewHash: typeof body.review_hash === 'string' ? body.review_hash.trim() : undefined,
+        approvedBy: typeof body.approved_by === 'string' ? body.approved_by : undefined,
+      });
+      if (!result.ok) {
+        return res.status(result.status).json({ error: result.error });
       }
 
       return res.status(200).json({ success: true, message: 'Translation approved and marked live', slug });

@@ -82,6 +82,8 @@ describe('Lionel Eersteling Website Inquiries & Per-Campaign Inquiries (Tasks 1 
         landing_page: 'https://lioneleersteling.com/contact?utm_campaign=le_advisory_q4&utm_source=linkedin',
         skipGhlUpsert: true,
         skipEmailNotification: true,
+        // The in-app notice looks up CRM users in Supabase: not part of this test
+        skipInboxNotification: true,
         createdAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000).toISOString(),
       });
 
@@ -89,6 +91,29 @@ describe('Lionel Eersteling Website Inquiries & Per-Campaign Inquiries (Tasks 1 
     expect(postRes.body.success).toBe(true);
     expect(postRes.body.inquiryId).toBeDefined();
     createdVisitIds.push(postRes.body.inquiryId);
+
+    // Dedupe is by content: the same submission posted again (e.g. the website's post and a forward) is the same
+    // inquiry, while a different message from the same person within two minutes is a new one
+    const sameContent = {
+      first_name: 'Marcus',
+      last_name: 'Vanton',
+      email: testEmail,
+      message: 'Preparing for cross-border leadership expansion and executive alignment.',
+      skipGhlUpsert: true,
+      skipEmailNotification: true,
+      skipInboxNotification: true,
+      createdAt: new Date(Date.now() - 2 * 24 * 60 * 60 * 1000 + 30 * 1000).toISOString(),
+    };
+    const repeatRes = await request(app).post('/api/v1/le/contact').send(sameContent);
+    expect(repeatRes.status).toBe(200);
+    expect(repeatRes.body.inquiryId).toBe(postRes.body.inquiryId);
+
+    const otherMessageRes = await request(app)
+      .post('/api/v1/le/contact')
+      .send({ ...sameContent, message: 'A second, different question about board advisory.' });
+    expect(otherMessageRes.status).toBe(200);
+    expect(otherMessageRes.body.inquiryId).not.toBe(postRes.body.inquiryId);
+    createdVisitIds.push(otherMessageRes.body.inquiryId);
 
     // 1. Verify GET /api/v1/le/inquiries lists the inquiry
     const listRes = await request(app)
@@ -125,7 +150,8 @@ describe('Lionel Eersteling Website Inquiries & Per-Campaign Inquiries (Tasks 1 
     );
     expect(campaignMatch).toBeDefined();
     expect(campaignMatch.leads).toBeGreaterThanOrEqual(1);
-    expect(campaignMatch.clicks).toBeGreaterThanOrEqual(1);
+    // Visits are GA4 sessions only: null when GA4 has no row for the campaign (no count made up from inquiries)
+    expect(campaignMatch.clicks === null || typeof campaignMatch.clicks === 'number').toBe(true);
 
     // 3. Verify strict isolation: leadersperformance.ae recentLeads and campaigns do NOT contain the LE inquiry
     const overviewLpRes = await request(app)

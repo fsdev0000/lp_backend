@@ -1,7 +1,6 @@
-import { PrismaClient } from '@prisma/client';
-import path from 'path';
-import fs from 'fs';
-import { safeEncryptToken, safeDecryptToken } from '../../automation/crypto/tokenCrypto';
+import { prisma } from '../../../utils/prisma';
+import { safeEncryptToken, safeDecryptToken, TokenDecryptError } from '../../automation/crypto/tokenCrypto';
+import { getSupabaseUrl } from '../../../services/supabaseStorageService';
 import {
   DEFAULT_LINKEDIN_ORGANIZATION_ID,
   getLinkedInApiVersion,
@@ -15,7 +14,7 @@ import {
   LINKEDIN_PAGE_SCOPES,
 } from '../config/linkedin.config';
 
-export const socialPrisma = new PrismaClient();
+export const socialPrisma = prisma;
 
 export interface LinkedInTokenResponse {
   access_token: string;
@@ -67,6 +66,39 @@ export interface LinkedInPostEngagement {
 
 export type LinkedInOAuthTarget = 'page' | 'member';
 
+const MAX_MEDIA_BYTES = 200 * 1024 * 1024;
+
+/** Accepts only https URLs of Content Studio's storage (the project's Supabase public objects). */
+function assertContentStorageUrl(mediaUrl: string): URL {
+  let url: URL;
+  try {
+    url = new URL(mediaUrl);
+  } catch {
+    throw new Error('Media must be a file uploaded to Content Studio storage (an https URL).');
+  }
+  let storageHost: string;
+  try {
+    storageHost = new URL(getSupabaseUrl()).host;
+  } catch {
+    throw new Error('SUPABASE_URL is not configured, so the media URL cannot be checked.');
+  }
+  if (url.protocol !== 'https:' || url.host !== storageHost || !url.pathname.startsWith('/storage/v1/object/')) {
+    throw new Error(`Media must be a file in Content Studio storage (${storageHost}), not ${url.host || mediaUrl}.`);
+  }
+  return url;
+}
+
+/**
+ * REST `commentary` uses LinkedIn's "little text" format, which reserves | { } @ [ ] ( ) < > # * _ ~ and \.
+ * Escaped, they are shown as typed instead of cutting the text off or getting it rejected. #word stays a hashtag,
+ * the same rule as the calendar publisher's escapeLittleText.
+ */
+export function escapeLinkedInCommentary(text: string): string {
+  return text.replace(/(#[\p{L}\p{N}]+)|([|{}@[\]()<>#\\*_~])/gu, (_m, hashtag, reserved) =>
+    hashtag ? hashtag : `\\${reserved}`
+  );
+}
+
 function extractRealLinkedInUrn(raw?: string | null): string | null {
   if (!raw || typeof raw !== 'string') return null;
   const decoded = decodeURIComponent(raw.trim());
@@ -106,6 +138,11 @@ export class LinkedInAdapter {
         process.env.LINKEDIN_REDIRECT_URI?.trim() ||
         'https://staging.leadersperformance.ae/api/v1/social/linkedin/callback',
     };
+  }
+
+  /** The configured OAuth redirect URI for the member or page app. */
+  public getRedirectUri(target: LinkedInOAuthTarget = 'page'): string {
+    return this.getCredentials(target).redirectUri;
   }
 
   /**
@@ -250,6 +287,7 @@ export class LinkedInAdapter {
               action: 'LINKEDIN_TOKEN_REFRESHED',
               entity: `LinkedInConnection #${platform}`,
               details: `Automatically refreshed LinkedIn ${target} OAuth token and persisted to database.`,
+              metadata: { workspace: target === 'page' ? 'leaders_performance' : 'lionel_eersteling' },
             },
           });
         } catch {
@@ -270,6 +308,7 @@ export class LinkedInAdapter {
    * if connected via Community Management API with r_basicprofile.
    */
   public async fetchUserProfile(accessToken: string): Promise<LinkedInUserProfile> {
+    let lastStatus: number | null = null;
     try {
       const url = 'https://api.linkedin.com/v2/userinfo';
       const response = await fetch(url, {
@@ -277,6 +316,7 @@ export class LinkedInAdapter {
           Authorization: `Bearer ${accessToken}`,
         },
       });
+      lastStatus = response.status;
 
       if (response.ok) {
         const data = (await response.json()) as any;
@@ -321,21 +361,19 @@ export class LinkedInAdapter {
           urn: `urn:li:person:${id}`,
         };
       }
+      lastStatus = meRes.status;
       const errText = await meRes.text();
       console.error('[LinkedInAdapter] Failed to fetch user info via /v2/me:', meRes.status, errText);
     } catch (err: any) {
       console.warn('[LinkedInAdapter] /v2/me notice:', err?.message);
     }
 
-    return {
-      sub: 'lionel-eersteling',
-      name: 'Lionel Eersteling',
-      given_name: 'Lionel',
-      family_name: 'Eersteling',
-      picture: undefined,
-      email: undefined,
-      urn: 'urn:li:person:lionel-eersteling',
-    };
+    // Never save a made-up member identity: callers keep the stored connection or report the error.
+    const err: any = new Error(
+      `LinkedIn profile lookup failed${lastStatus ? ` (HTTP ${lastStatus})` : ''}; the token may be expired or revoked.`
+    );
+    err.statusCode = 502;
+    throw err;
   }
 
   /**
@@ -406,12 +444,15 @@ export class LinkedInAdapter {
       DEFAULT_LINKEDIN_ORGANIZATION_ID;
     const configuredId = configuredRaw ? configuredRaw.replace(/^urn:li:organization:/, '') : null;
 
+    let tokenRejected = false;
+
     // 1. Try lookup by vanityName (lioneleersteling)
     try {
       const vanityUrl = `https://api.linkedin.com/rest/organizations?q=vanityName&vanityName=${encodeURIComponent(
         vanityName
       )}`;
       const res = await fetch(vanityUrl, { headers });
+      if (res.status === 401) tokenRejected = true;
       if (res.ok) {
         const data = (await res.json()) as any;
         const org = data.elements?.[0];
@@ -434,6 +475,7 @@ export class LinkedInAdapter {
     try {
       const aclUrl = 'https://api.linkedin.com/rest/organizationAcls?q=roleAssignee';
       const aclRes = await fetch(aclUrl, { headers });
+      if (aclRes.status === 401) tokenRejected = true;
       if (aclRes.ok) {
         const aclData = (await aclRes.json()) as any;
         const firstOrgUrn: string | undefined = aclData.elements?.find((el: any) =>
@@ -454,6 +496,13 @@ export class LinkedInAdapter {
       console.warn('[LinkedInAdapter] Organization ACL lookup notice:', err?.message);
     }
 
+    // An expired or revoked token must not be saved as a healthy page connection.
+    if (tokenRejected) {
+      const err: any = new Error('LinkedIn rejected the company page token (HTTP 401); reconnect the page.');
+      err.statusCode = 502;
+      throw err;
+    }
+
     // 3. Fallback to configured LINKEDIN_ORGANIZATION_URN / LINKEDIN_ORGANIZATION_ID if present
     if (configuredId) {
       return {
@@ -465,43 +514,31 @@ export class LinkedInAdapter {
       };
     }
 
-    return {
-      id: vanityName,
-      urn: `urn:li:organization:${vanityName}`,
-      name: 'Leaders Performance',
-      vanityName,
-      logoUrl: null,
-    };
+    const err: any = new Error('LinkedIn company page lookup failed and no LINKEDIN_ORGANIZATION_ID is configured.');
+    err.statusCode = 502;
+    throw err;
   }
 
   /**
-   * Helper to retrieve media buffer from URL or local file path
+   * Downloads an image or video for upload to LinkedIn. Only files in Content Studio's own storage (Supabase public
+   * objects) are read: never local paths, never other hosts (SSRF), and at most MAX_MEDIA_BYTES.
    */
   private async getMediaBuffer(mediaUrl: string): Promise<{ buffer: Buffer; contentType: string }> {
-    if (mediaUrl.startsWith('http://') || mediaUrl.startsWith('https://')) {
-      const res = await fetch(mediaUrl);
-      if (!res.ok) {
-        throw new Error(`Failed to download media from ${mediaUrl}: HTTP ${res.status}`);
-      }
-      const arrayBuffer = await res.arrayBuffer();
-      const contentType = res.headers.get('content-type') || 'application/octet-stream';
-      return { buffer: Buffer.from(arrayBuffer), contentType };
+    const url = assertContentStorageUrl(mediaUrl);
+    const res = await fetch(url.toString());
+    if (!res.ok) {
+      throw new Error(`Failed to download media from ${url.host}: HTTP ${res.status}`);
     }
-
-    const relative = mediaUrl.startsWith('/') ? mediaUrl.slice(1) : mediaUrl;
-    const localPath = path.resolve(process.cwd(), relative);
-    if (fs.existsSync(localPath)) {
-      const buffer = fs.readFileSync(localPath);
-      const ext = path.extname(localPath).toLowerCase();
-      let contentType = 'application/octet-stream';
-      if (ext === '.jpg' || ext === '.jpeg') contentType = 'image/jpeg';
-      else if (ext === '.png') contentType = 'image/png';
-      else if (ext === '.gif') contentType = 'image/gif';
-      else if (ext === '.mp4') contentType = 'video/mp4';
-      return { buffer, contentType };
+    const declaredBytes = Number(res.headers.get('content-length') || 0);
+    if (declaredBytes > MAX_MEDIA_BYTES) {
+      throw new Error(`Media is too large (${declaredBytes} bytes; at most ${MAX_MEDIA_BYTES}).`);
     }
-
-    throw new Error(`Media not found at ${mediaUrl}`);
+    const arrayBuffer = await res.arrayBuffer();
+    if (arrayBuffer.byteLength > MAX_MEDIA_BYTES) {
+      throw new Error(`Media is too large (${arrayBuffer.byteLength} bytes; at most ${MAX_MEDIA_BYTES}).`);
+    }
+    const contentType = res.headers.get('content-type') || 'application/octet-stream';
+    return { buffer: Buffer.from(arrayBuffer), contentType };
   }
 
   /**
@@ -701,39 +738,43 @@ export class LinkedInAdapter {
       }
     }
 
-    // 1. Primary: Modern LinkedIn Posts REST API
-    try {
-      const restUrl = 'https://api.linkedin.com/rest/posts';
-      const body: any = {
-        author: cleanUrn,
-        commentary,
-        visibility: 'PUBLIC',
-        distribution: {
-          feedDistribution: 'MAIN_FEED',
-          targetEntities: [],
-          thirdPartyDistributionChannels: [],
+    // 1. Primary: Modern LinkedIn Posts REST API.
+    // Falls back to the old UGC API only when LinkedIn clearly says this API isn't available to the app
+    // (403/404/410/426): no post was created then. Network errors, timeouts, 5xx, 429 and other errors throw,
+    // because the post may already exist and a second call could publish it twice.
+    const restUrl = 'https://api.linkedin.com/rest/posts';
+    const body: any = {
+      author: cleanUrn,
+      commentary: escapeLinkedInCommentary(commentary),
+      visibility: 'PUBLIC',
+      distribution: {
+        feedDistribution: 'MAIN_FEED',
+        targetEntities: [],
+        thirdPartyDistributionChannels: [],
+      },
+      lifecycleState: 'PUBLISHED',
+      isReshareDisabledByAuthor: false,
+    };
+
+    if (assetUrn) {
+      body.content = {
+        media: {
+          id: assetUrn,
         },
-        lifecycleState: 'PUBLISHED',
-        isReshareDisabledByAuthor: false,
       };
+    } else if (content.mediaUrl && mediaType === 'article') {
+      body.content = {
+        article: {
+          source: content.mediaUrl,
+          title: content.title || 'Leaders Performance Executive Thought Leadership',
+          description: content.text.slice(0, 200),
+        },
+      };
+    }
 
-      if (assetUrn) {
-        body.content = {
-          media: {
-            id: assetUrn,
-          },
-        };
-      } else if (content.mediaUrl && mediaType === 'article') {
-        body.content = {
-          article: {
-            source: content.mediaUrl,
-            title: content.title || 'Leaders Performance Executive Thought Leadership',
-            description: content.text.slice(0, 200),
-          },
-        };
-      }
-
-      const res = await fetch(restUrl, {
+    let res: Response;
+    try {
+      res = await fetch(restUrl, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${accessToken}`,
@@ -743,41 +784,48 @@ export class LinkedInAdapter {
         },
         body: JSON.stringify(body),
       });
-
-      if (res.ok || res.status === 201) {
-        let bodyId: string | null = null;
-        try {
-          const text = await res.text();
-          if (text) {
-            const parsed = JSON.parse(text);
-            bodyId = parsed?.id || null;
-          }
-        } catch {
-          // Empty 201 response body is normal for LinkedIn REST Posts API
-        }
-
-        const postUrn =
-          extractRealLinkedInUrn(res.headers.get('x-restli-id')) ||
-          extractRealLinkedInUrn(res.headers.get('x-linkedin-id')) ||
-          extractRealLinkedInUrn(res.headers.get('location')) ||
-          extractRealLinkedInUrn(bodyId);
-
-        const postUrl = postUrn ? `https://www.linkedin.com/feed/update/${encodeURIComponent(postUrn)}` : null;
-        return {
-          postId: postUrn,
-          postUrn,
-          postUrl,
-        };
-      }
-      console.warn(
-        '[LinkedInAdapter] REST API failed with status',
-        res.status,
-        await res.text(),
-        '- attempting UGC Posts API fallback'
-      );
     } catch (err: any) {
-      console.warn('[LinkedInAdapter] REST API error, trying UGC fallback:', err?.message);
+      throw new Error(
+        `LinkedIn REST Posts API request failed (${err?.message || 'network error'}). Not retried: the post may have been created, check LinkedIn first.`
+      );
     }
+
+    if (res.ok || res.status === 201) {
+      let bodyId: string | null = null;
+      try {
+        const text = await res.text();
+        if (text) {
+          const parsed = JSON.parse(text);
+          bodyId = parsed?.id || null;
+        }
+      } catch {
+        // Empty 201 response body is normal for LinkedIn REST Posts API
+      }
+
+      const postUrn =
+        extractRealLinkedInUrn(res.headers.get('x-restli-id')) ||
+        extractRealLinkedInUrn(res.headers.get('x-linkedin-id')) ||
+        extractRealLinkedInUrn(res.headers.get('location')) ||
+        extractRealLinkedInUrn(bodyId);
+
+      const postUrl = postUrn ? `https://www.linkedin.com/feed/update/${encodeURIComponent(postUrn)}` : null;
+      return {
+        postId: postUrn,
+        postUrn,
+        postUrl,
+      };
+    }
+
+    const restErrText = await res.text().catch(() => '');
+    if (![403, 404, 410, 426].includes(res.status)) {
+      throw new Error(`LinkedIn REST Posts API error ${res.status}: ${restErrText}`);
+    }
+    console.warn(
+      '[LinkedInAdapter] REST API not available (status',
+      res.status,
+      restErrText,
+      ') - attempting UGC Posts API fallback'
+    );
 
     // 2. Secondary fallback: LinkedIn v2 UGC Posts API
     const ugcUrl = 'https://api.linkedin.com/v2/ugcPosts';
@@ -885,7 +933,8 @@ export class LinkedInAdapter {
           refreshToken: safeDecryptToken(conn.refreshToken) || conn.refreshToken,
         };
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof TokenDecryptError) throw err;
       // Ignore DB offline error
     }
     return null;
@@ -906,7 +955,8 @@ export class LinkedInAdapter {
           refreshToken: safeDecryptToken(conn.refreshToken) || conn.refreshToken,
         };
       }
-    } catch {
+    } catch (err) {
+      if (err instanceof TokenDecryptError) throw err;
       // Ignore DB offline error
     }
     return null;
@@ -1079,16 +1129,16 @@ export class LinkedInAdapter {
   }
 
   /**
-   * Probes integration health and response latency
+   * Probes integration health and response latency. Tests every connected account: Lionel's profile (the one that
+   * publishes) and the company page.
    */
   public async ping(): Promise<{ status: 'HEALTHY' | 'DEGRADED' | 'DOWN'; latencyMs: number; message: string }> {
     const start = Date.now();
     try {
       const pageConn = await this.getActivePageConnection();
       const memberConn = await this.getActiveConnection();
-      const conn = pageConn || memberConn;
 
-      if (!conn) {
+      if (!pageConn && !memberConn) {
         return {
           status: 'DEGRADED',
           latencyMs: Date.now() - start,
@@ -1096,31 +1146,47 @@ export class LinkedInAdapter {
         };
       }
 
-      if (conn.platform === LINKEDIN_PAGE_PLATFORM && conn.accountUrn) {
-        const res = await fetch(
-          `https://api.linkedin.com/v2/networkSizes/${encodeURIComponent(
-            conn.accountUrn
-          )}?edgeType=CompanyFollowedByMember`,
-          {
-            headers: { Authorization: `Bearer ${conn.accessToken}` },
-          }
-        );
-        const latencyMs = Date.now() - start;
-        if (res.ok) {
-          return { status: 'HEALTHY', latencyMs, message: `Connected page as ${conn.accountName}` };
+      const results: { ok: boolean; message: string }[] = [];
+
+      if (memberConn) {
+        const headers = { Authorization: `Bearer ${memberConn.accessToken}` };
+        let res = await fetch('https://api.linkedin.com/v2/userinfo', { headers });
+        // Tokens without OpenID scopes answer 403 on userinfo; /v2/me checks them instead.
+        if (!res.ok && res.status !== 401) {
+          res = await fetch('https://api.linkedin.com/v2/me', { headers });
         }
-        return { status: 'DEGRADED', latencyMs, message: `Page token validation returned HTTP ${res.status}` };
+        results.push(
+          res.ok
+            ? { ok: true, message: `Profile connected as ${memberConn.accountName}` }
+            : { ok: false, message: `Profile token validation returned HTTP ${res.status}` }
+        );
       }
 
-      const res = await fetch('https://api.linkedin.com/v2/userinfo', {
-        headers: { Authorization: `Bearer ${conn.accessToken}` },
-      });
-      const latencyMs = Date.now() - start;
-
-      if (res.ok) {
-        return { status: 'HEALTHY', latencyMs, message: `Connected as ${conn.accountName}` };
+      if (pageConn) {
+        if (!pageConn.accountUrn) {
+          results.push({ ok: false, message: 'Page connection has no organization URN' });
+        } else {
+          const res = await fetch(
+            `https://api.linkedin.com/v2/networkSizes/${encodeURIComponent(
+              pageConn.accountUrn
+            )}?edgeType=CompanyFollowedByMember`,
+            {
+              headers: { Authorization: `Bearer ${pageConn.accessToken}` },
+            }
+          );
+          results.push(
+            res.ok
+              ? { ok: true, message: `Connected page as ${pageConn.accountName}` }
+              : { ok: false, message: `Page token validation returned HTTP ${res.status}` }
+          );
+        }
       }
-      return { status: 'DEGRADED', latencyMs, message: `Token validation returned HTTP ${res.status}` };
+
+      return {
+        status: results.every((r) => r.ok) ? 'HEALTHY' : 'DEGRADED',
+        latencyMs: Date.now() - start,
+        message: results.map((r) => r.message).join('; '),
+      };
     } catch (err: any) {
       return { status: 'DEGRADED', latencyMs: Date.now() - start, message: err?.message || 'Connection error' };
     }

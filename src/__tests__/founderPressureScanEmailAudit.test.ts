@@ -15,6 +15,11 @@ jest.mock('../services/ghl', () => ({
   }),
   createOpportunityWithDedup: jest.fn().mockResolvedValue({ duplicated: false, createdId: 'opp-123' }),
   getCalendarInfo: jest.fn().mockResolvedValue({ duration: 30 }),
+  // The scan emails report which sends GHL accepted (reminderService): nothing seen counts as accepted
+  watchEmailSends: jest.fn(async (run: () => Promise<unknown>) => {
+    await run();
+    return { sentTo: [], failures: [] };
+  }),
 }));
 
 import { apiRoutes } from '../api/routes/index';
@@ -33,6 +38,7 @@ import {
   resetBatchProcessingLockForTesting,
 } from '../services/reminderService';
 import { sendEmail } from '../services/ghl';
+import { signBookingToken } from '../utils/bookingToken';
 
 const prisma = new PrismaClient();
 const app = express();
@@ -43,6 +49,30 @@ describe('Founder Pressure Scan — Complete Email Audit & Verification Suite', 
   jest.setTimeout(45000);
   const TEST_REF = `TEST-FPS-${Date.now()}`;
   const TEST_EMAIL = `test.founder.${Date.now()}@leadersperformance.ae`;
+
+  // Booking calls take the server's scan reference format (LP-FPS-...) and, once tokens are issued, the scan's
+  // bookingToken; reschedule and cancel always need it
+  beforeAll(() => {
+    process.env.BOOKING_TOKEN_SECRET = 'test-booking-token-secret';
+  });
+
+  const createScan = (referenceNumber: string, email: string, fullName: string) =>
+    prisma.pressureScanSubmission.create({
+      data: {
+        referenceNumber,
+        fullName,
+        companyName: 'Test Org Ltd',
+        email,
+        answers: Array(10).fill(3),
+        overallRawMean: 3.0,
+        overallNormalised: 50.0,
+        domainScores: [],
+        primarySignalAreas: ['Decision Load'],
+        signalClassification: 'Active Signal',
+        methodologyAcknowledged: true,
+        privacyAcknowledged: true,
+      },
+    });
 
   beforeEach(() => {
     jest.clearAllMocks();
@@ -55,6 +85,7 @@ describe('Founder Pressure Scan — Complete Email Audit & Verification Suite', 
       where: {
         OR: [
           { referenceNumber: { startsWith: 'TEST-FPS' } },
+          { referenceNumber: { startsWith: 'LP-FPS-TEST' } },
           { contactEmail: { contains: 'leadersperformance.ae' } },
         ],
       },
@@ -64,6 +95,7 @@ describe('Founder Pressure Scan — Complete Email Audit & Verification Suite', 
       where: {
         OR: [
           { referenceNumber: { startsWith: 'TEST-FPS' } },
+          { referenceNumber: { startsWith: 'LP-FPS-TEST' } },
           { email: { contains: 'leadersperformance.ae' } },
         ],
       },
@@ -104,6 +136,12 @@ describe('Founder Pressure Scan — Complete Email Audit & Verification Suite', 
     expect(resultsEmail?.status).toBe('sent');
     expect(resultsEmail?.sentAt).not.toBeNull();
     expect(resultsEmail?.subject).toContain('[Founder Pressure Scan] Next Steps: Schedule Your Executive Review');
+
+    // L15: the Day 2 and Day 5 follow-ups are sales emails, scheduled only with marketing consent (none given here)
+    const followups = await prisma.scheduledEmail.count({
+      where: { referenceNumber: assignedRef, emailType: { in: ['followup_1', 'followup_2'] } },
+    });
+    expect(followups).toBe(0);
   });
 
   // ─── SCENARIO 2 & 3: FOLLOW-UPS (DAY 2 AND DAY 5) ─────────────────────────
@@ -239,7 +277,7 @@ describe('Founder Pressure Scan — Complete Email Audit & Verification Suite', 
 
   // ─── SCENARIO 4: BOOKING CONFIRMATION & REMINDER SCHEDULING ───────────────
   it('Scenario 4: Booking — Cancels pending follow-ups & sends confirmation immediately', async () => {
-    const bookRef = `TEST-FPS-CALL-${Date.now()}`;
+    const bookRef = `LP-FPS-TEST-CALL-${Date.now()}`;
     const bookEmail = `call.${Date.now()}@leadersperformance.ae`;
 
     // 1. Initial follow-up scheduled
@@ -270,6 +308,7 @@ describe('Founder Pressure Scan — Complete Email Audit & Verification Suite', 
         date: dateStr,
         time: '02:30 PM',
         reference: bookRef,
+        token: signBookingToken(bookRef),
       });
 
     expect(bookRes.status).toBe(200);
@@ -334,9 +373,11 @@ describe('Founder Pressure Scan — Complete Email Audit & Verification Suite', 
 
   // ─── RESCHEDULING & CANCELLATION ──────────────────────────────────────────
   it('Rescheduling — Updates pending reminders to match new appointment time in Dubai GST', async () => {
-    const reschedRef = `TEST-FPS-RESCHED-${Date.now()}`;
+    const reschedRef = `LP-FPS-TEST-RESCHED-${Date.now()}`;
     const reschedEmail = `resched.${Date.now()}@leadersperformance.ae`;
     const origAppt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
+    // The booking is looked up from our own records (the scan), never from the caller's email
+    await createScan(reschedRef, reschedEmail, 'Robert Vance');
 
     // Schedule initial reminders
     await scheduleAppointmentReminders({
@@ -355,6 +396,7 @@ describe('Founder Pressure Scan — Complete Email Audit & Verification Suite', 
       .send({
         email: reschedEmail,
         reference: reschedRef,
+        token: signBookingToken(reschedRef),
         date: newDateStr,
         time: '03:00 PM',
         reason: 'Executive conflict',
@@ -368,15 +410,17 @@ describe('Founder Pressure Scan — Complete Email Audit & Verification Suite', 
       where: { referenceNumber: reschedRef, emailType: 'reminder_24h', status: 'pending' },
     });
     expect(rem24).not.toBeNull();
-    const expectedAppt = new Date(`${newDateStr}T15:00:00`);
+    // Booking times are Dubai time (UTC+4)
+    const expectedAppt = new Date(`${newDateStr}T15:00:00+04:00`);
     const expected24 = new Date(expectedAppt.getTime() - 24 * 60 * 60 * 1000);
     expect(rem24?.sendAt.getTime()).toBe(expected24.getTime());
   });
 
   it('Cancellation — Cancels all pending appointment reminders', async () => {
-    const cancelRef = `TEST-FPS-CANCEL-${Date.now()}`;
+    const cancelRef = `LP-FPS-TEST-CANCEL-${Date.now()}`;
     const cancelEmail = `cancel.${Date.now()}@leadersperformance.ae`;
     const appt = new Date(Date.now() + 3 * 24 * 60 * 60 * 1000);
+    await createScan(cancelRef, cancelEmail, 'Linda Bell');
 
     await scheduleAppointmentReminders({
       email: cancelEmail,
@@ -390,6 +434,7 @@ describe('Founder Pressure Scan — Complete Email Audit & Verification Suite', 
       .send({
         email: cancelEmail,
         reference: cancelRef,
+        token: signBookingToken(cancelRef),
         reason: 'Founder postponed indefinitely',
       });
 

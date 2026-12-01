@@ -43,6 +43,17 @@ describe('Swagger HTTP Basic Auth Middleware', () => {
     expect(res.body).toEqual({ access: 'granted' });
   });
 
+  it('keeps the docs closed (503) without SWAGGER_PASSWORD: there is no built-in default password', async () => {
+    delete process.env.SWAGGER_PASSWORD;
+    const oldDefaultAuth = 'Basic ' + Buffer.from('admin:Leaders2026!').toString('base64');
+    const res = await request(app)
+      .get('/test-protected')
+      .set('Authorization', oldDefaultAuth);
+
+    expect(res.status).toBe(503);
+    expect(res.text).toContain('SWAGGER_PASSWORD must be configured');
+  });
+
   it('should reject malformed base64 headers gracefully', async () => {
     const res = await request(app)
       .get('/test-protected')

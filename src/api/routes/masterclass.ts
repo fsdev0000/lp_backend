@@ -1,6 +1,8 @@
-import { Router, Request, Response } from 'express';
+import { Router, Request, Response, NextFunction } from 'express';
+import { matchesSecret } from '../../utils/sessionToken';
 import { z } from 'zod';
 import Stripe from 'stripe';
+import { createHash } from 'crypto';
 import {
   identifyUser,
   createSessionAndEnrollment,
@@ -21,10 +23,21 @@ import {
   getMasterclassWorksheetPdfBuffer,
   getMasterclassWorksheetPdfUrl,
   sendMasterclassInvoiceByEmail,
+  checkMasterclassParticipant,
+  findEnrollmentBySessionToken,
+  hasEnrollmentAccess,
+  getMasterclassBookingEmail,
+  MASTERCLASS_VIDEO_URL_TTL_SECONDS,
+  requestMasterclassLoginCode,
+  verifyMasterclassLoginCode,
 } from '../../services/masterclassService';
 import { validateReferralInvite } from '../../services/masterclassReferralService';
+import { isCheckoutSessionId, takeCheckoutSessionLookup } from '../../services/stripeWebhookEnv';
 import { handleStripeWebhook } from '../controllers/stripeWebhookController';
 import { createRateLimiter } from '../../middleware/rateLimiter';
+import { requireApiKey } from '../../middleware/apiKeyAuth';
+import { requireCrmRoles } from '../../middleware/crmRoleAuth';
+import { escapeHtml } from '../../services/email';
 
 export const masterclassRouter = Router();
 
@@ -42,6 +55,154 @@ const masterclassLimiter = createRateLimiter({
     message: 'You’ve made several attempts. Please wait a little and try again.',
   },
 });
+
+// Payment checks call Stripe on every request (N6): 30 per IP per 15 minutes.
+const paymentCheckLimiter = createRateLimiter({
+  limit: 30,
+  max: 30,
+  windowMs: 15 * 60 * 1000,
+  message: { success: false, error: 'TOO_MANY_REQUESTS', message: 'Please wait a little and try again.' },
+});
+
+// Invite code checks (N14): 20 per IP per 15 minutes, so codes can't be guessed in bulk.
+const inviteCheckLimiter = createRateLimiter({
+  limit: 20,
+  max: 20,
+  windowMs: 15 * 60 * 1000,
+  message: { success: false, valid: false, error: 'TOO_MANY_REQUESTS', message: 'Please wait a little and try again.' },
+});
+
+// C1 sign-in codes: limited per IP and per email (so one inbox can't be flooded, or its code guessed from many IPs).
+const TOO_MANY_SIGN_IN_ATTEMPTS = {
+  success: false,
+  error: 'TOO_MANY_REQUESTS',
+  message: 'You’ve made several attempts. Please wait a little and try again.',
+};
+const emailRateKey = (prefix: string) => (req: Request): string =>
+  `${prefix}:${createHash('sha256').update(String(req.body?.email || '').trim().toLowerCase()).digest('hex')}`;
+const requestCodeIpLimiter = createRateLimiter({ limit: 10, max: 10, windowMs: 15 * 60 * 1000, message: TOO_MANY_SIGN_IN_ATTEMPTS });
+const requestCodeEmailLimiter = createRateLimiter({
+  limit: 3,
+  max: 3,
+  windowMs: 15 * 60 * 1000,
+  keyGenerator: emailRateKey('mc-request-code'),
+  message: TOO_MANY_SIGN_IN_ATTEMPTS,
+});
+const verifyCodeIpLimiter = createRateLimiter({ limit: 20, max: 20, windowMs: 15 * 60 * 1000, message: TOO_MANY_SIGN_IN_ATTEMPTS });
+const verifyCodeEmailLimiter = createRateLimiter({
+  limit: 10,
+  max: 10,
+  windowMs: 15 * 60 * 1000,
+  keyGenerator: emailRateKey('mc-verify-code'),
+  message: TOO_MANY_SIGN_IN_ATTEMPTS,
+});
+
+/**
+ * N6: the `session_id` query parameter when it is a Checkout Session id still within its per-session lookup limit.
+ * Otherwise answers 400/429 and returns null.
+ */
+function checkoutSessionParam(req: Request, res: Response): string | null {
+  const sessionId = req.query.session_id as string | undefined;
+  if (!sessionId) {
+    res.status(400).json({
+      success: false,
+      error: 'MISSING_SESSION_ID',
+      message: 'session_id query parameter is required.',
+    });
+    return null;
+  }
+  if (!isCheckoutSessionId(sessionId)) {
+    res.status(400).json({ success: false, error: 'INVALID_SESSION_ID', message: 'session_id is not valid.' });
+    return null;
+  }
+  if (!takeCheckoutSessionLookup(sessionId)) {
+    res.status(429).json({ success: false, error: 'TOO_MANY_REQUESTS', message: 'Please wait a little and try again.' });
+    return null;
+  }
+  return sessionId;
+}
+
+/** The participant's session token (`Authorization: Bearer <token>`), as the website sends it. */
+function bearerToken(req: Request): string {
+  const header = req.headers.authorization;
+  if (!header || !/^Bearer\s+/i.test(header)) return '';
+  return header.replace(/^Bearer\s+/i, '').trim();
+}
+
+/**
+ * Lets the request through only when it comes from the participant `email` (their session token, once one was
+ * issued), and with `requirePaid` only for a paid enrollment. Otherwise answers 401/403 and returns false.
+ */
+async function ensureParticipant(
+  req: Request,
+  res: Response,
+  email: string,
+  options: { requirePaid?: boolean } = {}
+): Promise<boolean> {
+  const check = await checkMasterclassParticipant(email, bearerToken(req), options);
+  if (check.ok) return true;
+  res.status(check.status).json({ success: false, error: check.error, message: check.message });
+  return false;
+}
+
+/** True when the request carries the session token of an enrollment of `email` (C1: identify counts as signed in). */
+async function hasOwnSessionToken(req: Request, email: string): Promise<boolean> {
+  const enrollment = await findEnrollmentBySessionToken(bearerToken(req));
+  return Boolean(enrollment) && String(enrollment.email || '').trim().toLowerCase() === email.trim().toLowerCase();
+}
+
+/** Admins only: an admin API key, or a Super Admin / Admin CRM login. */
+const requireMasterclassAdmin = [requireApiKey, requireCrmRoles('super_admin', 'admin')];
+
+/**
+ * Review and PDF routes (B100): an admin (API key, CRM login, or the Basic login a browser asks for on a link from a
+ * staff email), or the participant's own session token, which only ever reaches that participant's own worksheet.
+ */
+/** True for a Basic login that matches the staff docs login (SWAGGER_USER, default "admin", and SWAGGER_PASSWORD). */
+function staffBasicLoginMatches(req: Request): boolean {
+  const header = req.headers.authorization || '';
+  const password = process.env.SWAGGER_PASSWORD;
+  if (!password || !header.startsWith('Basic ')) return false;
+  const decoded = Buffer.from(header.slice(6).trim(), 'base64').toString('utf8');
+  const sep = decoded.indexOf(':');
+  if (sep < 0) return false;
+  const user = decoded.slice(0, sep);
+  const pass = decoded.slice(sep + 1);
+  const expectedUser = process.env.SWAGGER_USER || 'admin';
+  return matchesSecret(user, [expectedUser]) && matchesSecret(pass, [password]);
+}
+
+function requireReviewAccess(browserPrompt: (req: Request) => boolean) {
+  return async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const participant = await findEnrollmentBySessionToken(bearerToken(req));
+      if (participant) {
+        (req as any).masterclassParticipant = participant;
+        return next();
+      }
+    } catch (err) {
+      return next(err);
+    }
+    // Staff (Lionel) open the review and PDF links from emails in a browser: the docs' staff login (SWAGGER_USER /
+    // SWAGGER_PASSWORD) is accepted here only, compared timing-safely. There is no default password.
+    if (staffBasicLoginMatches(req)) return next();
+    if (browserPrompt(req) && !req.headers.authorization && !req.headers['x-api-key'] && !req.headers['x-api-token']) {
+      res.setHeader('WWW-Authenticate', 'Basic realm="Leaders Performance Masterclass Review", charset="UTF-8"');
+    }
+    return requireApiKey(req, res, (err?: any) => {
+      if (err) return next(err);
+      return requireCrmRoles('super_admin', 'admin')(req, res, next);
+    });
+  };
+}
+
+/** True when the participant session of this request may see a worksheet whose owner is `ownerEmail`. */
+function participantOwns(req: Request, ownerEmail?: string | null): boolean {
+  const participant = (req as any).masterclassParticipant;
+  if (!participant) return true; // admin
+  const owner = (ownerEmail || '').trim().toLowerCase();
+  return Boolean(owner) && owner === String(participant.email || '').trim().toLowerCase();
+}
 
 // ==========================================
 // ZOD VALIDATION SCHEMAS
@@ -76,6 +237,14 @@ const IdentifySchema = z.object({
     .string({ message: 'Email address is required.' })
     .trim()
     .email('Please enter a valid executive email address.'),
+});
+
+const VerifyCodeSchema = z.object({
+  email: z
+    .string({ message: 'Email address is required.' })
+    .trim()
+    .email('Please enter a valid executive email address.'),
+  code: z.string({ message: 'The sign-in code is required.' }).trim().max(20),
 });
 
 const CreateSessionSchema = z.object({
@@ -225,7 +394,7 @@ const RescheduleSlotSchema = z.object({
  * /masterclass/auth/identify:
  *   post:
  *     summary: Recognize and Authenticate User
- *     description: Checks if user/participant exists in system before checkout, returning enrollment status, payment status, active progress, and session token.
+ *     description: Checks if user/participant exists in system before checkout, returning enrollment status, payment status and active progress. The session token is null (sign in with /auth/request-code and /auth/verify-code) unless MASTERCLASS_ALLOW_EMAIL_ONLY_LOGIN=true.
  *     tags:
  *       - Masterclass
  *     requestBody:
@@ -280,7 +449,9 @@ masterclassRouter.post('/auth/identify', masterclassLimiter, async (req: Request
       return;
     }
 
-    const result = await identifyUser(parsed.data.email);
+    const result = await identifyUser(parsed.data.email, {
+      verified: await hasOwnSessionToken(req, parsed.data.email),
+    });
     res.status(200).json({
       success: true,
       ...result,
@@ -331,7 +502,9 @@ masterclassRouter.post('/auth/login', masterclassLimiter, async (req: Request, r
       return;
     }
 
-    const result = await identifyUser(parsed.data.email);
+    const result = await identifyUser(parsed.data.email, {
+      verified: await hasOwnSessionToken(req, parsed.data.email),
+    });
     res.status(200).json({
       success: true,
       ...result,
@@ -345,6 +518,131 @@ masterclassRouter.post('/auth/login', masterclassLimiter, async (req: Request, r
     });
   }
 });
+
+/**
+ * @openapi
+ * /masterclass/auth/request-code:
+ *   post:
+ *     summary: Email a Sign-in Code
+ *     description: Emails a 6-digit sign-in code (valid 10 minutes, 5 attempts) to an enrolled participant. Always answers 200 whether or not the email is enrolled.
+ *     tags:
+ *       - Masterclass
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required:
+ *               - email
+ *             properties:
+ *               email:
+ *                 type: string
+ *                 format: email
+ *     responses:
+ *       200:
+ *         description: Code sent when the email is enrolled
+ *       400:
+ *         description: Invalid email format
+ *       429:
+ *         description: Too many requests for this IP or email
+ */
+masterclassRouter.post(
+  '/auth/request-code',
+  requestCodeIpLimiter,
+  requestCodeEmailLimiter,
+  async (req: Request, res: Response) => {
+    const parsed = IdentifySchema.safeParse(req.body);
+    if (!parsed.success) {
+      res.status(400).json({
+        success: false,
+        error: 'VALIDATION_ERROR',
+        details: parsed.error.flatten().fieldErrors,
+      });
+      return;
+    }
+
+    // Answered before the lookup and the email, so the response (and its timing) doesn't tell who is enrolled.
+    res.status(200).json({ success: true });
+    requestMasterclassLoginCode(parsed.data.email).catch((err: any) =>
+      console.error('[Masterclass] Error sending a sign-in code:', err?.message || err)
+    );
+  }
+);
+
+/**
+ * @openapi
+ * /masterclass/auth/verify-code:
+ *   post:
+ *     summary: Sign In with the Emailed Code
+ *     description: Checks the emailed sign-in code and returns the same body as /auth/identify, including the session token.
+ *     tags:
+ *       - Masterclass
+ *     requestBody:
+ *       required: true
+ *       content:
+ *         application/json:
+ *           schema:
+ *             type: object
+ *             required:
+ *               - email
+ *               - code
+ *             properties:
+ *               email:
+ *                 type: string
+ *                 format: email
+ *               code:
+ *                 type: string
+ *                 example: "123456"
+ *     responses:
+ *       200:
+ *         description: Signed in (same body as /auth/identify, with token)
+ *       401:
+ *         description: Wrong or expired code (code INVALID_CODE)
+ *       429:
+ *         description: Too many attempts for this IP or email
+ */
+masterclassRouter.post(
+  '/auth/verify-code',
+  verifyCodeIpLimiter,
+  verifyCodeEmailLimiter,
+  async (req: Request, res: Response) => {
+    try {
+      const parsed = VerifyCodeSchema.safeParse(req.body);
+      if (!parsed.success) {
+        res.status(400).json({
+          success: false,
+          error: 'VALIDATION_ERROR',
+          details: parsed.error.flatten().fieldErrors,
+        });
+        return;
+      }
+
+      if (!(await verifyMasterclassLoginCode(parsed.data.email, parsed.data.code))) {
+        res.status(401).json({
+          success: false,
+          code: 'INVALID_CODE',
+          error: 'INVALID_CODE',
+          message: 'This code is wrong or has expired. Please request a new code.',
+        });
+        return;
+      }
+
+      const result = await identifyUser(parsed.data.email, { verified: true });
+      res.status(200).json({
+        success: true,
+        ...result,
+      });
+    } catch (err: any) {
+      console.error('[Masterclass] Error verifying a sign-in code:', err?.message || err);
+      res.status(500).json({
+        success: false,
+        error: 'SERVER_ERROR',
+        message: 'Sign-in failed. Please try again.',
+      });
+    }
+  }
+);
 
 /**
  * @openapi
@@ -383,7 +681,10 @@ masterclassRouter.get('/auth/me', async (req: Request, res: Response) => {
       return;
     }
 
-    const result = await identifyUser(email);
+    // The session token is required once one was issued for this email (not the email alone).
+    if (!(await ensureParticipant(req, res, email))) return;
+
+    const result = await identifyUser(email, { verified: true });
     res.status(200).json({
       success: true,
       ...result,
@@ -484,17 +785,27 @@ masterclassRouter.post('/create-session', masterclassLimiter, async (req: Reques
       return;
     }
 
-    const sessionData = await createSessionAndEnrollment(parsed.data);
+    const sessionData = await createSessionAndEnrollment(parsed.data, bearerToken(req));
     res.status(200).json({
       success: true,
       ...sessionData,
     });
   } catch (err: any) {
+    if (err?.code === 'MAX_USES_REACHED') {
+      // N14: the referral code reached its maxUses (paid + checkouts still open).
+      res.status(409).json({ success: false, error: 'MAX_USES_REACHED', message: err.message });
+      return;
+    }
+    if (err?.code === 'SESSION_REQUIRED') {
+      // C1: an existing enrollment needs its participant's session token (sign in by code first).
+      res.status(err.statusCode || 401).json({ success: false, error: 'SESSION_REQUIRED', message: err.message });
+      return;
+    }
     console.error('[Masterclass] Error creating checkout session:', err);
     res.status(500).json({
       success: false,
       error: 'STRIPE_SESSION_ERROR',
-      message: err.message || 'Failed to create enrollment checkout session.',
+      message: 'Failed to create enrollment checkout session.',
     });
   }
 });
@@ -537,7 +848,7 @@ masterclassRouter.post('/create-session', masterclassLimiter, async (req: Reques
  *       200:
  *         description: Referral validation outcome
  */
-masterclassRouter.get('/validate-invite', async (req: Request, res: Response) => {
+masterclassRouter.get('/validate-invite', inviteCheckLimiter, async (req: Request, res: Response) => {
   try {
     const rawCode = (req.query.code || req.query.invite || req.query.inviteCode) as string | undefined;
     if (!rawCode || !rawCode.trim()) {
@@ -566,7 +877,7 @@ masterclassRouter.get('/validate-invite', async (req: Request, res: Response) =>
   }
 });
 
-masterclassRouter.post('/validate-invite', async (req: Request, res: Response) => {
+masterclassRouter.post('/validate-invite', inviteCheckLimiter, async (req: Request, res: Response) => {
   try {
     const rawCode = (req.body?.code || req.body?.invite || req.body?.inviteCode) as string | undefined;
     if (!rawCode || !rawCode.trim()) {
@@ -618,17 +929,10 @@ masterclassRouter.post('/validate-invite', async (req: Request, res: Response) =
  *       500:
  *         description: Stripe verification failed
  */
-masterclassRouter.get('/verify-payment', async (req: Request, res: Response) => {
+masterclassRouter.get('/verify-payment', paymentCheckLimiter, async (req: Request, res: Response) => {
   try {
-    const sessionId = req.query.session_id as string | undefined;
-    if (!sessionId) {
-      res.status(400).json({
-        success: false,
-        error: 'MISSING_SESSION_ID',
-        message: 'session_id query parameter is required.',
-      });
-      return;
-    }
+    const sessionId = checkoutSessionParam(req, res);
+    if (!sessionId) return;
 
     const result = await verifyPayment(sessionId);
     res.status(200).json({
@@ -640,7 +944,7 @@ masterclassRouter.get('/verify-payment', async (req: Request, res: Response) => 
     res.status(500).json({
       success: false,
       error: 'VERIFICATION_ERROR',
-      message: err.message || 'Unable to verify payment status.',
+      message: 'Unable to verify payment status.',
     });
   }
 });
@@ -663,17 +967,10 @@ masterclassRouter.get('/verify-payment', async (req: Request, res: Response) => 
  *       200:
  *         description: Payment status
  */
-masterclassRouter.get('/payment-status', async (req: Request, res: Response) => {
+masterclassRouter.get('/payment-status', paymentCheckLimiter, async (req: Request, res: Response) => {
   try {
-    const sessionId = req.query.session_id as string | undefined;
-    if (!sessionId) {
-      res.status(400).json({
-        success: false,
-        error: 'MISSING_SESSION_ID',
-        message: 'session_id query parameter is required.',
-      });
-      return;
-    }
+    const sessionId = checkoutSessionParam(req, res);
+    if (!sessionId) return;
 
     const result = await verifyPayment(sessionId);
     res.status(200).json({
@@ -685,7 +982,7 @@ masterclassRouter.get('/payment-status', async (req: Request, res: Response) => 
     res.status(500).json({
       success: false,
       error: 'VERIFICATION_ERROR',
-      message: err.message || 'Unable to check payment status.',
+      message: 'Unable to check payment status.',
     });
   }
 });
@@ -713,7 +1010,7 @@ masterclassRouter.get('/payment-status', async (req: Request, res: Response) => 
  *       200:
  *         description: Invoice email dispatched successfully
  */
-masterclassRouter.post('/send-invoice-email', async (req: Request, res: Response) => {
+masterclassRouter.post('/send-invoice-email', ...requireMasterclassAdmin, async (req: Request, res: Response) => {
   try {
     const target = req.body.email || req.body.sessionId;
     if (!target) {
@@ -855,6 +1152,8 @@ masterclassRouter.post('/save-draft', async (req: Request, res: Response) => {
       return;
     }
 
+    if (!(await ensureParticipant(req, res, parsed.data.email))) return;
+
     const result = await saveDraft(parsed.data);
     res.status(200).json(result);
   } catch (err: any) {
@@ -899,6 +1198,8 @@ masterclassRouter.get('/draft', async (req: Request, res: Response) => {
       });
       return;
     }
+
+    if (!(await ensureParticipant(req, res, email))) return;
 
     const result = await getDraft(email);
     res.status(200).json({
@@ -998,6 +1299,9 @@ masterclassRouter.post('/submit-workbook', masterclassLimiter, async (req: Reque
       return;
     }
 
+    // N2: only a paid participant, with their session, can file a workbook.
+    if (!(await ensureParticipant(req, res, parsed.data.participantDetails.email, { requirePaid: true }))) return;
+
     const result = await submitWorkbook(parsed.data);
     res.status(200).json(result);
   } catch (err: any) {
@@ -1040,10 +1344,13 @@ masterclassRouter.get('/submission/:submissionId', async (req: Request, res: Res
       res.status(404).json({
         success: false,
         error: 'NOT_FOUND',
-        message: `Submission ${submissionId} was not found.`,
+        message: 'Submission was not found.',
       });
       return;
     }
+
+    // X3: a workbook goes only to its participant (their session token), not to anyone with the reference.
+    if (!(await ensureParticipant(req, res, (submission as any).email || ''))) return;
 
     res.status(200).json({
       success: true,
@@ -1153,6 +1460,9 @@ masterclassRouter.post('/book-slot', masterclassLimiter, async (req: Request, re
       return;
     }
 
+    // N2/X2: only a paid participant, with their session, can book (and see their own booking).
+    if (!(await ensureParticipant(req, res, parsed.data.email, { requirePaid: true }))) return;
+
     const result = await bookReviewSlot(parsed.data);
     res.status(200).json(result);
   } catch (err: any) {
@@ -1180,6 +1490,16 @@ masterclassRouter.get('/availability/month', async (req: Request, res: Response)
     const year = parseInt(req.query.year as string) || new Date().getFullYear();
     const month = parseInt(req.query.month as string) || (new Date().getMonth() + 1);
     const timezone = req.query.timezone as string | undefined;
+    // Bounded (L6): every other year/month would be a new GHL call and a new cache entry.
+    const currentYear = new Date().getFullYear();
+    if (month < 1 || month > 12 || year < currentYear - 1 || year > currentYear + 1) {
+      res.status(400).json({
+        success: false,
+        error: 'VALIDATION_ERROR',
+        message: 'Year and month out of range.',
+      });
+      return;
+    }
 
     const availability = await getMasterclassMonthAvailability(year, month, timezone);
     res.status(200).json(availability);
@@ -1213,6 +1533,14 @@ masterclassRouter.post('/reschedule', masterclassLimiter, async (req: Request, r
       });
       return;
     }
+
+    // X2: the booking reference alone is not enough; the request must come from the booking's participant.
+    const bookingEmail = await getMasterclassBookingEmail(parsed.data.bookingRef);
+    if (!bookingEmail) {
+      res.status(404).json({ success: false, error: 'NOT_FOUND', message: 'Booking was not found.' });
+      return;
+    }
+    if (!(await ensureParticipant(req, res, bookingEmail, { requirePaid: true }))) return;
 
     const result = await rescheduleReviewSlot(parsed.data);
     res.status(200).json(result);
@@ -1321,8 +1649,8 @@ masterclassRouter.post('/webhook', handleStripeWebhook);
 masterclassRouter.get('/config', async (req: Request, res: Response) => {
   try {
     const email = (req.query.email as string) || '';
-    const ref = (req.query.ref as string) || (req.query.submissionRef as string) || '';
-    const config = await getMasterclassAppConfig(email, ref);
+    // A reference no longer resolves to a participant here (it would hand out their data and token).
+    const config = await getMasterclassAppConfig(email, '', bearerToken(req));
     res.status(200).json(config);
   } catch (err: any) {
     console.error('[Masterclass] Error fetching app config:', err);
@@ -1337,8 +1665,7 @@ masterclassRouter.get('/config', async (req: Request, res: Response) => {
 masterclassRouter.post('/config', async (req: Request, res: Response) => {
   try {
     const email = (req.body?.email as string) || (req.query?.email as string) || '';
-    const ref = (req.body?.ref as string) || (req.body?.submissionRef as string) || (req.query?.ref as string) || (req.query?.submissionRef as string) || '';
-    const config = await getMasterclassAppConfig(email, ref);
+    const config = await getMasterclassAppConfig(email, '', bearerToken(req));
     res.status(200).json(config);
   } catch (err: any) {
     console.error('[Masterclass] Error in POST config:', err);
@@ -1373,7 +1700,7 @@ masterclassRouter.post('/config', async (req: Request, res: Response) => {
  *       200:
  *         description: Questions configuration updated in database
  */
-masterclassRouter.put('/config/questions', async (req: Request, res: Response) => {
+masterclassRouter.put('/config/questions', ...requireMasterclassAdmin, async (req: Request, res: Response) => {
   try {
     const updated = await updateMasterclassQuestionsConfig(req.body);
     res.status(200).json({
@@ -1391,7 +1718,7 @@ masterclassRouter.put('/config/questions', async (req: Request, res: Response) =
   }
 });
 
-masterclassRouter.put('/config', async (req: Request, res: Response) => {
+masterclassRouter.put('/config', ...requireMasterclassAdmin, async (req: Request, res: Response) => {
   try {
     const updated = await updateMasterclassQuestionsConfig(req.body);
     res.status(200).json({
@@ -1429,7 +1756,21 @@ masterclassRouter.put('/config', async (req: Request, res: Response) => {
  */
 masterclassRouter.get('/videos', async (req: Request, res: Response) => {
   try {
-    const expiresIn = req.query.expiresIn ? Number(req.query.expiresIn) : 315360000;
+    // Only a paid participant's session gets the video links, valid for at most 6 hours.
+    const enrollment = await findEnrollmentBySessionToken(bearerToken(req));
+    if (!hasEnrollmentAccess(enrollment)) {
+      res.status(401).json({
+        success: false,
+        error: 'SESSION_REQUIRED',
+        message: 'Please sign in with your email address to watch the masterclass.',
+      });
+      return;
+    }
+    const requested = Number(req.query.expiresIn);
+    const expiresIn =
+      Number.isFinite(requested) && requested > 0
+        ? Math.min(Math.floor(requested), MASTERCLASS_VIDEO_URL_TTL_SECONDS)
+        : MASTERCLASS_VIDEO_URL_TTL_SECONDS;
     const videos = await getMasterclassVideosList(expiresIn);
     res.status(200).json({
       success: true,
@@ -1494,11 +1835,13 @@ const handleWorksheetPdfDownload = async (req: Request, res: Response) => {
     }
 
     const pdfData = await getMasterclassWorksheetPdfBuffer(rawRef);
-    if (!pdfData) {
+    const pdfOwner =
+      pdfData?.dossier?.submission?.email || pdfData?.dossier?.enrollment?.email || pdfData?.dossier?.booking?.email;
+    if (!pdfData || !participantOwns(req, pdfOwner)) {
       return res.status(404).json({
         success: false,
         error: 'NOT_FOUND',
-        message: `WorkSheet submission '${rawRef}' was not found.`,
+        message: 'WorkSheet submission was not found.',
       });
     }
 
@@ -1543,21 +1886,31 @@ const handleWorksheetReview = async (req: Request, res: Response) => {
       return handleWorksheetPdfDownload(req, res);
     }
 
-    const dossier = await getWorksheetReviewDossier(rawRef);
+    const isParticipant = Boolean((req as any).masterclassParticipant);
+    // A participant session reaches one named worksheet only: never "the latest" or the directory.
+    const loadedDossier = isParticipant && !rawRef ? null : await getWorksheetReviewDossier(rawRef);
+    const dossierOwner =
+      loadedDossier?.submission?.email || loadedDossier?.enrollment?.email || loadedDossier?.booking?.email;
+    const dossier =
+      loadedDossier && participantOwns(req, dossierOwner)
+        ? isParticipant
+          ? { ...loadedDossier, recentSubmissions: [] }
+          : loadedDossier
+        : null;
 
-    if (!dossier.found && !dossier.submission && !dossier.booking && !dossier.enrollment) {
+    if (!dossier || (!dossier.found && !dossier.submission && !dossier.booking && !dossier.enrollment)) {
       if (req.query.format === 'html') {
         return res.status(404).send(`
           <div style="font-family:sans-serif;padding:40px;text-align:center;">
             <h2>WorkSheet Not Found</h2>
-            <p>No worksheet responses or progress found for reference: ${rawRef || 'None'}</p>
+            <p>No worksheet responses or progress found for reference: ${escapeHtml(rawRef || 'None')}</p>
           </div>
         `);
       }
       return res.status(404).json({
         success: false,
         error: 'NOT_FOUND',
-        message: `Worksheet responses and progress were not found for '${rawRef}'.`,
+        message: 'Worksheet responses and progress were not found.',
       });
     }
 
@@ -1664,7 +2017,7 @@ const handleWorksheetReview = async (req: Request, res: Response) => {
     return res.status(500).send(`
       <div style="font-family:sans-serif;padding:40px;text-align:center;">
         <h2>Error Loading Review Dossier</h2>
-        <p>${err.message || 'An unexpected error occurred.'}</p>
+        <p>${escapeHtml(err.message || 'An unexpected error occurred.')}</p>
         <p><a href="/masterclass/review">Return to Dossier Directory</a></p>
       </div>
     `);
@@ -1832,16 +2185,24 @@ const handleWorksheetReview = async (req: Request, res: Response) => {
  *       404:
  *         description: WorkSheet not found
  */
-masterclassRouter.get('/internal-review', handleWorksheetReview);
-masterclassRouter.get('/internal-review/:worksheetId', handleWorksheetReview);
-masterclassRouter.get('/internal-review/:worksheetId/pdf', handleWorksheetPdfDownload);
+// B100: admin auth (or the participant's own session) on every review and PDF route. PDF links and the HTML review
+// are opened in a browser from staff emails, so those ask the browser for the admin login (Basic).
+const reviewJsonAccess = requireReviewAccess((req) => req.query.format === 'html' || req.query.format === 'pdf');
+const reviewPageAccess = requireReviewAccess(
+  (req) => req.query.format !== 'json' && !req.headers.accept?.includes('application/json')
+);
+const pdfAccess = requireReviewAccess(() => true);
 
-masterclassRouter.get('/worksheet/:worksheetId/pdf', handleWorksheetPdfDownload);
-masterclassRouter.get('/submission/:submissionId/pdf', handleWorksheetPdfDownload);
+masterclassRouter.get('/internal-review', reviewJsonAccess, handleWorksheetReview);
+masterclassRouter.get('/internal-review/:worksheetId', reviewJsonAccess, handleWorksheetReview);
+masterclassRouter.get('/internal-review/:worksheetId/pdf', pdfAccess, handleWorksheetPdfDownload);
 
-masterclassRouter.get('/review', handleWorksheetReview);
-masterclassRouter.get('/review/:ref', handleWorksheetReview);
-masterclassRouter.get('/review/:ref/pdf', handleWorksheetPdfDownload);
+masterclassRouter.get('/worksheet/:worksheetId/pdf', pdfAccess, handleWorksheetPdfDownload);
+masterclassRouter.get('/submission/:submissionId/pdf', pdfAccess, handleWorksheetPdfDownload);
+
+masterclassRouter.get('/review', reviewPageAccess, handleWorksheetReview);
+masterclassRouter.get('/review/:ref', reviewPageAccess, handleWorksheetReview);
+masterclassRouter.get('/review/:ref/pdf', pdfAccess, handleWorksheetPdfDownload);
 
 
 

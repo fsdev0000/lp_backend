@@ -1,11 +1,50 @@
 import fs from 'fs';
 import path from 'path';
+import { createHash } from 'crypto';
 import Stripe from 'stripe';
-import { PrismaClient } from '@prisma/client';
-import { getStripeClient, recordEventProcessed } from './stripeWebhookService';
+import { prisma } from '../utils/prisma';
+import { getStripeClient, recordEventProcessed, maskIdentifier } from './stripeWebhookService';
 import { upsertContact, sendEmail } from './ghl';
 
-const prisma = new PrismaClient();
+/** N6: one paid session downloads the PDF at most this often per day (not in a loop). */
+const BOOK_DOWNLOADS_PER_DAY = 10;
+const DAY_MS = 24 * 60 * 60 * 1000;
+const BOOK_DOWNLOAD_MEMORY_MAX = 5000;
+const bookDownloadCounts = new Map<string, { windowStart: number; count: number }>();
+
+/**
+ * Counts one PDF download of this Checkout Session: false once it had BOOK_DOWNLOADS_PER_DAY downloads in 24 hours.
+ * Kept in memory and in SystemConfig `book_download:<sha256(session id)>`, so a restart doesn't reset it.
+ */
+export async function takeBookDownloadSlot(sessionId: string): Promise<boolean> {
+  const key = `book_download:${createHash('sha256').update(sessionId).digest('hex')}`;
+  const now = Date.now();
+  let entry = bookDownloadCounts.get(key);
+  if (!entry) {
+    try {
+      const row = await prisma.systemConfig.findUnique({ where: { key } });
+      const stored = row ? JSON.parse(row.value) : null;
+      if (stored && typeof stored.windowStart === 'number' && typeof stored.count === 'number') entry = stored;
+    } catch (err: any) {
+      console.warn('[Book Download] Could not read the download count:', err?.message || err);
+    }
+  }
+  if (!entry || now - entry.windowStart >= DAY_MS) entry = { windowStart: now, count: 0 };
+  if (entry.count >= BOOK_DOWNLOADS_PER_DAY) return false;
+
+  const next = { windowStart: entry.windowStart, count: entry.count + 1 };
+  bookDownloadCounts.delete(key);
+  if (bookDownloadCounts.size >= BOOK_DOWNLOAD_MEMORY_MAX) {
+    const oldest = bookDownloadCounts.keys().next().value;
+    if (oldest !== undefined) bookDownloadCounts.delete(oldest);
+  }
+  bookDownloadCounts.set(key, next);
+  const value = JSON.stringify(next);
+  await prisma.systemConfig
+    .upsert({ where: { key }, update: { value }, create: { key, value } })
+    .catch((err: any) => console.warn('[Book Download] Could not store the download count:', err?.message || err));
+  return true;
+}
 
 export interface BookInvoiceEmailData {
   customerEmail: string;
@@ -79,6 +118,17 @@ function formatDubaiDate(date?: Date | string | null, version: 'en' | 'nl' = 'en
  * Resolves the Frontend URL dynamically from environment variables.
  * Checks FRONTEND_URL or falls back to 'https://leadersperformance.ae'.
  */
+/**
+ * N13: a purchase amount in the currency Stripe charged ("US $9.99", "€9.99"), not always "US $".
+ */
+export function formatPurchaseAmount(cents: number, currency?: string | null): string {
+  const code = (currency || 'usd').toLowerCase();
+  const value = (cents / 100).toFixed(2);
+  if (code === 'usd') return `US $${value}`;
+  if (code === 'eur') return `€${value}`;
+  return `${value} ${code.toUpperCase()}`;
+}
+
 export function getFrontendUrl(): string {
   const url = process.env.FRONTEND_URL || 'https://leadersperformance.ae';
   return url.replace(/\/$/, '');
@@ -130,14 +180,9 @@ export function getBackendUrl(sessionId?: string): string {
 }
 
 /**
- * Resolves direct PDF invoice download URL from Stripe invoice data.
+ * The Stripe invoice PDF (or hosted invoice) URL, or null when Stripe gave none.
  */
-function resolveInvoiceDownloadUrl(
-  invoicePdf?: string | null,
-  hostedInvoiceUrl?: string | null,
-  sessionId?: string,
-  version: 'en' | 'nl' = 'en'
-): string {
+function resolveStripeInvoiceUrl(invoicePdf?: string | null, hostedInvoiceUrl?: string | null): string | null {
   if (invoicePdf && invoicePdf.startsWith('http')) {
     return invoicePdf;
   }
@@ -149,6 +194,22 @@ function resolveInvoiceDownloadUrl(
       return `${hostedInvoiceUrl.replace(/\/$/, '')}/pdf`;
     }
     return hostedInvoiceUrl;
+  }
+  return null;
+}
+
+/**
+ * Resolves direct PDF invoice download URL from Stripe invoice data (the customer's success page without one).
+ */
+function resolveInvoiceDownloadUrl(
+  invoicePdf?: string | null,
+  hostedInvoiceUrl?: string | null,
+  sessionId?: string,
+  version: 'en' | 'nl' = 'en'
+): string {
+  const stripeInvoiceUrl = resolveStripeInvoiceUrl(invoicePdf, hostedInvoiceUrl);
+  if (stripeInvoiceUrl) {
+    return stripeInvoiceUrl;
   }
   const frontendUrl = getFrontendUrl();
   return `${frontendUrl}/payment-success?session_id=${encodeURIComponent(
@@ -165,14 +226,6 @@ export function resolveCustomerDownloadUrl(sessionId: string, version: 'en' | 'n
   return `${frontendUrl}/payment-success?session_id=${encodeURIComponent(
     sessionId
   )}&version=${version}&book=reset-by-discipline`;
-}
-
-/**
- * Resolves direct PDF book download URL from backend API for staff.
- */
-export function resolveStaffBookDownloadUrl(sessionId: string): string {
-  const backendUrl = getBackendUrl(sessionId);
-  return `${backendUrl}/api/download?session_id=${encodeURIComponent(sessionId)}`;
 }
 
 /**
@@ -230,6 +283,7 @@ export function buildBookInvoiceEmailHtml(data: BookInvoiceEmailData): string {
       .replace(/{{full_name}}/g, fullName)
       .replace(/{{email}}/g, email)
       .replace(/{{paid_at}}/g, escapeHtml(paidAtFormatted))
+      .replace(/US \$\{\{amount_paid_formatted\}\}/g, () => formatPurchaseAmount(amountPaidCents, data.currency))
       .replace(/{{amount_paid_formatted}}/g, amountPaidFormatted)
       .replace(/{{download_url}}/g, escapeHtml(downloadUrl))
       .replace(/{{book_url}}/g, escapeHtml(bookUrl))
@@ -241,14 +295,14 @@ export function buildBookInvoiceEmailHtml(data: BookInvoiceEmailData): string {
   return isDutch
     ? `<!DOCTYPE html><html><body><h1>Reset door Discipline — Factuur</h1><p>Factuurnummer: ${escapeHtml(
         invoiceNumber
-      )}</p><p>Bedrag: US $${amountPaidFormatted}</p><p><a href="${escapeHtml(
+      )}</p><p>Bedrag: ${formatPurchaseAmount(amountPaidCents, data.currency)}</p><p><a href="${escapeHtml(
         downloadUrl
       )}">Download Boek (PDF)</a></p><p><a href="${escapeHtml(
         invoiceDownloadUrl
       )}">Download Btw-factuur (PDF)</a></p></body></html>`
     : `<!DOCTYPE html><html><body><h1>Reset by Discipline — Invoice</h1><p>Invoice: ${escapeHtml(
         invoiceNumber
-      )}</p><p>Amount: US $${amountPaidFormatted}</p><p><a href="${escapeHtml(
+      )}</p><p>Amount: ${formatPurchaseAmount(amountPaidCents, data.currency)}</p><p><a href="${escapeHtml(
         downloadUrl
       )}">Download Book (PDF)</a></p><p><a href="${escapeHtml(
         invoiceDownloadUrl
@@ -271,60 +325,25 @@ export function buildBookStaffAlertHtml(data: BookInvoiceEmailData): string {
   const amountPaidCents = data.amountPaidCents ?? 1999;
   const amountPaidFormatted = (amountPaidCents / 100).toFixed(2);
   const currency = escapeHtml((data.currency || 'usd').toUpperCase());
-  const downloadUrl = resolveStaffBookDownloadUrl(data.stripeSessionId);
-  const invoiceDownloadUrl = resolveInvoiceDownloadUrl(
-    data.invoicePdf,
-    data.hostedInvoiceUrl,
-    data.stripeSessionId,
-    data.version
-  );
+  // N15: staff get the facts and Stripe's invoice, never a link with the buyer's Checkout session id (it is the
+  // buyer's PDF download link)
+  const invoiceDownloadUrl = resolveStripeInvoiceUrl(data.invoicePdf, data.hostedInvoiceUrl);
 
   let staffActionButtonsHtml = '';
-  if (isDutch) {
+  if (invoiceDownloadUrl) {
     staffActionButtonsHtml += `
       <td style="padding-right: 12px; padding-bottom: 10px;">
         <a href="${escapeHtml(invoiceDownloadUrl)}" target="_blank" style="display: inline-block; background-color: #021329; border: 1px solid #d0a35a; color: #d0a35a; text-decoration: none; font-family: 'Inter', Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 20px; padding: 12px 22px; text-align: center; border-radius: 2px;">
-          Download PDF Factuur&nbsp;&nbsp;&darr;
+          ${isDutch ? 'Download PDF Factuur' : 'Download PDF Invoice'}&nbsp;&nbsp;&darr;
         </a>
       </td>
     `;
-    if (data.hostedInvoiceUrl && data.hostedInvoiceUrl !== invoiceDownloadUrl) {
-      staffActionButtonsHtml += `
-        <td style="padding-right: 12px; padding-bottom: 10px;">
-          <a href="${escapeHtml(data.hostedInvoiceUrl)}" target="_blank" style="display: inline-block; background-color: #d0a35a; border: 1px solid #d0a35a; color: #010d20; text-decoration: none; font-family: 'Inter', Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 20px; padding: 12px 22px; text-align: center; border-radius: 2px;">
-            Bekijk Stripe Btw-factuur&nbsp;&nbsp;&rarr;
-          </a>
-        </td>
-      `;
-    }
+  }
+  if (data.hostedInvoiceUrl && data.hostedInvoiceUrl !== invoiceDownloadUrl) {
     staffActionButtonsHtml += `
       <td style="padding-right: 12px; padding-bottom: 10px;">
-        <a href="${escapeHtml(downloadUrl)}" target="_blank" style="display: inline-block; background-color: transparent; border: 1px solid #021329; color: #010d20; text-decoration: none; font-family: 'Inter', Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 20px; padding: 12px 22px; text-align: center; border-radius: 2px;">
-          Download Boek PDF&nbsp;&nbsp;&darr;
-        </a>
-      </td>
-    `;
-  } else {
-    staffActionButtonsHtml += `
-      <td style="padding-right: 12px; padding-bottom: 10px;">
-        <a href="${escapeHtml(invoiceDownloadUrl)}" target="_blank" style="display: inline-block; background-color: #021329; border: 1px solid #d0a35a; color: #d0a35a; text-decoration: none; font-family: 'Inter', Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 20px; padding: 12px 22px; text-align: center; border-radius: 2px;">
-          Download PDF Invoice&nbsp;&nbsp;&darr;
-        </a>
-      </td>
-    `;
-    if (data.hostedInvoiceUrl && data.hostedInvoiceUrl !== invoiceDownloadUrl) {
-      staffActionButtonsHtml += `
-        <td style="padding-right: 12px; padding-bottom: 10px;">
-          <a href="${escapeHtml(data.hostedInvoiceUrl)}" target="_blank" style="display: inline-block; background-color: #d0a35a; border: 1px solid #d0a35a; color: #010d20; text-decoration: none; font-family: 'Inter', Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 20px; padding: 12px 22px; text-align: center; border-radius: 2px;">
-            View Stripe Tax Invoice&nbsp;&nbsp;&rarr;
-          </a>
-        </td>
-      `;
-    }
-    staffActionButtonsHtml += `
-      <td style="padding-right: 12px; padding-bottom: 10px;">
-        <a href="${escapeHtml(downloadUrl)}" target="_blank" style="display: inline-block; background-color: transparent; border: 1px solid #021329; color: #010d20; text-decoration: none; font-family: 'Inter', Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 20px; padding: 12px 22px; text-align: center; border-radius: 2px;">
-          Download Book PDF&nbsp;&nbsp;&darr;
+        <a href="${escapeHtml(data.hostedInvoiceUrl)}" target="_blank" style="display: inline-block; background-color: #d0a35a; border: 1px solid #d0a35a; color: #010d20; text-decoration: none; font-family: 'Inter', Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 20px; padding: 12px 22px; text-align: center; border-radius: 2px;">
+          ${isDutch ? 'Bekijk Stripe Btw-factuur' : 'View Stripe Tax Invoice'}&nbsp;&nbsp;&rarr;
         </a>
       </td>
     `;
@@ -335,19 +354,19 @@ export function buildBookStaffAlertHtml(data: BookInvoiceEmailData): string {
       .replace(/{{full_name}}/g, fullName)
       .replace(/{{email}}/g, email)
       .replace(/{{paid_at}}/g, escapeHtml(paidAtFormatted))
+      .replace(/US \$\{\{amount_paid_formatted\}\}/g, () => formatPurchaseAmount(amountPaidCents, data.currency))
       .replace(/{{amount_paid_formatted}}/g, amountPaidFormatted)
       .replace(/{{currency}}/g, currency)
       .replace(/{{invoice_number}}/g, escapeHtml(invoiceNumber))
-      .replace(/{{stripe_session_id}}/g, escapeHtml(data.stripeSessionId))
       .replace(/{{stripe_payment_intent_id}}/g, escapeHtml(data.stripePaymentIntentId || 'N/A'))
-      .replace(/{{download_url}}/g, escapeHtml(downloadUrl))
-      .replace(/{{invoice_download_url}}/g, escapeHtml(invoiceDownloadUrl))
       .replace(/{{staff_action_buttons_html}}/g, staffActionButtonsHtml);
   }
 
-  return `<!DOCTYPE html><html><body><h1>[Staff Alert] New Book Purchase (${data.version.toUpperCase()})</h1><p>Customer: ${fullName} (${email})</p><p>Amount: US $${amountPaidFormatted} ${currency}</p><p>Invoice: ${escapeHtml(
+  return `<!DOCTYPE html><html><body><h1>[Staff Alert] New Book Purchase (${data.version.toUpperCase()})</h1><p>Customer: ${fullName} (${email})</p><p>Amount: ${formatPurchaseAmount(amountPaidCents, data.currency)} ${currency}</p><p>Invoice: ${escapeHtml(
     invoiceNumber
-  )}</p><p><a href="${escapeHtml(invoiceDownloadUrl)}">Download PDF Invoice</a></p></body></html>`;
+  )}</p><p>Paid: ${escapeHtml(paidAtFormatted)}</p>${
+    invoiceDownloadUrl ? `<p><a href="${escapeHtml(invoiceDownloadUrl)}">Download PDF Invoice</a></p>` : ''
+  }</body></html>`;
 }
 
 /**
@@ -409,8 +428,8 @@ export async function sendBookPurchaseEmails(
     if (staffContactId) {
       const editionLabel = isDutch ? 'Nederlandse Editie' : 'English Edition';
       const staffSubject = isDutch
-        ? `[Boek Aangeschaft] ${data.customerName || 'Klant'} (${data.customerEmail}) — US $${amountPaidFormatted} — Factuur ${invoiceNumber} (${editionLabel})`
-        : `[Book Purchased] ${data.customerName || 'Customer'} (${data.customerEmail}) — US $${amountPaidFormatted} — Invoice ${invoiceNumber} (${editionLabel})`;
+        ? `[Boek Aangeschaft] ${data.customerName || 'Klant'} (${data.customerEmail}) — ${formatPurchaseAmount(amountPaidCents, data.currency)} — Factuur ${invoiceNumber} (${editionLabel})`
+        : `[Book Purchased] ${data.customerName || 'Customer'} (${data.customerEmail}) — ${formatPurchaseAmount(amountPaidCents, data.currency)} — Invoice ${invoiceNumber} (${editionLabel})`;
       const staffHtml = buildBookStaffAlertHtml(data);
       await sendEmail(staffContactId, staffSubject, staffHtml);
       console.log(`[Book Invoice] Staff sale alert delivered to: info@leadersperformance.ae (${data.version.toUpperCase()})`);
@@ -557,7 +576,7 @@ export async function handleTextBookWebhookSession(
   const isPaid = session.payment_status === 'paid';
   const version = detectBookVersion(session);
 
-  console.log(`[Book Webhook] Processing event ${eventId} (${eventType}) for session ${sessionId} [Version: ${version.toUpperCase()}]`);
+  console.log(`[Book Webhook] Processing event ${eventId} (${eventType}) for session ${maskIdentifier(sessionId)} [Version: ${version.toUpperCase()}]`);
 
   if (eventType === 'checkout.session.completed' || eventType === 'checkout.session.async_payment_succeeded') {
     const customerEmail = session.customer_details?.email || session.customer_email || null;
@@ -572,7 +591,7 @@ export async function handleTextBookWebhookSession(
       // Idempotency check: prevent sending duplicate emails for the same payment session
       const alreadySent = await isBookInvoiceEmailSent(sessionId);
       if (alreadySent) {
-        console.log(`[Book Webhook] Idempotency: Invoice emails already sent for session ${sessionId}. Skipping duplicate.`);
+        console.log(`[Book Webhook] Idempotency: Invoice emails already sent for session ${maskIdentifier(sessionId)}. Skipping duplicate.`);
       } else {
         let invoiceNumber: string | null = null;
         let hostedInvoiceUrl: string | null = null;
