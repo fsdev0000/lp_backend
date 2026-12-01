@@ -10,6 +10,7 @@ import {
   CANONICAL_DUTCH_EXCERPTS,
   CANONICAL_DUTCH_META_DESCRIPTIONS,
 } from '../services/translation/translationService';
+import { shouldServeUnapprovedDutch } from '../api/controllers/articles.controller';
 
 describe('Article Translation Architecture & Formatting Tests', () => {
   it('calculateSourceHash should be deterministic and sensitive to field changes', () => {
@@ -283,5 +284,53 @@ Inline code \`x-api-key\` should remain untouched.
     expect(blocks[1]).toBe('When scale expands, informal habits fail.');
     expect(blocks[2]).toMatch(/^[ \t]*- /m);
     expect(blocks[3]).toMatch(/^>\s+/);
+  });
+
+  it('serves unapproved Dutch on staging (NODE_ENV=staging or staging host) while enforcing approved gate on production', () => {
+    const savedEnv = {
+      NODE_ENV: process.env.NODE_ENV,
+      APP_ENV: process.env.APP_ENV,
+      ENVIRONMENT: process.env.ENVIRONMENT,
+      FRONTEND_URL: process.env.FRONTEND_URL,
+      BACKEND_URL: process.env.BACKEND_URL,
+      API_URL: process.env.API_URL,
+      ALLOW_UNAPPROVED_DUTCH_ARTICLES: process.env.ALLOW_UNAPPROVED_DUTCH_ARTICLES,
+    };
+
+    try {
+      delete process.env.ALLOW_UNAPPROVED_DUTCH_ARTICLES;
+      delete process.env.APP_ENV;
+      delete process.env.ENVIRONMENT;
+      delete process.env.API_URL;
+
+      // 1. Production environment + production host -> strictly false (gate active)
+      process.env.NODE_ENV = 'production';
+      process.env.FRONTEND_URL = 'https://leadersperformance.ae';
+      process.env.BACKEND_URL = 'https://leadersperformance.ae';
+      expect(shouldServeUnapprovedDutch({ headers: { host: 'leadersperformance.ae' } })).toBe(false);
+
+      // 2. NODE_ENV=staging -> true (staging preview enabled)
+      process.env.NODE_ENV = 'staging';
+      expect(shouldServeUnapprovedDutch({ headers: { host: 'leadersperformance.ae' } })).toBe(true);
+
+      // 3. Production NODE_ENV with staging host -> true
+      process.env.NODE_ENV = 'production';
+      expect(shouldServeUnapprovedDutch({ headers: { host: 'staging.leadersperformance.ae' } })).toBe(true);
+
+      // 4. Explicit ALLOW_UNAPPROVED_DUTCH_ARTICLES=false overrides everything
+      process.env.NODE_ENV = 'staging';
+      process.env.ALLOW_UNAPPROVED_DUTCH_ARTICLES = 'false';
+      expect(shouldServeUnapprovedDutch({ headers: { host: 'staging.leadersperformance.ae' } })).toBe(false);
+
+      // 5. Explicit ALLOW_UNAPPROVED_DUTCH_ARTICLES=true overrides production
+      process.env.NODE_ENV = 'production';
+      process.env.ALLOW_UNAPPROVED_DUTCH_ARTICLES = 'true';
+      expect(shouldServeUnapprovedDutch({ headers: { host: 'leadersperformance.ae' } })).toBe(true);
+    } finally {
+      for (const [k, v] of Object.entries(savedEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 });

@@ -6,9 +6,11 @@ const prisma = new PrismaClient();
 export class ArticlesRepository {
   /**
    * Retrieves all published articles ordered by created_at descending.
-   * If locale is 'nl' and a completed Dutch translation exists, returns localized content.
+   * If locale is 'nl' and a Dutch translation exists:
+   * - Production (allowUnapproved=false): served ONLY when approved === true.
+   * - Staging preview (allowUnapproved=true): also serves pending_review translations.
    */
-  async findPublishedArticles(locale: string = 'en'): Promise<ArticleSummary[]> {
+  async findPublishedArticles(locale: string = 'en', allowUnapproved: boolean = false): Promise<ArticleSummary[]> {
     const isDutch = locale.toLowerCase().startsWith('nl');
 
     const rows = await prisma.$queryRawUnsafe<any[]>(`
@@ -37,8 +39,14 @@ export class ArticlesRepository {
     return rows.map((r) => {
       const translations = typeof r.translations === 'object' && r.translations !== null ? r.translations : {};
       const nl = translations.nl;
-      // Per Review Gate: Dutch is served publicly ONLY when explicitly approved by reviewer
-      const useDutch = isDutch && nl && nl.approved === true;
+      const hasReviewableDutch = Boolean(
+        nl &&
+          (nl.status === 'completed' || nl.status === 'pending_review') &&
+          Boolean(nl.title || nl.content)
+      );
+      // Production Review Gate: Dutch is served publicly ONLY when approved === true.
+      // Staging Preview (allowUnapproved=true): serves pending_review translations for review without changing shared DB.
+      const useDutch = isDutch && Boolean(nl) && (nl.approved === true || (allowUnapproved && hasReviewableDutch));
 
       return {
         id: r.id,
@@ -63,9 +71,16 @@ export class ArticlesRepository {
   /**
    * Retrieves a single article by slug.
    * If onlyPublished is true, unpublished articles will not be returned.
-   * If locale is 'nl' and a completed Dutch translation exists, returns localized content.
+   * If locale is 'nl' and a Dutch translation exists:
+   * - Production (allowUnapproved=false): served ONLY when approved === true.
+   * - Staging preview (allowUnapproved=true): also serves pending_review translations.
    */
-  async findArticleBySlug(slug: string, onlyPublished = true, locale: string = 'en'): Promise<Article | null> {
+  async findArticleBySlug(
+    slug: string,
+    onlyPublished = true,
+    locale: string = 'en',
+    allowUnapproved: boolean = false
+  ): Promise<Article | null> {
     const condition = onlyPublished ? 'AND published = true' : '';
     const isDutch = locale.toLowerCase().startsWith('nl');
 
@@ -103,8 +118,14 @@ export class ArticlesRepository {
     const r = rows[0];
     const translations = typeof r.translations === 'object' && r.translations !== null ? r.translations : {};
     const nl = translations.nl;
-    // Per Review Gate: Dutch is served publicly ONLY when explicitly approved by reviewer
-    const useDutch = isDutch && nl && nl.approved === true;
+    const hasReviewableDutch = Boolean(
+      nl &&
+        (nl.status === 'completed' || nl.status === 'pending_review') &&
+        Boolean(nl.title || nl.content)
+    );
+    // Production Review Gate: Dutch is served publicly ONLY when approved === true.
+    // Staging Preview (allowUnapproved=true): serves pending_review translations for review without changing shared DB.
+    const useDutch = isDutch && Boolean(nl) && (nl.approved === true || (allowUnapproved && hasReviewableDutch));
 
     return {
       id: r.id,

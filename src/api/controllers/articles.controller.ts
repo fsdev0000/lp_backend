@@ -21,6 +21,59 @@ function resolveLocale(req: Request): string {
   return 'en';
 }
 
+/**
+ * Determines whether unapproved (pending_review) Dutch article translations may be served.
+ * - Production: strictly returns false (requires approved === true in DB).
+ * - Staging / local preview: returns true so reviewers can inspect Dutch articles on staging
+ *   without flipping approved: true in the shared database.
+ * - Explicit override via ALLOW_UNAPPROVED_DUTCH_ARTICLES ('true' | 'false') always wins.
+ */
+export function shouldServeUnapprovedDutch(req?: Pick<Request, 'headers'>): boolean {
+  const explicit = (process.env.ALLOW_UNAPPROVED_DUTCH_ARTICLES || '').trim().toLowerCase();
+  if (explicit === 'false') return false;
+  if (explicit === 'true') return true;
+
+  const nodeEnv = (process.env.NODE_ENV || '').trim().toLowerCase();
+  const appEnv = (process.env.APP_ENV || process.env.ENVIRONMENT || '').trim().toLowerCase();
+  if (
+    nodeEnv === 'staging' ||
+    appEnv === 'staging' ||
+    appEnv === 'development' ||
+    appEnv === 'local'
+  ) {
+    return true;
+  }
+
+  // In explicit production mode without staging URLs/host, strictly require approved === true
+  const configuredUrls = [
+    process.env.FRONTEND_URL || '',
+    process.env.BACKEND_URL || '',
+    process.env.API_URL || '',
+  ]
+    .join(' ')
+    .toLowerCase();
+
+  if (configuredUrls.includes('staging.')) {
+    return true;
+  }
+
+  const rawHost = String(req?.headers?.['x-forwarded-host'] || req?.headers?.host || '')
+    .split(',')[0]
+    .trim()
+    .toLowerCase();
+  const hostname = rawHost.split(':')[0];
+
+  if (
+    hostname.startsWith('staging.') ||
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1'
+  ) {
+    return true;
+  }
+
+  return false;
+}
+
 export class ArticlesController {
   constructor(private service: ArticlesService = articlesService) {}
 
@@ -47,9 +100,13 @@ export class ArticlesController {
   listArticles = async (req: Request, res: Response) => {
     try {
       const locale = resolveLocale(req);
-      console.log(`[articles] GET /articles locale=${locale} IP=${req.ip}`);
-      const articles = await this.service.listPublishedArticles(locale);
-      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+      const allowUnapproved = shouldServeUnapprovedDutch(req);
+      console.log(`[articles] GET /articles locale=${locale} stagingPreview=${allowUnapproved} IP=${req.ip}`);
+      const articles = await this.service.listPublishedArticles(locale, allowUnapproved);
+      res.setHeader(
+        'Cache-Control',
+        allowUnapproved ? 'no-store' : 'public, max-age=60, stale-while-revalidate=300'
+      );
       res.setHeader('Vary', 'Origin');
       return res.status(200).json({ articles, locale });
     } catch (error) {
@@ -71,14 +128,18 @@ export class ArticlesController {
       }
 
       const locale = resolveLocale(req);
-      console.log(`[articles] GET /articles/${slug} locale=${locale}`);
-      const article = await this.service.getPublishedArticleBySlug(slug, locale);
+      const allowUnapproved = shouldServeUnapprovedDutch(req);
+      console.log(`[articles] GET /articles/${slug} locale=${locale} stagingPreview=${allowUnapproved}`);
+      const article = await this.service.getPublishedArticleBySlug(slug, locale, allowUnapproved);
 
       if (!article) {
         return res.status(404).json({ error: 'Article not found' });
       }
 
-      res.setHeader('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
+      res.setHeader(
+        'Cache-Control',
+        allowUnapproved ? 'no-store' : 'public, max-age=60, stale-while-revalidate=300'
+      );
       res.setHeader('Vary', 'Origin');
       return res.status(200).json({ article, locale: article.locale || locale });
     } catch (error) {

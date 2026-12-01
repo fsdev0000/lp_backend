@@ -17,8 +17,11 @@ export class ArticlesService {
   public clearCache(slug?: string): void {
     this.cachedArticlesList.clear();
     if (slug) {
-      this.cachedArticlesBySlug.delete(`en:${slug.toLowerCase()}`);
-      this.cachedArticlesBySlug.delete(`nl:${slug.toLowerCase()}`);
+      const lower = slug.toLowerCase();
+      this.cachedArticlesBySlug.delete(`en:prod:${lower}`);
+      this.cachedArticlesBySlug.delete(`en:staging:${lower}`);
+      this.cachedArticlesBySlug.delete(`nl:prod:${lower}`);
+      this.cachedArticlesBySlug.delete(`nl:staging:${lower}`);
     } else {
       this.cachedArticlesBySlug.clear();
     }
@@ -41,18 +44,20 @@ export class ArticlesService {
   /**
    * Lists all published articles for the website.
    * If locale is 'nl', returns Dutch translations where available.
-   * Cached in memory for high-speed delivery.
+   * Cached in memory separately for production (approved-only) vs staging preview.
    */
-  async listPublishedArticles(locale: string = 'en'): Promise<ArticleSummary[]> {
+  async listPublishedArticles(locale: string = 'en', allowUnapproved: boolean = false): Promise<ArticleSummary[]> {
     const locKey = locale.toLowerCase().startsWith('nl') ? 'nl' : 'en';
+    const modeKey = allowUnapproved ? 'staging' : 'prod';
+    const cacheKey = `${locKey}:${modeKey}`;
     const now = Date.now();
-    const cached = this.cachedArticlesList.get(locKey);
+    const cached = this.cachedArticlesList.get(cacheKey);
 
     if (cached && now - cached.timestamp < this.CACHE_TTL_MS) {
       return cached.data;
     }
 
-    const articles = await this.repo.findPublishedArticles(locKey);
+    const articles = await this.repo.findPublishedArticles(locKey, allowUnapproved);
     const normalized = articles.map((article: any) => {
       if (article.content) {
         return {
@@ -63,7 +68,7 @@ export class ArticlesService {
       return article;
     });
 
-    this.cachedArticlesList.set(locKey, {
+    this.cachedArticlesList.set(cacheKey, {
       data: normalized,
       timestamp: now,
     });
@@ -74,11 +79,16 @@ export class ArticlesService {
   /**
    * Returns a single published article by slug.
    * If locale is 'nl', returns Dutch translations where available.
-   * Cached in memory for high-speed delivery.
+   * Cached in memory separately for production (approved-only) vs staging preview.
    */
-  async getPublishedArticleBySlug(slug: string, locale: string = 'en'): Promise<Article | null> {
+  async getPublishedArticleBySlug(
+    slug: string,
+    locale: string = 'en',
+    allowUnapproved: boolean = false
+  ): Promise<Article | null> {
     const locKey = locale.toLowerCase().startsWith('nl') ? 'nl' : 'en';
-    const cacheKey = `${locKey}:${slug.toLowerCase()}`;
+    const modeKey = allowUnapproved ? 'staging' : 'prod';
+    const cacheKey = `${locKey}:${modeKey}:${slug.toLowerCase()}`;
     const now = Date.now();
     const cached = this.cachedArticlesBySlug.get(cacheKey);
 
@@ -86,7 +96,7 @@ export class ArticlesService {
       return cached.data;
     }
 
-    const article = await this.repo.findArticleBySlug(slug, true, locKey);
+    const article = await this.repo.findArticleBySlug(slug, true, locKey, allowUnapproved);
     if (!article) return null;
 
     const normalized = {
