@@ -1,9 +1,13 @@
-import { describe, it, expect, beforeEach, jest } from '@jest/globals';
+import { describe, it, expect, afterAll, jest } from '@jest/globals';
+import { PrismaClient } from '@prisma/client';
 import request from 'supertest';
 import express from 'express';
 import fs from 'fs';
 import path from 'path';
 import { newsletterRouter, validateNewsletterEmail } from '../api/routes/newsletter';
+
+const prisma = new PrismaClient();
+const createdTestEmails: string[] = [];
 
 const app = express();
 app.use(express.json());
@@ -11,6 +15,20 @@ app.use('/api/newsletter', newsletterRouter);
 
 describe('Newsletter Subscription API', () => {
   jest.setTimeout(15000);
+
+  afterAll(async () => {
+    try {
+      if (createdTestEmails.length > 0) {
+        await prisma.newsletterSubscriber.deleteMany({
+          where: { email: { in: createdTestEmails } },
+        });
+      }
+    } catch {
+      // Ignore cleanup failures in offline test runs
+    } finally {
+      await prisma.$disconnect();
+    }
+  });
 
   describe('Email Validator Helper', () => {
     it('should reject null or undefined email', () => {
@@ -58,6 +76,7 @@ describe('Newsletter Subscription API', () => {
 
     it('should process a valid email subscription successfully', async () => {
       const testEmail = `test.founder.${Date.now()}@leadersperformance.ae`;
+      createdTestEmails.push(testEmail);
       const res = await request(app)
         .post('/api/newsletter/subscribe')
         .set('x-test-rate-limit', 'bypass')
@@ -102,6 +121,7 @@ describe('Newsletter Subscription API', () => {
 
     it('should handle duplicate subscription gracefully without erroring out', async () => {
       const duplicateEmail = `duplicate.${Date.now()}@leadersperformance.ae`;
+      createdTestEmails.push(duplicateEmail);
 
       // Initial subscription
       const res1 = await request(app)
@@ -126,6 +146,7 @@ describe('Newsletter Subscription API', () => {
   describe('Unsubscribe API', () => {
     it('should process unsubscribe request successfully', async () => {
       const unsubEmail = `unsub.${Date.now()}@leadersperformance.ae`;
+      createdTestEmails.push(unsubEmail);
 
       // First subscribe
       await request(app)
