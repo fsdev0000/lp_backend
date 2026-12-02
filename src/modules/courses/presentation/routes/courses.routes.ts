@@ -53,6 +53,13 @@ export function createCoursesRouters(deps: {
   coursesRouter.get('/reset-by-discipline/progress', requireCourseSession, deps.learningController.getResetProgress);
   coursesRouter.put('/reset-by-discipline/progress', requireCourseSession, deps.learningController.recordResetProgress);
   coursesRouter.put('/reset-by-discipline/worksheets/:stage', requireCourseSession, deps.learningController.saveResetWorksheet);
+  coursesRouter.put('/reset-by-discipline/plan/draft', requireCourseSession, deps.learningController.saveResetPlanDraft);
+  coursesRouter.post('/reset-by-discipline/plan', requireCourseSession, deps.learningController.generateResetPlan);
+  coursesRouter.get('/reset-by-discipline/plan', requireCourseSession, deps.learningController.getResetPlan);
+  coursesRouter.get('/reset-by-discipline/plan/pdf', requireCourseSession, deps.learningController.getResetPlanPdf);
+  coursesRouter.put('/reset-by-discipline/review/draft', requireCourseSession, deps.learningController.saveResetReviewDraft);
+  coursesRouter.get('/reset-by-discipline/review/slots', requireCourseSession, deps.learningController.getResetReviewSlots);
+  coursesRouter.post('/reset-by-discipline/review', requireCourseSession, deps.learningController.submitResetReview);
 
   // 3. Course Slug & Per-Course Operations
   coursesRouter.get('/:slug', deps.catalogController.getBySlug);

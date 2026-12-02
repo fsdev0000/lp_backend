@@ -563,6 +563,125 @@ export const coursesSwaggerPaths: Record<string, any> = {
     },
   },
 
+  '/courses/reset-by-discipline/plan/draft': {
+    put: {
+      tags: [TAG_LEARNING],
+      summary: 'Autosave Reset by Discipline 30-Day Plan draft answers (q1-q10)',
+      security: customerSecurity,
+      requestBody: jsonBody({
+        type: 'object',
+        properties: {
+          answers: { type: 'object' },
+          locale: { type: 'string', enum: ['en', 'nl'] },
+        },
+      }),
+      responses: {
+        200: { description: '30-Day Plan draft saved' },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+      },
+    },
+  },
+
+  '/courses/reset-by-discipline/plan': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'Get generated Reset by Discipline 30-Day Plan and saved answers',
+      security: customerSecurity,
+      responses: {
+        200: { description: 'Generated plan and answers' },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+      },
+    },
+    post: {
+      tags: [TAG_LEARNING],
+      summary: 'Generate rule-based 30-Day Plan, audit consent, email PDF in EN/NL & schedule Day 30 reminder',
+      description:
+        'Requires consent=true (logged to ConsentAuditLog) and q1-q10 (q6-q8 may be notApplicable). Replaces plan and moves single pending Day 30 reminder in ScheduledEmail.',
+      security: customerSecurity,
+      requestBody: jsonBody({
+        type: 'object',
+        required: ['consent', 'answers'],
+        properties: {
+          consent: { type: 'boolean', example: true },
+          consentTextVersion: { type: 'string', example: 'reset-30-day-plan-not-reviewed-by-lionel-v1' },
+          locale: { type: 'string', enum: ['en', 'nl'], default: 'en' },
+          answers: { type: 'object' },
+        },
+      }),
+      responses: {
+        200: { description: 'Rule-based 30-Day Plan generated, emailed, and Day 30 reminder queued' },
+        400: errResp('Consent and all q1-q10 answers are required.', 'MISSING_REQUIRED_FIELDS'),
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+      },
+    },
+  },
+
+  '/courses/reset-by-discipline/plan/pdf': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'Download Reset by Discipline 30-Day Plan as PDF',
+      security: customerSecurity,
+      responses: {
+        200: { description: 'application/pdf binary download' },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+        404: errResp('No generated 30-Day Plan found.', 'NOT_FOUND'),
+      },
+    },
+  },
+
+  '/courses/reset-by-discipline/review/draft': {
+    put: {
+      tags: [TAG_LEARNING],
+      summary: 'Autosave Day 30 review draft (read-only once submitted)',
+      security: customerSecurity,
+      requestBody: jsonBody({ type: 'object' }),
+      responses: {
+        200: { description: 'Day 30 review draft saved' },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+        409: errResp('Submitted review is read-only.', 'REVIEW_ALREADY_SUBMITTED'),
+      },
+    },
+  },
+
+  '/courses/reset-by-discipline/review/slots': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'Get available 45-minute Lionel business session slots for next 7 days',
+      security: customerSecurity,
+      parameters: [
+        { name: 'timezone', in: 'query', required: false, schema: { type: 'string', example: 'GST (UTC+4)' } },
+      ],
+      responses: {
+        200: { description: 'Available next-7-day ISO slots with timezone offset' },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+      },
+    },
+  },
+
+  '/courses/reset-by-discipline/review': {
+    post: {
+      tags: [TAG_LEARNING],
+      summary: 'Submit Day 30 review and optionally book 45-minute business session with Lionel',
+      description:
+        'Requires q1-q9. When q9=yes, also requires topic, goal, and slotStart. Creates MasterclassBooking (courseKey=reset-by-discipline, sessionType=business_session), books GHL appointment, emails participant confirmation and full review to Lionel, or returns 409 SLOT_TAKEN.',
+      security: customerSecurity,
+      requestBody: jsonBody({ type: 'object' }),
+      responses: {
+        200: { description: 'Day 30 review submitted (and session booked when q9=yes)' },
+        400: errResp('All required Day 30 review fields must be completed.', 'MISSING_REQUIRED_FIELDS'),
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+        409: errResp('Slot was taken (SLOT_TAKEN) or review already submitted.', 'SLOT_TAKEN'),
+      },
+    },
+  },
+
   '/admin/courses/reset-by-discipline/review/{ref}': {
     get: {
       tags: [TAG_ADMIN],

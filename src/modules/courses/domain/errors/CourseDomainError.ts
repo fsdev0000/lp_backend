@@ -86,6 +86,18 @@ export class ConflictError extends CourseDomainError {
   }
 }
 
+export class SlotTakenError extends CourseDomainError {
+  constructor(message = 'This time slot was just taken. Please select another available slot.') {
+    super(409, 'SLOT_TAKEN', message);
+  }
+}
+
+export class ReviewAlreadySubmittedError extends CourseDomainError {
+  constructor(message = 'Your Day 30 review has already been submitted and is read-only.') {
+    super(409, 'REVIEW_ALREADY_SUBMITTED', message);
+  }
+}
+
 export class CourseNotPublishableError extends CourseDomainError {
   constructor(message: string, details?: Record<string, unknown>) {
     super(422, 'COURSE_NOT_PUBLISHABLE', message, details);

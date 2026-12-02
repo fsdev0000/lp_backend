@@ -294,6 +294,7 @@ model MasterclassWorkbookSubmission {
 model MasterclassBooking {
   id               String    @id @default(uuid())
   courseKey        String    @default("founders-next-move") @map("course_key")
+  sessionType      String    @default("masterclass_review") @map("session_type")
   bookingRef       String    @unique @map("booking_ref")
   enrollmentId     String?   @map("enrollment_id")
   submissionId     String?   @map("submission_id")

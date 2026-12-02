@@ -3,6 +3,7 @@ import {
   IEmailDeliveryAdapter,
   IGhlAdapter,
   IPaymentAdapter,
+  IResetAfterCourseAdapter,
   IStaffAuthAdapter,
   IStorageAdapter,
   IVideoProviderAdapter,
@@ -42,6 +43,15 @@ import {
   RecordResetProgressUseCase,
   SaveResetWorksheetUseCase,
 } from './application/use-cases/resetProgressUseCases';
+import {
+  GenerateResetPlanUseCase,
+  GetResetPlanPdfUseCase,
+  GetResetPlanUseCase,
+  GetResetReviewSlotsUseCase,
+  SaveResetPlanDraftUseCase,
+  SaveResetReviewDraftUseCase,
+  SubmitResetReviewUseCase,
+} from './application/use-cases/resetPlanReviewUseCases';
 import { CoursesModuleConfig, loadCoursesConfig } from './config/courses.config';
 import {
   ICourseRepository,
@@ -53,6 +63,7 @@ import {
   ISessionRepository,
 } from './domain/repositories/interfaces';
 import {
+  HostResetAfterCourseAdapter,
   HostStaffAuthAdapter,
   OptionalGhlAdapter,
   SmtpEmailAdapter,
@@ -92,6 +103,7 @@ export interface CoursesModuleDependencies {
   paymentAdapter?: IPaymentAdapter;
   staffAuthAdapter?: IStaffAuthAdapter;
   ghlAdapter?: IGhlAdapter;
+  resetAfterCourseAdapter?: IResetAfterCourseAdapter;
 }
 
 export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
@@ -112,6 +124,8 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
   const paymentAdapter = overrides.paymentAdapter ?? new StripePaymentAdapter();
   const staffAuthAdapter = overrides.staffAuthAdapter ?? new HostStaffAuthAdapter();
   const ghlAdapter = overrides.ghlAdapter ?? new OptionalGhlAdapter(config);
+  const resetAfterCourseAdapter =
+    overrides.resetAfterCourseAdapter ?? new HostResetAfterCourseAdapter(storageAdapter, config);
 
   const authController = new CourseAuthController(
     new RequestOtpUseCase(otpRepo, emailAdapter, config),
@@ -145,7 +159,14 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
     new GetCourseVideosUseCase(courseRepo, enrollmentRepo, videoAdapter, storageAdapter, config),
     new GetResetProgressUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
     new RecordResetProgressUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
-    new SaveResetWorksheetUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo)
+    new SaveResetWorksheetUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
+    new SaveResetPlanDraftUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
+    new GenerateResetPlanUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo, resetAfterCourseAdapter),
+    new GetResetPlanUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
+    new GetResetPlanPdfUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
+    new SaveResetReviewDraftUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
+    new GetResetReviewSlotsUseCase(courseRepo, enrollmentRepo, resetAfterCourseAdapter),
+    new SubmitResetReviewUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo, resetAfterCourseAdapter)
   );
 
   const adminController = new CourseAdminController(

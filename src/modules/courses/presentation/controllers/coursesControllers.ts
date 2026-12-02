@@ -42,16 +42,29 @@ import {
   SaveResetWorksheetUseCase,
 } from '../../application/use-cases/resetProgressUseCases';
 import {
+  GenerateResetPlanUseCase,
+  GetResetPlanPdfUseCase,
+  GetResetPlanUseCase,
+  GetResetReviewSlotsUseCase,
+  SaveResetPlanDraftUseCase,
+  SaveResetReviewDraftUseCase,
+  SubmitResetReviewUseCase,
+} from '../../application/use-cases/resetPlanReviewUseCases';
+import {
   CreateCheckoutSchema,
   CreateCourseSchema,
   CreateResourceSchema,
   CreateSectionSchema,
   CreateVideoSchema,
+  GeneratePlanSchema,
   ManualGrantSchema,
   RequestOtpSchema,
   ResetProgressEventSchema,
   RevokeEnrollmentSchema,
+  SavePlanDraftSchema,
   SaveResetWorksheetSchema,
+  SaveReviewDraftSchema,
+  SubmitReviewSchema,
   UpdateCourseSchema,
   UpdateSectionSchema,
   UpdateVideoProgressSchema,
@@ -236,7 +249,14 @@ export class CourseLearningController {
     private readonly courseVideosUC: GetCourseVideosUseCase,
     private readonly getResetProgressUC: GetResetProgressUseCase,
     private readonly recordResetProgressUC: RecordResetProgressUseCase,
-    private readonly saveResetWorksheetUC: SaveResetWorksheetUseCase
+    private readonly saveResetWorksheetUC: SaveResetWorksheetUseCase,
+    private readonly saveResetPlanDraftUC: SaveResetPlanDraftUseCase,
+    private readonly generateResetPlanUC: GenerateResetPlanUseCase,
+    private readonly getResetPlanUC: GetResetPlanUseCase,
+    private readonly getResetPlanPdfUC: GetResetPlanPdfUseCase,
+    private readonly saveResetReviewDraftUC: SaveResetReviewDraftUseCase,
+    private readonly getResetReviewSlotsUC: GetResetReviewSlotsUseCase,
+    private readonly submitResetReviewUC: SubmitResetReviewUseCase
   ) {}
 
   myCourses = async (req: Request, res: Response) => {
@@ -363,6 +383,105 @@ export class CourseLearningController {
         answers: body.answers,
         notes: body.notes,
         final: body.final,
+      });
+      res.status(200).json({ success: true, ...data });
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
+
+  saveResetPlanDraft = async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const body = SavePlanDraftSchema.parse(req.body || {});
+      const data = await this.saveResetPlanDraftUC.execute({
+        email: req.courseSession!.email,
+        answers: body.answers,
+        locale: body.locale,
+      });
+      res.status(200).json({ success: true, ...data });
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
+
+  generateResetPlan = async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const body = GeneratePlanSchema.parse(req.body || {});
+      const data = await this.generateResetPlanUC.execute({
+        email: req.courseSession!.email,
+        answers: body.answers,
+        consent: body.consent,
+        consentTextVersion: body.consentTextVersion,
+        locale: body.locale,
+        ipAddress: req.ip ?? null,
+        userAgent: req.get('user-agent') ?? null,
+      });
+      res.status(200).json({ success: true, ...data });
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
+
+  getResetPlan = async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const data = await this.getResetPlanUC.execute(req.courseSession!.email);
+      res.status(200).json({ success: true, ...data });
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
+
+  getResetPlanPdf = async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const pdf = await this.getResetPlanPdfUC.execute(req.courseSession!.email);
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `attachment; filename="${pdf.filename}"`);
+      res.setHeader('Content-Length', pdf.buffer.length);
+      res.end(pdf.buffer);
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
+
+  saveResetReviewDraft = async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const body = SaveReviewDraftSchema.parse(req.body || {});
+      const data = await this.saveResetReviewDraftUC.execute({
+        email: req.courseSession!.email,
+        body,
+      });
+      res.status(200).json({ success: true, ...data });
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
+
+  getResetReviewSlots = async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const timezone = typeof req.query.timezone === 'string' ? req.query.timezone : undefined;
+      const data = await this.getResetReviewSlotsUC.execute({
+        email: req.courseSession!.email,
+        timezone,
+      });
+      res.status(200).json({ success: true, ...data });
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
+
+  submitResetReview = async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const body = SubmitReviewSchema.parse(req.body || {});
+      const data = await this.submitResetReviewUC.execute({
+        email: req.courseSession!.email,
+        body,
       });
       res.status(200).json({ success: true, ...data });
     } catch (err) {

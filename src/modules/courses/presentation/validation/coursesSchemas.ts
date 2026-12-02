@@ -107,3 +107,19 @@ export const SaveResetWorksheetSchema = z.object({
   notes: z.string().optional(),
   final: z.boolean().default(false),
 });
+
+export const SavePlanDraftSchema = z.object({
+  answers: z.record(z.string(), z.unknown()).default({}),
+  locale: z.string().max(20).optional(),
+});
+
+export const GeneratePlanSchema = z.object({
+  answers: z.record(z.string(), z.unknown()).default({}),
+  consent: z.boolean().default(false),
+  consentTextVersion: z.string().trim().max(200).optional(),
+  locale: z.string().max(20).optional(),
+});
+
+export const SaveReviewDraftSchema = z.record(z.string(), z.unknown()).default({});
+
+export const SubmitReviewSchema = z.record(z.string(), z.unknown()).default({});

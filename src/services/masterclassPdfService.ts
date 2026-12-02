@@ -868,3 +868,132 @@ export function generateMasterclassWorksheetPdf(data: WorksheetPdfData): Buffer 
 
   return doc.compileBuffer();
 }
+
+export interface Reset30DayPlanPdfData {
+  participantName: string;
+  email: string;
+  locale: 'en' | 'nl';
+  generatedAt: string;
+  commitment: string;
+  routine: string;
+  minimumVersion: string;
+  ifThen: string | null;
+  whereApplied: string;
+  fourWeekRhythm: Array<{ week: string; title: string; focus: string }>;
+  trackerDaysCount?: number;
+}
+
+/**
+ * Builds the participant's personal Reset by Discipline 30-Day Plan PDF.
+ * Generated deterministically from rule-based plan fields in EN or NL.
+ */
+export function generateReset30DayPlanPdf(data: Reset30DayPlanPdfData): Buffer {
+  const isNl = data.locale === 'nl';
+  const doc = new SimplePdfDocument();
+  const width = doc.getUsableWidth();
+
+  const NAVY: [number, number, number] = [0.008, 0.075, 0.161];
+  const GOLD: [number, number, number] = [0.624, 0.396, 0.067];
+  const ACCENT_GOLD: [number, number, number] = [0.816, 0.639, 0.353];
+  const TEXT_DARK: [number, number, number] = [0.106, 0.149, 0.216];
+  const TEXT_MUTED: [number, number, number] = [0.290, 0.333, 0.408];
+  const BG_LIGHT: [number, number, number] = [0.984, 0.973, 0.949];
+  const BORDER: [number, number, number] = [0.922, 0.894, 0.859];
+
+  const drawHeader = () => {
+    doc.addRect(40, doc.currentY, width, 24, { fillColor: NAVY });
+    doc.addText(
+      isNl
+        ? 'LEADERS PERFORMANCE · RESET BY DISCIPLINE · 30-DAGENPLAN'
+        : 'LEADERS PERFORMANCE · RESET BY DISCIPLINE · PERSONAL 30-DAY PLAN',
+      50,
+      doc.currentY + 16,
+      { font: 'F2', size: 8, color: ACCENT_GOLD }
+    );
+    doc.addLine(40, doc.currentY + 24, 40 + width, doc.currentY + 24, ACCENT_GOLD, 1);
+    doc.currentY += 36;
+  };
+
+  doc.addRect(40, doc.currentY, width, 72, { fillColor: NAVY });
+  doc.addText('LEADERS PERFORMANCE  |  RESET BY DISCIPLINE', 52, doc.currentY + 22, {
+    font: 'F2',
+    size: 8.5,
+    color: ACCENT_GOLD,
+  });
+  doc.addText(isNl ? 'Jouw Persoonlijke 30-Dagenplan' : 'Your Personal 30-Day Plan', 52, doc.currentY + 44, {
+    font: 'F2',
+    size: 16,
+    color: [1, 1, 1],
+  });
+  doc.addText(
+    `${data.participantName || data.email}  ·  ${data.generatedAt.slice(0, 10)}`,
+    52,
+    doc.currentY + 60,
+    { font: 'F1', size: 9.5, color: [0.88, 0.88, 0.88] }
+  );
+  doc.addLine(40, doc.currentY + 72, 40 + width, doc.currentY + 72, ACCENT_GOLD, 2);
+  doc.currentY += 88;
+
+  const renderPlanBlock = (label: string, value: string | null) => {
+    const body = value && value.trim().length > 0 ? value.trim() : isNl ? 'Niet van toepassing' : 'Not applicable';
+    const lines = wrapLines(body, width - 24, 9.5, false);
+    const boxHeight = lines.length * 13 + 12;
+    doc.ensureSpace(24 + boxHeight, drawHeader);
+    doc.addText(label.toUpperCase(), 40, doc.currentY, { font: 'F2', size: 8.5, color: GOLD });
+    doc.currentY += 13;
+    doc.addRect(40, doc.currentY - 2, width, boxHeight, {
+      fillColor: BG_LIGHT,
+      strokeColor: BORDER,
+      lineWidth: 0.5,
+    });
+    doc.addLine(40, doc.currentY - 2, 40, doc.currentY - 2 + boxHeight, GOLD, 2.5);
+    doc.currentY = doc.addWrappedText(body, 50, doc.currentY + 9, width - 24, 13, {
+      font: 'F1',
+      size: 9.5,
+      color: TEXT_DARK,
+      onPageBreak: drawHeader,
+    });
+    doc.currentY += 14;
+  };
+
+  renderPlanBlock(isNl ? 'Mijn 30-daagse commitment' : 'My 30-Day Commitment', data.commitment);
+  renderPlanBlock(isNl ? 'Dagelijkse routine' : 'Daily Routine', data.routine);
+  renderPlanBlock(isNl ? 'Minimale haalbare versie' : 'Minimum Manageable Version', data.minimumVersion);
+  renderPlanBlock(isNl ? 'Als-dan plan' : 'If-Then Plan', data.ifThen);
+  renderPlanBlock(isNl ? 'Waar ik dit toepas' : 'Where I Will Apply This', data.whereApplied);
+
+  doc.ensureSpace(50, drawHeader);
+  doc.addText(isNl ? 'RITME VAN VIER WEKEN' : 'FOUR-WEEK RHYTHM', 40, doc.currentY, {
+    font: 'F2',
+    size: 9,
+    color: GOLD,
+  });
+  doc.currentY += 16;
+  for (const w of data.fourWeekRhythm) {
+    renderPlanBlock(`${w.week}: ${w.title}`, w.focus);
+  }
+
+  const daysTotal = data.trackerDaysCount || 30;
+  doc.ensureSpace(64, drawHeader);
+  doc.addText(isNl ? '30-DAGEN TRACKER (DAG 1 - DAG 30)' : '30-DAY EXECUTION TRACKER (DAYS 1 - 30)', 40, doc.currentY, {
+    font: 'F2',
+    size: 9,
+    color: GOLD,
+  });
+  doc.currentY += 14;
+  doc.addRect(40, doc.currentY, width, 42, { fillColor: BG_LIGHT, strokeColor: BORDER, lineWidth: 0.75 });
+  const cols = 10;
+  const cellW = (width - 20) / cols;
+  for (let d = 1; d <= daysTotal; d += 1) {
+    const row = Math.floor((d - 1) / cols);
+    const col = (d - 1) % cols;
+    doc.addText(`[ ] ${d}`, 48 + col * cellW, doc.currentY + 13 + row * 12, {
+      font: 'F1',
+      size: 8,
+      color: TEXT_DARK,
+    });
+  }
+  doc.currentY += 54;
+
+  return doc.compileBuffer();
+}

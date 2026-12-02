@@ -1760,6 +1760,60 @@ export async function getAvailableSlots(date?: string, timezone?: string) {
   };
 }
 
+export function invalidateMasterclassAvailabilityCache(): void {
+  for (const key of Object.keys(monthAvailabilityCache)) {
+    delete monthAvailabilityCache[key];
+  }
+}
+
+export async function getMasterclassNext7DaysSlots(timezone?: string) {
+  const tz = timezone || 'GST (UTC+4)';
+  const iana = resolveIanaTimezone(tz);
+  const now = new Date();
+  const dubaiFormatter = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dubai' });
+
+  const monthCache = new Map<string, Record<string, string[]>>();
+  const result: Array<{
+    slotStart: string;
+    slotEnd: string;
+    startIso: string;
+    endIso: string;
+    date: string;
+    displayLabel: string;
+    durationMinutes: number;
+    timezone: string;
+  }> = [];
+
+  for (let offset = 0; offset < 7; offset += 1) {
+    const target = new Date(now.getTime() + offset * 24 * 60 * 60 * 1000);
+    const dateStr = dubaiFormatter.format(target);
+    const [year, month] = dateStr.split('-').map(Number);
+    const ymKey = `${year}-${month}`;
+    if (!monthCache.has(ymKey)) {
+      monthCache.set(ymKey, await getMasterclassMonthAvailability(year, month, tz));
+    }
+    const dayTimes = monthCache.get(ymKey)?.[dateStr] || [];
+    for (const canonical of CANONICAL_MASTERCLASS_SLOTS) {
+      if (!dayTimes.includes(canonical.time24)) continue;
+      const { startDate } = getSlotDatesUtc(dateStr, canonical);
+      if (startDate.getTime() <= Date.now()) continue;
+      const formatted = formatSlotForParticipant(dateStr, canonical, tz);
+      result.push({
+        slotStart: `${dateStr}T${canonical.startDubai}:00+04:00`,
+        slotEnd: `${dateStr}T${canonical.endDubai}:00+04:00`,
+        startIso: formatted.startIso,
+        endIso: formatted.endIso,
+        date: dateStr,
+        displayLabel: formatted.displayLabel,
+        durationMinutes: canonical.durationMinutes || 45,
+        timezone: iana,
+      });
+    }
+  }
+
+  return result;
+}
+
 export async function bookReviewSlot(payload: MasterclassBookingPayload) {
   const normalizedEmail = payload.email.trim().toLowerCase();
   const normalizedName = payload.fullName.trim();
@@ -1856,6 +1910,7 @@ export async function bookReviewSlot(payload: MasterclassBookingPayload) {
   // If participant has already booked their 1-on-1 strategic review, return existing confirmed booking
   const existingUserBooking = await prisma.masterclassBooking.findFirst({
     where: {
+      courseKey: 'founders-next-move',
       status: 'confirmed',
       OR: [
         { email: { equals: normalizedEmail, mode: 'insensitive' } },

@@ -34,7 +34,7 @@ interface StoredProgressMeta {
   completedSteps?: unknown;
 }
 
-function buildResetProgressSnapshot(state: ResetWorkbookState | null) {
+export function buildResetProgressSnapshot(state: ResetWorkbookState | null) {
   const formData = (state?.formData || {}) as Record<string, unknown>;
   const personalNotes = (state?.personalNotes || {}) as Record<string, unknown>;
   const rawProgress = (formData._progress && typeof formData._progress === 'object'
@@ -80,16 +80,25 @@ function buildResetProgressSnapshot(state: ResetWorkbookState | null) {
         planMeta?.answers && typeof planMeta.answers === 'object'
           ? (planMeta.answers as Record<string, unknown>)
           : null,
+      generatedPlan:
+        planMeta?.generatedPlan && typeof planMeta.generatedPlan === 'object'
+          ? (planMeta.generatedPlan as Record<string, unknown>)
+          : null,
     },
     review: {
       status: typeof reviewMeta?.status === 'string' ? reviewMeta.status : 'not_started',
       submittedAt: typeof reviewMeta?.submittedAt === 'string' ? reviewMeta.submittedAt : null,
+      answers:
+        reviewMeta?.answers && typeof reviewMeta.answers === 'object'
+          ? (reviewMeta.answers as Record<string, unknown>)
+          : null,
+      bookingRef: typeof reviewMeta?.bookingRef === 'string' ? reviewMeta.bookingRef : null,
     },
     lastSavedAt: state?.lastSavedAt ? state.lastSavedAt.toISOString() : null,
   };
 }
 
-async function resolveEntitledParticipant(
+export async function resolveEntitledParticipant(
   courseRepo: ICourseRepository,
   enrollmentRepo: IEnrollmentRepository,
   rawEmail: string

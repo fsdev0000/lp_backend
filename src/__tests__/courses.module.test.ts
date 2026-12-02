@@ -29,12 +29,13 @@ import {
   IEmailDeliveryAdapter,
   IGhlAdapter,
   IPaymentAdapter,
+  IResetAfterCourseAdapter,
   IStaffAuthAdapter,
   IStorageAdapter,
   IVideoProviderAdapter,
 } from '../modules/courses/application/adapters/interfaces';
 import { CoursesModuleConfig } from '../modules/courses/config/courses.config';
-import { NotFoundError } from '../modules/courses/domain/errors/CourseDomainError';
+import { NotFoundError, SlotTakenError } from '../modules/courses/domain/errors/CourseDomainError';
 import { calculateCompletionPercent, normalizeEmail } from '../modules/courses/domain/rules/courseRules';
 import { renderWorksheetReviewHtml } from '../services/masterclassService';
 import { generateMasterclassWorksheetPdf } from '../services/masterclassPdfService';
@@ -51,6 +52,27 @@ function createInMemoryHarness() {
   const otps: OtpVerificationEntity[] = [];
   const sessions = new Map<string, CourseSessionEntity>();
   const resetWorkbooks = new Map<string, ResetWorkbookState>();
+  const consentAuditLogs: Array<{ id: string; email: string; consentTextVersion: string; acceptedAt: Date }> = [];
+  const scheduledReminders: Array<{
+    id: string;
+    email: string;
+    locale: 'en' | 'nl';
+    sendAt: Date;
+    reviewUrl: string;
+    status: 'pending' | 'cancelled';
+  }> = [];
+  const planEmails: Array<{ email: string; locale: 'en' | 'nl'; pdfSize: number }> = [];
+  const resetBookings: Array<{
+    bookingId: string;
+    bookingRef: string;
+    courseKey: string;
+    sessionType: string;
+    email: string;
+    slotStart: string;
+    topic: string;
+    goal: string;
+  }> = [];
+  const bookingEmails: Array<{ kind: 'participant' | 'lionel'; to: string; bookingRef: string; payload: any }> = [];
   const sentOtpCodes: Array<{ to: string; code: string }> = [];
   const sentConfirmations: Array<{ to: string; courseTitle: string }> = [];
 
@@ -574,6 +596,107 @@ function createInMemoryHarness() {
     async tagCoursePurchaser() {},
   };
 
+  const resetAfterCourseAdapter: IResetAfterCourseAdapter = {
+    async recordPlanConsentAudit(input) {
+      const id = randomUUID();
+      consentAuditLogs.push({
+        id,
+        email: normalizeEmail(input.email),
+        consentTextVersion: input.consentTextVersion,
+        acceptedAt: input.acceptedAt,
+      });
+      return { id };
+    },
+    async sendPlanEmailWithPdf(input) {
+      planEmails.push({
+        email: normalizeEmail(input.email),
+        locale: input.locale,
+        pdfSize: input.pdfBuffer.length,
+      });
+    },
+    async upsertDay30Reminder(input) {
+      const email = normalizeEmail(input.email);
+      const sendAt = new Date(input.generatedAt.getTime() + 30 * 24 * 60 * 60 * 1000);
+      const reviewUrl = `https://leadersperformance.ae${input.locale === 'nl' ? '/nl' : ''}/courses/reset-by-discipline/30-day-plan/day-30-review`;
+      const pending = scheduledReminders.find((r) => r.email === email && r.status === 'pending');
+      if (pending) {
+        pending.sendAt = sendAt;
+        pending.locale = input.locale;
+        pending.reviewUrl = reviewUrl;
+        return { scheduledEmailId: pending.id, sendAt, reviewUrl };
+      }
+      const id = randomUUID();
+      scheduledReminders.push({
+        id,
+        email,
+        locale: input.locale,
+        sendAt,
+        reviewUrl,
+        status: 'pending',
+      });
+      return { scheduledEmailId: id, sendAt, reviewUrl };
+    },
+    async getNext7DaysSlots() {
+      const tomorrow = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000);
+      const ymd = tomorrow.toISOString().slice(0, 10);
+      return [
+        {
+          slotStart: `${ymd}T13:30:00+04:00`,
+          slotEnd: `${ymd}T14:15:00+04:00`,
+          startIso: `${ymd}T09:30:00.000Z`,
+          endIso: `${ymd}T10:15:00.000Z`,
+          date: ymd,
+          displayLabel: `${ymd} • 1:30 PM – 2:15 PM GST`,
+          durationMinutes: 45,
+          timezone: 'Asia/Dubai',
+        },
+      ].filter((slot) => !resetBookings.some((b) => b.slotStart === slot.slotStart));
+    },
+    async bookBusinessSession(input) {
+      if (resetBookings.some((b) => b.slotStart === input.slotStart)) {
+        throw new SlotTakenError();
+      }
+      const bookingId = randomUUID();
+      const bookingRef = `RBD-BK-2026-${1000 + resetBookings.length}`;
+      resetBookings.push({
+        bookingId,
+        bookingRef,
+        courseKey: 'reset-by-discipline',
+        sessionType: 'business_session',
+        email: normalizeEmail(input.email),
+        slotStart: input.slotStart,
+        topic: input.topic,
+        goal: input.goal,
+      });
+      bookingEmails.push({
+        kind: 'participant',
+        to: normalizeEmail(input.email),
+        bookingRef,
+        payload: { slotStart: input.slotStart, courseName: 'Reset by Discipline' },
+      });
+      bookingEmails.push({
+        kind: 'lionel',
+        to: 'info@leadersperformance.ae',
+        bookingRef,
+        payload: {
+          fullName: input.fullName,
+          company: input.company,
+          topic: input.topic,
+          goal: input.goal,
+          reviewAnswers: input.reviewAnswers,
+        },
+      });
+      return {
+        bookingId,
+        bookingRef,
+        ghlAppointmentId: `ghl_appt_${bookingRef}`,
+        slotStart: input.slotStart,
+        slotTime: `${input.slotStart.slice(0, 10)} at 1:30 PM – 2:15 PM (Dubai Time)`,
+        meetingLink: 'https://zoom.us/j/7114427991',
+      };
+    },
+  };
+
   const resetWorkbookRepo: IResetWorkbookRepository = {
     async findByEmail(courseKey, email) {
       const clean = normalizeEmail(email);
@@ -618,6 +741,7 @@ function createInMemoryHarness() {
     paymentAdapter,
     staffAuthAdapter,
     ghlAdapter,
+    resetAfterCourseAdapter,
   });
 
   const app = express();
@@ -632,6 +756,11 @@ function createInMemoryHarness() {
     otps,
     sessions,
     resetWorkbooks,
+    consentAuditLogs,
+    scheduledReminders,
+    planEmails,
+    resetBookings,
+    bookingEmails,
     sentOtpCodes,
     sentConfirmations,
     enrollments,
@@ -1266,5 +1395,314 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     expect(pdfText.startsWith('%PDF-1.4')).toBe(true);
     expect(pdfText).toContain('Reset by Discipline');
     expect(pdfText).not.toContain('_progress');
+  });
+
+  it('implements BE-4 rule-based 30-Day Plan, PDF/email, single Day 30 reminder, Day 30 Review read-only flow & 409 SLOT_TAKEN booking', async () => {
+    const {
+      app,
+      resetWorkbooks,
+      consentAuditLogs,
+      scheduledReminders,
+      planEmails,
+      resetBookings,
+      bookingEmails,
+      sentOtpCodes,
+    } = createInMemoryHarness();
+
+    // OpenAPI documents all 7 BE-4 endpoints
+    const specRes = await request(app).get('/api/courses/openapi.json').expect(200);
+    expect(specRes.body.paths['/courses/reset-by-discipline/plan/draft']).toBeDefined();
+    expect(specRes.body.paths['/courses/reset-by-discipline/plan']).toBeDefined();
+    expect(specRes.body.paths['/courses/reset-by-discipline/plan/pdf']).toBeDefined();
+    expect(specRes.body.paths['/courses/reset-by-discipline/review/draft']).toBeDefined();
+    expect(specRes.body.paths['/courses/reset-by-discipline/review/slots']).toBeDefined();
+    expect(specRes.body.paths['/courses/reset-by-discipline/review']).toBeDefined();
+
+    // Setup published reset-by-discipline + 2 enrolled participants (Alice books No, Bob & Alice test booking conflict)
+    const courseRes = await request(app)
+      .post('/api/v1/admin/courses')
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        slug: 'reset-by-discipline',
+        title: 'Reset by Discipline',
+        description: 'Recorded masterclass',
+        priceMinor: 25000,
+        currency: 'usd',
+      })
+      .expect(201);
+    const courseId = courseRes.body.data.id;
+    const secRes = await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/sections`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ sectionKey: 'steps', title: 'Steps', sortOrder: 1 })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/sections/${secRes.body.data.id}/videos`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ videoKey: 'orientation', title: 'Orientation', providerVideoRef: 'reset/o.mp4', durationSeconds: 143, sortOrder: 1 })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/publish`)
+      .set('x-staff-token', 'lionel-admin')
+      .expect(200);
+
+    const aliceEmail = 'alice-plan@company.com';
+    const bobEmail = 'bob-plan@company.com';
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/enrollments/grant`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ email: aliceEmail, fullName: 'Alice Founder', company: 'Alice BV' })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/enrollments/grant`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ email: bobEmail, fullName: 'Bob CEO', company: 'Bob BV' })
+      .expect(201);
+
+    await request(app).post('/api/courses/auth/request-otp').send({ email: aliceEmail }).expect(200);
+    const aliceToken = (
+      await request(app)
+        .post('/api/courses/auth/verify-otp')
+        .send({ email: aliceEmail, code: sentOtpCodes[sentOtpCodes.length - 1].code })
+        .expect(200)
+    ).body.sessionToken as string;
+
+    await request(app).post('/api/courses/auth/request-otp').send({ email: bobEmail }).expect(200);
+    const bobToken = (
+      await request(app)
+        .post('/api/courses/auth/verify-otp')
+        .send({ email: bobEmail, code: sentOtpCodes[sentOtpCodes.length - 1].code })
+        .expect(200)
+    ).body.sessionToken as string;
+
+    // 1. Autosave partial plan draft q1-q10
+    await request(app)
+      .put('/api/courses/reset-by-discipline/plan/draft')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({
+        locale: 'nl',
+        answers: {
+          q1: 'Protect morning deep work every weekday',
+          q6: { obstacle: 'Urgent Slack pings', response: 'Keep Slack closed until 10:00' },
+          q7: 'notApplicable',
+          q8: 'notApplicable',
+        },
+      })
+      .expect(200);
+
+    // 2. POST /plan without consent & missing q2-q5, q9-q10 -> 400 MISSING_REQUIRED_FIELDS with exact keys
+    const badPlanRes = await request(app)
+      .post('/api/courses/reset-by-discipline/plan')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({ consent: false, answers: {} })
+      .expect(400);
+    expect(badPlanRes.body.error).toBe('MISSING_REQUIRED_FIELDS');
+    expect(badPlanRes.body.missingKeys).toEqual(['consent', 'q2', 'q3', 'q4', 'q5', 'q9', 'q10']);
+
+    // 3. Valid POST /plan (EN) -> rule-based mapping, q7=notApplicable -> "Daily life", consent logged, PDF emailed, 1 reminder queued at +30d
+    const validPlanRes = await request(app)
+      .post('/api/courses/reset-by-discipline/plan')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({
+        locale: 'en',
+        consent: true,
+        consentTextVersion: 'Not reviewed by Lionel v1',
+        answers: {
+          q2: 'Focus on top priority',
+          q3: 'Morning clarity',
+          q4: '07:30 desk routine',
+          q5: '25 minutes phone-free',
+          q6: { obstacle: 'Tiredness', response: 'Do the 25-minute version' },
+          q7: 'notApplicable',
+          q8: 'notApplicable',
+          q9: 'Friday self-check',
+          q10: 'Share milestone with COO',
+        },
+      })
+      .expect(200);
+
+    expect(validPlanRes.body.plan.commitment).toBe('Protect morning deep work every weekday');
+    expect(validPlanRes.body.plan.routine).toBe('07:30 desk routine');
+    expect(validPlanRes.body.plan.minimumVersion).toBe('25 minutes phone-free');
+    expect(validPlanRes.body.plan.ifThen).toBe('If Tiredness happens, I will Do the 25-minute version.');
+    expect(validPlanRes.body.plan.whereApplied).toBe('Daily life');
+    expect(validPlanRes.body.plan.fourWeekRhythm).toHaveLength(4);
+    expect(validPlanRes.body.plan.tracker).toHaveLength(30);
+    expect(consentAuditLogs).toHaveLength(1);
+    expect(consentAuditLogs[0].consentTextVersion).toBe('Not reviewed by Lionel v1');
+    expect(planEmails).toHaveLength(1);
+    expect(planEmails[0].locale).toBe('en');
+    expect(scheduledReminders).toHaveLength(1);
+    expect(scheduledReminders[0].reviewUrl).toContain('/courses/reset-by-discipline/30-day-plan/day-30-review');
+
+    // 4. Re-generating plan in NL moves the SAME reminder (still only 1 pending) and uses NL path
+    await request(app)
+      .post('/api/courses/reset-by-discipline/plan')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({
+        locale: 'nl',
+        consent: true,
+        answers: { q1: 'Nieuw commitment' },
+      })
+      .expect(200);
+    expect(scheduledReminders.filter((r) => r.status === 'pending')).toHaveLength(1);
+    expect(scheduledReminders[0].reviewUrl).toContain('/nl/courses/reset-by-discipline/30-day-plan/day-30-review');
+    expect(planEmails[1].locale).toBe('nl');
+
+    // 5. GET /plan & GET /plan/pdf return plan & valid PDF; admin review HTML/PDF still hides plan answers
+    const getPlanRes = await request(app)
+      .get('/api/courses/reset-by-discipline/plan')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .expect(200);
+    expect(getPlanRes.body.plan.commitment).toBe('Nieuw commitment');
+
+    const pdfRes = await request(app)
+      .get('/api/courses/reset-by-discipline/plan/pdf')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .expect(200);
+    expect(pdfRes.headers['content-type']).toContain('application/pdf');
+    expect(pdfRes.body.toString('utf8').startsWith('%PDF-1.4')).toBe(true);
+
+    const aliceRow = resetWorkbooks.get(`reset-by-discipline:${aliceEmail}`)!;
+    const lionelHtml = renderWorksheetReviewHtml(aliceRow.submissionRef, {
+      submission: aliceRow,
+      booking: null,
+      enrollment: null,
+      recentSubmissions: [aliceRow],
+      searchRef: aliceRow.submissionRef,
+      found: true,
+    });
+    expect(lionelHtml).not.toContain('Nieuw commitment');
+
+    // 6. Review draft autosave + q9 = 'no' submit (read-only, nothing booked, shows submitted in GET /progress)
+    await request(app)
+      .put('/api/courses/reset-by-discipline/review/draft')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({ q1: 'Stayed consistent on weekdays', q2: 'most' })
+      .expect(200);
+
+    const incompleteRev = await request(app)
+      .post('/api/courses/reset-by-discipline/review')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({ q9: 'no' })
+      .expect(400);
+    expect(incompleteRev.body.missingKeys).toEqual(['q3', 'q4', 'q5', 'q6', 'q7', 'q8']);
+
+    const noBookRes = await request(app)
+      .post('/api/courses/reset-by-discipline/review')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({
+        q3: 'Morning routine',
+        q4: 'Weekly review worked best',
+        q5: 'Travel disrupted rhythm',
+        q6: 'Pre-pack travel checklist',
+        q7: 'Keep 07:30 standard',
+        q8: 'continue',
+        q9: 'no',
+      })
+      .expect(200);
+    expect(noBookRes.body.booked).toBe(false);
+    expect(resetBookings).toHaveLength(0);
+
+    // Read-only after submission
+    await request(app)
+      .put('/api/courses/reset-by-discipline/review/draft')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({ q1: 'Attempted edit' })
+      .expect(409);
+
+    const progAfterReview = await request(app)
+      .get('/api/courses/reset-by-discipline/progress')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .expect(200);
+    expect(progAfterReview.body.review.status).toBe('submitted');
+
+    // 7. Bob: GET /review/slots + POST /review q9 = 'yes' missing topic/goal/slotStart -> 400; valid -> books + emails Lionel; duplicate slot -> 409 SLOT_TAKEN
+    const slotsRes = await request(app)
+      .get('/api/courses/reset-by-discipline/review/slots')
+      .set('Authorization', `Bearer ${bobToken}`)
+      .expect(200);
+    expect(slotsRes.body.durationMinutes).toBe(45);
+    expect(slotsRes.body.slots.length).toBeGreaterThan(0);
+    const chosenSlotStart = slotsRes.body.slots[0].slotStart as string;
+
+    const missingBookMeta = await request(app)
+      .post('/api/courses/reset-by-discipline/review')
+      .set('Authorization', `Bearer ${bobToken}`)
+      .send({
+        q1: 'Built daily discipline',
+        q2: 'almostEvery',
+        q3: 'Focus blocks',
+        q4: 'Higher output',
+        q5: 'Client emergencies',
+        q6: 'Delegate triage',
+        q7: 'Next 90 days',
+        q8: 'applyElsewhere',
+        q9: 'yes',
+      })
+      .expect(400);
+    expect(missingBookMeta.body.missingKeys).toEqual(['topic', 'goal', 'slotStart']);
+
+    const bobBooked = await request(app)
+      .post('/api/courses/reset-by-discipline/review')
+      .set('Authorization', `Bearer ${bobToken}`)
+      .send({
+        q1: 'Built daily discipline',
+        q2: 'almostEvery',
+        q3: 'Focus blocks',
+        q4: 'Higher output',
+        q5: 'Client emergencies',
+        q6: 'Delegate triage',
+        q7: 'Next 90 days',
+        q8: 'applyElsewhere',
+        q9: 'yes',
+        topic: 'teamDiscipline',
+        goal: 'Roll out weekly execution discipline to leadership team',
+        slotStart: chosenSlotStart,
+      })
+      .expect(200);
+    expect(bobBooked.body.booked).toBe(true);
+    expect(bobBooked.body.booking.bookingRef).toContain('RBD-BK-');
+    expect(resetBookings[0].courseKey).toBe('reset-by-discipline');
+    expect(resetBookings[0].sessionType).toBe('business_session');
+    expect(bookingEmails.some((e) => e.kind === 'participant' && e.to === bobEmail)).toBe(true);
+    const lionelEmail = bookingEmails.find((e) => e.kind === 'lionel')!;
+    expect(lionelEmail.payload.topic).toBe('teamDiscipline');
+    expect(lionelEmail.payload.reviewAnswers.q1).toBe('Built daily discipline');
+
+    // Second participant trying to book the already taken slot -> 409 SLOT_TAKEN
+    const carolEmail = 'carol-plan@company.com';
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/enrollments/grant`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ email: carolEmail, fullName: 'Carol COO' })
+      .expect(201);
+    await request(app).post('/api/courses/auth/request-otp').send({ email: carolEmail }).expect(200);
+    const carolToken = (
+      await request(app)
+        .post('/api/courses/auth/verify-otp')
+        .send({ email: carolEmail, code: sentOtpCodes[sentOtpCodes.length - 1].code })
+        .expect(200)
+    ).body.sessionToken as string;
+
+    const conflictRes = await request(app)
+      .post('/api/courses/reset-by-discipline/review')
+      .set('Authorization', `Bearer ${carolToken}`)
+      .send({
+        q1: 'A',
+        q2: 'most',
+        q3: 'B',
+        q4: 'C',
+        q5: 'D',
+        q6: 'E',
+        q7: 'F',
+        q8: 'continue',
+        q9: 'yes',
+        topic: 'businessExecution',
+        goal: 'Double booking test',
+        slotStart: chosenSlotStart,
+      })
+      .expect(409);
+    expect(conflictRes.body.error).toBe('SLOT_TAKEN');
   });
 });

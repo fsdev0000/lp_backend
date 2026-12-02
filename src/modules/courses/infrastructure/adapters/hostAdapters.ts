@@ -1,16 +1,25 @@
+import { createHash, randomInt } from 'crypto';
 import {
   IEmailDeliveryAdapter,
   IGhlAdapter,
   IPaymentAdapter,
+  IResetAfterCourseAdapter,
   IStaffAuthAdapter,
   IStorageAdapter,
   IVideoProviderAdapter,
+  ResetAvailableSlot,
 } from '../../application/adapters/interfaces';
 import { CoursesModuleConfig } from '../../config/courses.config';
 import { StaffActor } from '../../domain/entities/types';
-import { NotFoundError } from '../../domain/errors/CourseDomainError';
+import { NotFoundError, SlotTakenError, ValidationError } from '../../domain/errors/CourseDomainError';
+import { GeneratedResetPlan } from '../../domain/rules/resetPlanReviewRules';
+import { prisma } from '../../../../utils/prisma';
 import { escapeHtml } from '../../../../services/email';
-import { addContactTags, sendEmail, upsertContact } from '../../../../services/ghl';
+import { addContactTags, bookAppointment, sendEmail, upsertContact } from '../../../../services/ghl';
+import {
+  getMasterclassNext7DaysSlots,
+  invalidateMasterclassAvailabilityCache,
+} from '../../../../services/masterclassService';
 import {
   createEnvStripeClient,
   isLiveStripeEnvironment,
@@ -266,5 +275,360 @@ export class OptionalGhlAdapter implements IGhlAdapter {
     if (contactId) {
       await addContactTags(contactId, ['course-buyer', `course-${input.courseSlug}`]);
     }
+  }
+}
+
+export class HostResetAfterCourseAdapter implements IResetAfterCourseAdapter {
+  private static readonly DEFAULT_MEETING_URL =
+    process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
+
+  constructor(
+    private readonly storageAdapter: IStorageAdapter,
+    private readonly config: CoursesModuleConfig
+  ) {}
+
+  async recordPlanConsentAudit(input: {
+    email: string;
+    consentTextVersion: string;
+    acceptedAt: Date;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<{ id: string }> {
+    const emailHash = createHash('sha256').update(input.email.toLowerCase()).digest('hex').slice(0, 24);
+    const idempotencyKey = `reset-plan-consent:${emailHash}:${input.acceptedAt.getTime()}`;
+    const row = await prisma.consentAuditLog.upsert({
+      where: { idempotencyKey },
+      create: {
+        consentId: `reset-plan:${emailHash}`,
+        eventType: 'RESET_30_DAY_PLAN_CONSENT',
+        strictlyNecessary: true,
+        functional: true,
+        analytics: false,
+        marketing: false,
+        personalization: false,
+        policyVersion: input.consentTextVersion,
+        bannerVersion: 'reset-plan-form-v1',
+        ipAddress: input.ipAddress ?? null,
+        userAgent: input.userAgent ?? null,
+        idempotencyKey,
+        createdAt: input.acceptedAt,
+      },
+      update: {},
+      select: { id: true },
+    });
+    return { id: row.id };
+  }
+
+  async sendPlanEmailWithPdf(input: {
+    email: string;
+    fullName: string;
+    locale: 'en' | 'nl';
+    plan: GeneratedResetPlan;
+    pdfBuffer: Buffer;
+  }): Promise<void> {
+    if (process.env.ENABLE_OUTBOUND_EMAILS !== 'true' && process.env.NODE_ENV !== 'production') {
+      console.log('[Courses][ResetPlan] Outbound email suppressed in dev/test');
+      return;
+    }
+
+    const emailHash = createHash('sha256').update(input.email.toLowerCase()).digest('hex').slice(0, 16);
+    const storageKey = `reset-by-discipline/plans/${emailHash}-30-day-plan.pdf`;
+    let pdfUrl: string | null = null;
+    try {
+      await this.storageAdapter.putAsset(storageKey, input.pdfBuffer, 'application/pdf');
+      pdfUrl = await this.storageAdapter.getSignedAssetUrl(storageKey, 21600);
+    } catch (err: any) {
+      console.warn('[Courses][ResetPlan] PDF upload warning:', err?.message || err);
+    }
+
+    const contactId = await upsertContact({
+      email: input.email,
+      firstName: input.fullName.split(' ')[0] || undefined,
+      lastName: input.fullName.split(' ').slice(1).join(' ') || undefined,
+      tags: ['reset-by-discipline', '30-day-plan-generated'],
+    });
+    if (!contactId) return;
+
+    const isNl = input.locale === 'nl';
+    const subject = isNl
+      ? 'Reset by Discipline — Jouw Persoonlijke 30-Dagenplan (PDF)'
+      : 'Reset by Discipline — Your Personal 30-Day Plan (PDF)';
+    const greeting = input.fullName ? `${isNl ? 'Beste' : 'Hi'} ${escapeHtml(input.fullName)},` : isNl ? 'Hallo,' : 'Hello,';
+    const downloadLink = pdfUrl
+      ? `<p style="margin:20px 0;"><a href="${escapeHtml(pdfUrl)}" style="background:#cfa25a;color:#0a1628;padding:12px 22px;border-radius:6px;text-decoration:none;font-weight:700;">${isNl ? 'Download 30-Dagenplan (PDF)' : 'Download 30-Day Plan (PDF)'}</a></p>`
+      : '';
+
+    const html = `
+      <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;color:#1b2637;background:#fbf8f2;">
+        <div style="background:#021329;color:#d0a35a;padding:18px 24px;border-bottom:2px solid #d0a35a;">
+          <strong>LEADERS PERFORMANCE · RESET BY DISCIPLINE</strong>
+        </div>
+        <div style="background:#ffffff;padding:24px;border:1px solid #ebe4db;">
+          <p>${greeting}</p>
+          <p>${isNl ? 'Hier is jouw persoonlijke 30-Dagenplan op basis van jouw antwoorden:' : 'Here is your personal 30-Day Plan built directly from your answers:'}</p>
+          <p><strong>${isNl ? 'Commitment' : 'Commitment'}:</strong> ${escapeHtml(input.plan.commitment)}</p>
+          <p><strong>${isNl ? 'Dagelijkse routine' : 'Routine'}:</strong> ${escapeHtml(input.plan.routine)}</p>
+          <p><strong>${isNl ? 'Minimale versie' : 'Minimum version'}:</strong> ${escapeHtml(input.plan.minimumVersion)}</p>
+          ${input.plan.ifThen ? `<p><strong>${isNl ? 'Als-dan plan' : 'If-then'}:</strong> ${escapeHtml(input.plan.ifThen)}</p>` : ''}
+          <p><strong>${isNl ? 'Toepassing' : 'Where applied'}:</strong> ${escapeHtml(input.plan.whereApplied)}</p>
+          ${downloadLink}
+        </div>
+      </div>`;
+
+    await sendEmail(contactId, subject, html, undefined, pdfUrl ? [pdfUrl] : undefined);
+  }
+
+  async upsertDay30Reminder(input: {
+    email: string;
+    fullName: string;
+    locale: 'en' | 'nl';
+    generatedAt: Date;
+    submissionRef?: string | null;
+  }): Promise<{ scheduledEmailId: string; sendAt: Date; reviewUrl: string }> {
+    const cleanEmail = input.email.trim().toLowerCase();
+    const isNl = input.locale === 'nl';
+    const baseUrl = this.config.frontendUrl.replace(/\/+$/, '');
+    const reviewUrl = `${baseUrl}${isNl ? '/nl' : ''}/courses/reset-by-discipline/30-day-plan/day-30-review`;
+    const sendAt = new Date(input.generatedAt.getTime() + 30 * 24 * 60 * 60 * 1000);
+
+    const subject = isNl
+      ? 'Reset by Discipline — Tijd voor je Dag 30 Evaluatie'
+      : 'Reset by Discipline — Time for Your Day 30 Review';
+    const greeting = input.fullName ? `${isNl ? 'Beste' : 'Hi'} ${escapeHtml(input.fullName)},` : isNl ? 'Hallo,' : 'Hello,';
+    const htmlBody = `
+      <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;color:#1b2637;background:#fbf8f2;">
+        <div style="background:#021329;color:#d0a35a;padding:18px 24px;border-bottom:2px solid #d0a35a;">
+          <strong>LEADERS PERFORMANCE · RESET BY DISCIPLINE</strong>
+        </div>
+        <div style="background:#ffffff;padding:24px;border:1px solid #ebe4db;">
+          <p>${greeting}</p>
+          <p>${
+            isNl
+              ? 'Je bent 30 dagen geleden gestart met jouw 30-Dagenplan. Rond nu je Dag 30 evaluatie af.'
+              : 'You generated your 30-Day Plan 30 days ago. Complete your Day 30 review now.'
+          }</p>
+          <p style="margin:24px 0;">
+            <a href="${escapeHtml(reviewUrl)}" style="background:#cfa25a;color:#0a1628;padding:12px 22px;border-radius:6px;text-decoration:none;font-weight:700;">
+              ${isNl ? 'Open Dag 30 Evaluatie' : 'Complete Day 30 Review'}
+            </a>
+          </p>
+        </div>
+      </div>`;
+
+    const existingPending = await prisma.scheduledEmail.findMany({
+      where: {
+        contactEmail: cleanEmail,
+        emailType: 'reset_day30_reminder',
+        status: 'pending',
+      },
+      orderBy: { createdAt: 'desc' },
+    });
+
+    if (existingPending.length > 0) {
+      const [primary, ...duplicates] = existingPending;
+      if (duplicates.length > 0) {
+        await prisma.scheduledEmail.updateMany({
+          where: { id: { in: duplicates.map((d) => d.id) } },
+          data: { status: 'cancelled', errorMessage: 'Superseded by regenerated 30-Day Plan reminder.' },
+        });
+      }
+      const updated = await prisma.scheduledEmail.update({
+        where: { id: primary.id },
+        data: {
+          sendAt,
+          subject,
+          htmlBody,
+          referenceNumber: input.submissionRef ?? primary.referenceNumber,
+        },
+        select: { id: true, sendAt: true },
+      });
+      return { scheduledEmailId: updated.id, sendAt: updated.sendAt, reviewUrl };
+    }
+
+    let contactId = '';
+    try {
+      contactId =
+        (await upsertContact({
+          email: cleanEmail,
+          firstName: input.fullName.split(' ')[0] || undefined,
+        })) || '';
+    } catch {
+      contactId = '';
+    }
+
+    const emailHash = createHash('sha256').update(cleanEmail).digest('hex').slice(0, 16);
+    const created = await prisma.scheduledEmail.create({
+      data: {
+        contactId,
+        contactEmail: cleanEmail,
+        emailType: 'reset_day30_reminder',
+        scanType: 'reset_by_discipline',
+        subject,
+        htmlBody,
+        sendAt,
+        status: 'pending',
+        referenceNumber: input.submissionRef ?? undefined,
+        idempotencyKey: `reset-day30:${emailHash}:${input.generatedAt.getTime()}`,
+      },
+      select: { id: true, sendAt: true },
+    });
+
+    return { scheduledEmailId: created.id, sendAt: created.sendAt, reviewUrl };
+  }
+
+  async getNext7DaysSlots(timezone?: string): Promise<ResetAvailableSlot[]> {
+    return getMasterclassNext7DaysSlots(timezone);
+  }
+
+  async bookBusinessSession(input: {
+    email: string;
+    fullName: string;
+    company: string;
+    locale: 'en' | 'nl';
+    slotStart: string;
+    timezone?: string;
+    topic: string;
+    goal: string;
+    reviewAnswers: Record<string, string>;
+    submissionId?: string | null;
+  }) {
+    const startDate = new Date(input.slotStart);
+    if (Number.isNaN(startDate.getTime())) {
+      throw new ValidationError('Invalid slotStart date/time.');
+    }
+    if (startDate.getTime() <= Date.now()) {
+      throw new ValidationError('Selected slot has already passed.');
+    }
+
+    const cleanEmail = input.email.trim().toLowerCase();
+    const tz = input.timezone || 'GST (UTC+4)';
+    const windowStart = new Date(startDate.getTime() - 44 * 60 * 1000);
+    const windowEnd = new Date(startDate.getTime() + 44 * 60 * 1000);
+
+    const conflict = await prisma.masterclassBooking.findFirst({
+      where: {
+        status: 'confirmed',
+        scheduledAt: { gte: windowStart, lte: windowEnd },
+      },
+    });
+    if (conflict) {
+      throw new SlotTakenError();
+    }
+
+    const dubaiDateStr = new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Dubai' }).format(startDate);
+    const dubaiTimeStr = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'Asia/Dubai',
+      hour: 'numeric',
+      minute: '2-digit',
+      hour12: true,
+    }).format(startDate);
+    const slotTime = `${dubaiDateStr} at ${dubaiTimeStr} (Dubai Time)`;
+    const meetingLink = HostResetAfterCourseAdapter.DEFAULT_MEETING_URL;
+
+    let bookingRow: any = null;
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const ref = `RBD-BK-${new Date().getUTCFullYear()}-${randomInt(1000, 9999)}`;
+      try {
+        bookingRow = await prisma.masterclassBooking.create({
+          data: {
+            courseKey: 'reset-by-discipline',
+            sessionType: 'business_session',
+            bookingRef: ref,
+            submissionId: input.submissionId ?? null,
+            email: cleanEmail,
+            fullName: input.fullName || 'Reset Participant',
+            company: input.company || 'Reset by Discipline',
+            slotTime,
+            scheduledAt: startDate,
+            timezone: tz,
+            status: 'confirmed',
+            meetingLink,
+            notes: `Topic: ${input.topic}\nGoal: ${input.goal}`,
+          },
+        });
+        break;
+      } catch (err: any) {
+        if (err?.code === 'P2002' && attempt < 4) continue;
+        throw err;
+      }
+    }
+
+    invalidateMasterclassAvailabilityCache();
+
+    let ghlAppointmentId: string | null = null;
+    try {
+      const contactId = await upsertContact({
+        email: cleanEmail,
+        firstName: input.fullName.split(' ')[0] || undefined,
+        lastName: input.fullName.split(' ').slice(1).join(' ') || undefined,
+        companyName: input.company || undefined,
+        tags: ['reset-by-discipline', 'business-session-booked'],
+      });
+      if (contactId) {
+        const appt: any = await bookAppointment(
+          contactId,
+          input.slotStart,
+          `Reset by Discipline — Business Session: ${input.fullName} (${input.company || 'Founder'})`,
+          45
+        );
+        ghlAppointmentId = appt?.id || appt?.calendarEvent?.id || null;
+        if (ghlAppointmentId) {
+          await prisma.masterclassBooking.update({
+            where: { id: bookingRow.id },
+            data: { ghlAppointmentId },
+          });
+        }
+        const isNl = input.locale === 'nl';
+        const participantSubject = isNl
+          ? `Reset by Discipline — Bevestiging Business Sessie (${bookingRow.bookingRef})`
+          : `Reset by Discipline — Business Session Confirmed (${bookingRow.bookingRef})`;
+        const participantHtml = `
+          <div style="font-family:Arial,sans-serif;max-width:600px;margin:0 auto;padding:24px;color:#1b2637;">
+            <h2 style="color:#021329;">Reset by Discipline — ${isNl ? '1-op-1 Business Sessie (45 min)' : '45-Minute Business Session'}</h2>
+            <p>${isNl ? 'Beste' : 'Hi'} ${escapeHtml(input.fullName)},</p>
+            <p><strong>${isNl ? 'Referentie' : 'Booking Ref'}:</strong> ${escapeHtml(bookingRow.bookingRef)}</p>
+            <p><strong>${isNl ? 'Tijdstip' : 'Slot'}:</strong> ${escapeHtml(slotTime)}</p>
+            <p><strong>${isNl ? 'Onderwerp' : 'Topic'}:</strong> ${escapeHtml(input.topic)}</p>
+            <p><strong>Meeting Link:</strong> <a href="${escapeHtml(meetingLink)}">${escapeHtml(meetingLink)}</a></p>
+          </div>`;
+        await sendEmail(contactId, participantSubject, participantHtml);
+      }
+
+      const staffContactId = await upsertContact({
+        email: 'info@leadersperformance.ae',
+        firstName: 'Lionel',
+        lastName: 'Eersteling',
+        tags: ['lp-staff', 'internal-notification'],
+      });
+      if (staffContactId) {
+        const answerRows = Object.entries(input.reviewAnswers)
+          .map(([k, v]) => `<li><strong>${escapeHtml(k)}:</strong> ${escapeHtml(v)}</li>`)
+          .join('');
+        const lionelSubject = `[Reset by Discipline — Day 30 Review & Business Session] ${input.fullName} (${bookingRow.bookingRef})`;
+        const lionelHtml = `
+          <div style="font-family:Arial,sans-serif;max-width:640px;margin:0 auto;padding:24px;color:#1b2637;">
+            <h2 style="color:#021329;">Reset by Discipline — Full Day 30 Review</h2>
+            <p><strong>Participant:</strong> ${escapeHtml(input.fullName)} (${escapeHtml(cleanEmail)})</p>
+            <p><strong>Company:</strong> ${escapeHtml(input.company || 'Not specified')}</p>
+            <p><strong>Booking Ref:</strong> ${escapeHtml(bookingRow.bookingRef)} · <strong>Slot:</strong> ${escapeHtml(slotTime)}</p>
+            <p><strong>Topic:</strong> ${escapeHtml(input.topic)}</p>
+            <p><strong>Goal:</strong> ${escapeHtml(input.goal)}</p>
+            <h3>Day 30 Review Answers (q1–q9)</h3>
+            <ul>${answerRows}</ul>
+          </div>`;
+        await sendEmail(staffContactId, lionelSubject, lionelHtml);
+      }
+    } catch (err: any) {
+      console.warn('[Courses][Booking] GHL/email dispatch notice:', err?.message || err);
+    }
+
+    return {
+      bookingId: bookingRow.id,
+      bookingRef: bookingRow.bookingRef,
+      ghlAppointmentId,
+      slotStart: startDate.toISOString(),
+      slotTime,
+      meetingLink,
+    };
   }
 }

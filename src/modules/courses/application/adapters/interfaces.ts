@@ -1,4 +1,5 @@
 import { StaffActor } from '../../domain/entities/types';
+import { GeneratedResetPlan } from '../../domain/rules/resetPlanReviewRules';
 
 export interface IEmailDeliveryAdapter {
   sendOtpCodeEmail(input: {
@@ -57,4 +58,63 @@ export interface IGhlAdapter {
     fullName?: string | null;
     courseSlug: string;
   }): Promise<void>;
+}
+
+export interface ResetAvailableSlot {
+  slotStart: string;
+  slotEnd: string;
+  startIso: string;
+  endIso: string;
+  date: string;
+  displayLabel: string;
+  durationMinutes: number;
+  timezone: string;
+}
+
+export interface IResetAfterCourseAdapter {
+  recordPlanConsentAudit(input: {
+    email: string;
+    consentTextVersion: string;
+    acceptedAt: Date;
+    ipAddress?: string | null;
+    userAgent?: string | null;
+  }): Promise<{ id: string }>;
+
+  sendPlanEmailWithPdf(input: {
+    email: string;
+    fullName: string;
+    locale: 'en' | 'nl';
+    plan: GeneratedResetPlan;
+    pdfBuffer: Buffer;
+  }): Promise<void>;
+
+  upsertDay30Reminder(input: {
+    email: string;
+    fullName: string;
+    locale: 'en' | 'nl';
+    generatedAt: Date;
+    submissionRef?: string | null;
+  }): Promise<{ scheduledEmailId: string; sendAt: Date; reviewUrl: string }>;
+
+  getNext7DaysSlots(timezone?: string): Promise<ResetAvailableSlot[]>;
+
+  bookBusinessSession(input: {
+    email: string;
+    fullName: string;
+    company: string;
+    locale: 'en' | 'nl';
+    slotStart: string;
+    timezone?: string;
+    topic: string;
+    goal: string;
+    reviewAnswers: Record<string, string>;
+    submissionId?: string | null;
+  }): Promise<{
+    bookingId: string;
+    bookingRef: string;
+    ghlAppointmentId: string | null;
+    slotStart: string;
+    slotTime: string;
+    meetingLink: string;
+  }>;
 }
