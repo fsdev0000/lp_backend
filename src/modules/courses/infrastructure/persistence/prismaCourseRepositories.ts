@@ -1,4 +1,5 @@
 import { PrismaClient } from '@prisma/client';
+import { randomInt } from 'crypto';
 import {
   CourseAccessType,
   CourseEntity,
@@ -25,7 +26,9 @@ import {
   IOtpRepository,
   IPaymentRepository,
   IProgressRepository,
+  IResetWorkbookRepository,
   ISessionRepository,
+  ResetWorkbookState,
 } from '../../domain/repositories/interfaces';
 import { calculateCompletionPercent, normalizeEmail } from '../../domain/rules/courseRules';
 
@@ -643,5 +646,121 @@ export class PrismaSessionRepository implements ISessionRepository {
       where: { id: sessionId },
       data: { revokedAt: now, revokedReason: reason },
     });
+  }
+}
+
+function safeParseJsonRecord(raw: string | null | undefined): Record<string, unknown> {
+  if (!raw) return {};
+  try {
+    const parsed = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : {};
+  } catch {
+    return {};
+  }
+}
+
+function mapResetWorkbookRow(row: any): ResetWorkbookState {
+  return {
+    id: row.id,
+    courseKey: row.courseKey,
+    submissionRef: row.submissionRef,
+    email: row.email,
+    fullName: row.fullName,
+    company: row.company,
+    status: row.status,
+    currentStage: row.currentStage,
+    formData: safeParseJsonRecord(row.formData),
+    personalNotes: safeParseJsonRecord(row.personalNotes),
+    lastSavedAt: row.lastSavedAt,
+    submittedAt: row.submittedAt ?? null,
+  };
+}
+
+export class PrismaResetWorkbookRepository implements IResetWorkbookRepository {
+  constructor(private readonly prisma: PrismaClient) {}
+
+  async findByEmail(courseKey: string, email: string): Promise<ResetWorkbookState | null> {
+    const cleanEmail = normalizeEmail(email);
+    const row = await this.prisma.masterclassWorkbookSubmission.findFirst({
+      where: {
+        courseKey,
+        email: { equals: cleanEmail, mode: 'insensitive' },
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+    return row ? mapResetWorkbookRow(row) : null;
+  }
+
+  async upsertByEmail(input: {
+    courseKey: string;
+    email: string;
+    fullName?: string;
+    company?: string;
+    status: string;
+    currentStage: number;
+    formData: Record<string, unknown>;
+    personalNotes: Record<string, unknown>;
+    submittedAt?: Date | null;
+  }): Promise<ResetWorkbookState> {
+    const cleanEmail = normalizeEmail(input.email);
+    const now = new Date();
+    const serializedFormData = JSON.stringify(input.formData || {});
+    const serializedNotes = JSON.stringify(input.personalNotes || {});
+
+    const existing = await this.prisma.masterclassWorkbookSubmission.findFirst({
+      where: {
+        courseKey: input.courseKey,
+        email: { equals: cleanEmail, mode: 'insensitive' },
+      },
+      orderBy: { updatedAt: 'desc' },
+    });
+
+    if (existing) {
+      const updated = await this.prisma.masterclassWorkbookSubmission.update({
+        where: { id: existing.id },
+        data: {
+          fullName: input.fullName || existing.fullName,
+          company: input.company || existing.company,
+          status: input.status,
+          currentStage: input.currentStage,
+          formData: serializedFormData,
+          personalNotes: serializedNotes,
+          lastSavedAt: now,
+          ...(input.submittedAt !== undefined ? { submittedAt: input.submittedAt } : {}),
+        },
+      });
+      return mapResetWorkbookRow(updated);
+    }
+
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      const ref = `RBD-${now.getUTCFullYear()}-${randomInt(1000, 9999)}`;
+      try {
+        const created = await this.prisma.masterclassWorkbookSubmission.create({
+          data: {
+            courseKey: input.courseKey,
+            submissionRef: ref,
+            email: cleanEmail,
+            fullName: input.fullName || 'Reset Participant',
+            company: input.company || 'Reset by Discipline',
+            status: input.status,
+            currentStage: input.currentStage,
+            formData: serializedFormData,
+            personalNotes: serializedNotes,
+            lastSavedAt: now,
+            submittedAt: input.submittedAt ?? null,
+          },
+        });
+        return mapResetWorkbookRow(created);
+      } catch (err: any) {
+        if (err?.code === 'P2002' && attempt < 4) {
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    throw new Error('Failed to create Reset by Discipline workbook submission.');
   }
 }

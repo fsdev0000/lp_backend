@@ -7,6 +7,7 @@
  */
 
 export interface WorksheetPdfData {
+  courseKey?: string;
   submissionRef: string;
   fullName: string;
   email: string;
@@ -478,9 +479,15 @@ export function generateMasterclassWorksheetPdf(data: WorksheetPdfData): Buffer 
   const BG_LIGHT: [number, number, number] = [0.984, 0.973, 0.949]; // #FBF8F2
   const BORDER: [number, number, number] = [0.922, 0.894, 0.859]; // #EBE4DB
 
+  const isResetCourse = data.courseKey === 'reset-by-discipline';
+  const courseHeaderTitle = isResetCourse ? 'RESET BY DISCIPLINE' : 'THE FOUNDER’S NEXT MOVE';
+  const courseMainTitle = isResetCourse
+    ? 'Reset by Discipline — WorkSheet'
+    : "The Founder's Next Move — Strategic WorkSheet";
+
   const drawRunningHeader = () => {
     doc.addRect(40, doc.currentY, width, 24, { fillColor: NAVY });
-    doc.addText('LEADERS PERFORMANCE · THE FOUNDER’S NEXT MOVE · STRATEGIC REVIEW DOSSIER', 50, doc.currentY + 16, {
+    doc.addText(`LEADERS PERFORMANCE · ${courseHeaderTitle} · STRATEGIC REVIEW DOSSIER`, 50, doc.currentY + 16, {
       font: 'F2',
       size: 8,
       color: ACCENT_GOLD,
@@ -499,7 +506,7 @@ export function generateMasterclassWorksheetPdf(data: WorksheetPdfData): Buffer 
     size: 8.5,
     color: ACCENT_GOLD,
   });
-  doc.addText("The Founder's Next Move — Strategic WorkSheet", 52, doc.currentY + 44, {
+  doc.addText(courseMainTitle, 52, doc.currentY + 44, {
     font: 'F2',
     size: 16,
     color: [1, 1, 1],
@@ -575,7 +582,11 @@ export function generateMasterclassWorksheetPdf(data: WorksheetPdfData): Buffer 
   doc.currentY += metaHeight + 18;
 
   // Helper to render Stage sections
-  const f = data.formData || {};
+  const rawF = data.formData || {};
+  const f: Record<string, any> = { ...rawF };
+  delete f._progress;
+  delete f._plan;
+  delete f._review;
   const notes = data.personalNotes || {};
 
   let isFirstSection = true;
@@ -632,48 +643,79 @@ export function generateMasterclassWorksheetPdf(data: WorksheetPdfData): Buffer 
     doc.currentY += 14;
   };
 
-  // ==========================================
-  // STAGE 1: DEFINE THE NEXT STAGE
-  // ==========================================
-  renderSectionHeader('Stage 1: Define the Next Stage');
-  renderQaItem('1', 'Next Stage of Growth', f.stage1_nextStage);
-  renderQaItem('2', 'What This Next Stage Makes Possible', f.stage1_possibility);
-  renderQaItem('3', 'Core Strengths to Carry Forward', f.stage1_strength);
+  if (isResetCourse) {
+    renderSectionHeader('Stage 1: Focus & Pattern');
+    renderQaItem('1', 'The life or work area I want to focus on', f.focusArea);
+    renderQaItem('2', 'My current pattern and its cost', f.currentPattern);
+    renderQaItem('3', 'One small, realistic action to repeat for 7 days', f.sevenDayAction);
 
-  // ==========================================
-  // STAGE 2: SUCCESS CHANGES THE GAME
-  // ==========================================
-  renderSectionHeader('Stage 2: Success Changes the Game');
-  renderQaItem('1', 'What Changes Most as the Organisation Scales', f.stage2_changes);
-  renderQaItem('2A', 'Demand 1: Leadership & Strategic Altitude', f.stage2_demand1);
-  renderQaItem('2B', 'Demand 2: Executive Accountability & Team Alignment', f.stage2_demand2);
-  renderQaItem('2C', 'Demand 3: Operational Cadence & Strategic Governance', f.stage2_demand3);
-  renderQaItem('3', 'Performance Investment & Capacity Required', f.stage2_investment);
+    renderSectionHeader('Stage 2: Routine & Obstacle Plan');
+    renderQaItem('1', 'My chosen action from Stage 1', f.chosenAction);
+    renderQaItem('2', 'Routine / when I will do it', f.routineWhen);
+    renderQaItem('3', 'Where I will do it', f.routineWhere);
+    renderQaItem('4', 'My minimum manageable version', f.minimumVersion);
+    renderQaItem('5', 'My review point', f.reviewPoint);
+    renderQaItem('6', 'Likely obstacle / where effort drops', f.likelyObstacle);
+    renderQaItem('7', 'My response when this happens', f.obstacleResponse);
 
-  // ==========================================
-  // STAGE 3: PREPARE FOR PERFORMANCE
-  // ==========================================
-  renderSectionHeader('Stage 3: Prepare for Performance');
-  renderQaItem('1A', 'Founder Capability to Elevate', f.stage3_founderStrength);
-  renderQaItem('1B', 'Founder Performance Standard to Uphold', f.stage3_founderStandard);
-  renderQaItem('2A', 'Executive Leadership Capability Required', f.stage3_teamStrength);
-  renderQaItem('2B', 'Executive Leadership Performance Standard', f.stage3_teamStandard);
-  renderQaItem('3A', 'Organisation System & Architecture to Reinforce', f.stage3_orgStrength);
-  renderQaItem('3B', 'Organisation Investment & Resource Allocation', f.stage3_orgInvestment);
-  renderQaItem('3C', 'Primary Focus Area & Highest Leverage Pivot', f.stage3_focusArea);
+    renderSectionHeader('Stage 3: Time, Triggers & Direction');
+    renderQaItem('1', 'My time leaks / where attention is being lost', f.timeLeaks);
+    renderQaItem('2', 'Weekly priority 1', f.priority1);
+    renderQaItem('3', 'Weekly priority 2', f.priority2);
+    renderQaItem('4', 'Weekly priority 3', f.priority3);
+    renderQaItem('5', 'The trigger I notice', f.trigger);
+    renderQaItem('6', 'The alternative response I choose', f.alternativeResponse);
+    renderQaItem('7', 'My future direction: physical, mental, financial and personal standards', f.futureDirection);
 
-  // ==========================================
-  // STAGE 4: YOUR NEXT MOVE
-  // ==========================================
-  renderSectionHeader('Stage 4: Your Next Move');
-  const p30 = f.stage4_priority30Days || f.stage4_priority90Days;
-  renderQaItem('1', 'One 30-Day Preparation Priority', p30);
-  renderQaItem('1A', 'Milestone 1', f.stage4_milestone1);
-  renderQaItem('1B', 'Milestone 2', f.stage4_milestone2);
-  renderQaItem('1C', 'Milestone 3', f.stage4_milestone3);
-  renderQaItem('2', 'One Action Within Next 24 Hours', f.stage4_action7Days);
-  renderQaItem('3', 'When Action Will Be Taken', f.stage4_actionTiming);
-  renderQaItem('4', 'Evidence to Tell Whether Action Has Helped', f.stage4_evidence);
+    renderSectionHeader('Stage 4: Setbacks & Personal Standard');
+    renderQaItem('1', 'A setback I can learn from', f.setback);
+    renderQaItem('2', 'My better response next time', f.betterResponse);
+    renderQaItem('3', 'The leadership / personal standard I choose', f.standard);
+    renderQaItem('4', 'A concrete action that demonstrates it', f.demonstratingAction);
+  } else {
+    // ==========================================
+    // STAGE 1: DEFINE THE NEXT STAGE
+    // ==========================================
+    renderSectionHeader('Stage 1: Define the Next Stage');
+    renderQaItem('1', 'Next Stage of Growth', f.stage1_nextStage);
+    renderQaItem('2', 'What This Next Stage Makes Possible', f.stage1_possibility);
+    renderQaItem('3', 'Core Strengths to Carry Forward', f.stage1_strength);
+
+    // ==========================================
+    // STAGE 2: SUCCESS CHANGES THE GAME
+    // ==========================================
+    renderSectionHeader('Stage 2: Success Changes the Game');
+    renderQaItem('1', 'What Changes Most as the Organisation Scales', f.stage2_changes);
+    renderQaItem('2A', 'Demand 1: Leadership & Strategic Altitude', f.stage2_demand1);
+    renderQaItem('2B', 'Demand 2: Executive Accountability & Team Alignment', f.stage2_demand2);
+    renderQaItem('2C', 'Demand 3: Operational Cadence & Strategic Governance', f.stage2_demand3);
+    renderQaItem('3', 'Performance Investment & Capacity Required', f.stage2_investment);
+
+    // ==========================================
+    // STAGE 3: PREPARE FOR PERFORMANCE
+    // ==========================================
+    renderSectionHeader('Stage 3: Prepare for Performance');
+    renderQaItem('1A', 'Founder Capability to Elevate', f.stage3_founderStrength);
+    renderQaItem('1B', 'Founder Performance Standard to Uphold', f.stage3_founderStandard);
+    renderQaItem('2A', 'Executive Leadership Capability Required', f.stage3_teamStrength);
+    renderQaItem('2B', 'Executive Leadership Performance Standard', f.stage3_teamStandard);
+    renderQaItem('3A', 'Organisation System & Architecture to Reinforce', f.stage3_orgStrength);
+    renderQaItem('3B', 'Organisation Investment & Resource Allocation', f.stage3_orgInvestment);
+    renderQaItem('3C', 'Primary Focus Area & Highest Leverage Pivot', f.stage3_focusArea);
+
+    // ==========================================
+    // STAGE 4: YOUR NEXT MOVE
+    // ==========================================
+    renderSectionHeader('Stage 4: Your Next Move');
+    const p30 = f.stage4_priority30Days || f.stage4_priority90Days;
+    renderQaItem('1', 'One 30-Day Preparation Priority', p30);
+    renderQaItem('1A', 'Milestone 1', f.stage4_milestone1);
+    renderQaItem('1B', 'Milestone 2', f.stage4_milestone2);
+    renderQaItem('1C', 'Milestone 3', f.stage4_milestone3);
+    renderQaItem('2', 'One Action Within Next 24 Hours', f.stage4_action7Days);
+    renderQaItem('3', 'When Action Will Be Taken', f.stage4_actionTiming);
+    renderQaItem('4', 'Evidence to Tell Whether Action Has Helped', f.stage4_evidence);
+  }
 
   // ==========================================
   // PARTICIPANT REFLECTIONS & PERSONAL NOTES

@@ -96,3 +96,14 @@ export const RevokeEnrollmentSchema = z.object({
   email: emailSchema,
   reason: z.string().trim().min(1).max(500).default('revoked_by_admin'),
 });
+
+export const ResetProgressEventSchema = z.object({
+  step: z.enum(['orientation', 'stage-1', 'stage-2', 'stage-3', 'stage-4', 'closing']),
+  event: z.enum(['opened', 'completed']),
+});
+
+export const SaveResetWorksheetSchema = z.object({
+  answers: z.record(z.string(), z.string()).default({}),
+  notes: z.string().optional(),
+  final: z.boolean().default(false),
+});

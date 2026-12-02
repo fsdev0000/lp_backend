@@ -37,6 +37,11 @@ import {
   GetVideoPlaybackUseCase,
   UpdateVideoProgressUseCase,
 } from './application/use-cases/learningUseCases';
+import {
+  GetResetProgressUseCase,
+  RecordResetProgressUseCase,
+  SaveResetWorksheetUseCase,
+} from './application/use-cases/resetProgressUseCases';
 import { CoursesModuleConfig, loadCoursesConfig } from './config/courses.config';
 import {
   ICourseRepository,
@@ -44,6 +49,7 @@ import {
   IOtpRepository,
   IPaymentRepository,
   IProgressRepository,
+  IResetWorkbookRepository,
   ISessionRepository,
 } from './domain/repositories/interfaces';
 import {
@@ -60,6 +66,7 @@ import {
   PrismaOtpRepository,
   PrismaPaymentRepository,
   PrismaProgressRepository,
+  PrismaResetWorkbookRepository,
   PrismaSessionRepository,
 } from './infrastructure/persistence/prismaCourseRepositories';
 import {
@@ -76,6 +83,7 @@ export interface CoursesModuleDependencies {
   enrollmentRepo?: IEnrollmentRepository;
   paymentRepo?: IPaymentRepository;
   progressRepo?: IProgressRepository;
+  resetWorkbookRepo?: IResetWorkbookRepository;
   otpRepo?: IOtpRepository;
   sessionRepo?: ISessionRepository;
   emailAdapter?: IEmailDeliveryAdapter;
@@ -93,6 +101,8 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
   const enrollmentRepo = overrides.enrollmentRepo ?? new PrismaEnrollmentRepository(defaultPrisma);
   const paymentRepo = overrides.paymentRepo ?? new PrismaPaymentRepository(defaultPrisma);
   const progressRepo = overrides.progressRepo ?? new PrismaProgressRepository(defaultPrisma);
+  const resetWorkbookRepo =
+    overrides.resetWorkbookRepo ?? new PrismaResetWorkbookRepository(defaultPrisma);
   const otpRepo = overrides.otpRepo ?? new PrismaOtpRepository(defaultPrisma);
   const sessionRepo = overrides.sessionRepo ?? new PrismaSessionRepository(defaultPrisma);
 
@@ -132,7 +142,10 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
     new GetCourseProgressUseCase(courseRepo, enrollmentRepo, progressRepo),
     new UpdateVideoProgressUseCase(courseRepo, enrollmentRepo, progressRepo),
     new CompleteVideoUseCase(courseRepo, enrollmentRepo, progressRepo),
-    new GetCourseVideosUseCase(courseRepo, enrollmentRepo, videoAdapter, storageAdapter, config)
+    new GetCourseVideosUseCase(courseRepo, enrollmentRepo, videoAdapter, storageAdapter, config),
+    new GetResetProgressUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
+    new RecordResetProgressUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
+    new SaveResetWorksheetUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo)
   );
 
   const adminController = new CourseAdminController(

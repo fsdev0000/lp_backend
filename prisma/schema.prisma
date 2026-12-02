@@ -207,6 +207,7 @@ model NewsletterCampaignRecipient {
 
 model MasterclassEnrollment {
   id                    String    @id @default(uuid())
+  courseKey             String    @default("founders-next-move") @map("course_key")
   email                 String
   fullName              String    @map("full_name")
   company               String
@@ -235,6 +236,7 @@ model MasterclassEnrollment {
   bookings              MasterclassBooking[]
 
   @@index([email])
+  @@index([email, courseKey])
   @@index([referralCodeId])
   @@map("masterclass_enrollments")
 }
@@ -263,6 +265,7 @@ model MasterclassReferralCode {
 
 model MasterclassWorkbookSubmission {
   id            String    @id @default(uuid())
+  courseKey     String    @default("founders-next-move") @map("course_key")
   submissionRef String    @unique @map("submission_ref")
   enrollmentId  String?   @map("enrollment_id")
   email         String
@@ -283,12 +286,14 @@ model MasterclassWorkbookSubmission {
   bookings      MasterclassBooking[]
 
   @@index([email])
+  @@index([email, courseKey])
   @@index([submissionRef])
   @@map("masterclass_workbook_submissions")
 }
 
 model MasterclassBooking {
   id               String    @id @default(uuid())
+  courseKey        String    @default("founders-next-move") @map("course_key")
   bookingRef       String    @unique @map("booking_ref")
   enrollmentId     String?   @map("enrollment_id")
   submissionId     String?   @map("submission_id")
@@ -309,6 +314,7 @@ model MasterclassBooking {
   submission       MasterclassWorkbookSubmission? @relation(fields: [submissionId], references: [id], onDelete: SetNull)
 
   @@index([email])
+  @@index([email, courseKey])
   @@map("masterclass_bookings")
 }
 model AttributionVisit {

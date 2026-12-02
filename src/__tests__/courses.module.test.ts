@@ -21,7 +21,9 @@ import {
   IOtpRepository,
   IPaymentRepository,
   IProgressRepository,
+  IResetWorkbookRepository,
   ISessionRepository,
+  ResetWorkbookState,
 } from '../modules/courses/domain/repositories/interfaces';
 import {
   IEmailDeliveryAdapter,
@@ -34,6 +36,8 @@ import {
 import { CoursesModuleConfig } from '../modules/courses/config/courses.config';
 import { NotFoundError } from '../modules/courses/domain/errors/CourseDomainError';
 import { calculateCompletionPercent, normalizeEmail } from '../modules/courses/domain/rules/courseRules';
+import { renderWorksheetReviewHtml } from '../services/masterclassService';
+import { generateMasterclassWorksheetPdf } from '../services/masterclassPdfService';
 
 function createInMemoryHarness() {
   const courses = new Map<string, CourseEntity>();
@@ -46,6 +50,7 @@ function createInMemoryHarness() {
   const videoProgress = new Map<string, VideoProgressEntity>();
   const otps: OtpVerificationEntity[] = [];
   const sessions = new Map<string, CourseSessionEntity>();
+  const resetWorkbooks = new Map<string, ResetWorkbookState>();
   const sentOtpCodes: Array<{ to: string; code: string }> = [];
   const sentConfirmations: Array<{ to: string; courseTitle: string }> = [];
 
@@ -569,12 +574,42 @@ function createInMemoryHarness() {
     async tagCoursePurchaser() {},
   };
 
+  const resetWorkbookRepo: IResetWorkbookRepository = {
+    async findByEmail(courseKey, email) {
+      const clean = normalizeEmail(email);
+      return resetWorkbooks.get(`${courseKey}:${clean}`) ?? null;
+    },
+    async upsertByEmail(input) {
+      const clean = normalizeEmail(input.email);
+      const key = `${input.courseKey}:${clean}`;
+      const existing = resetWorkbooks.get(key);
+      const now = new Date();
+      const row: ResetWorkbookState = {
+        id: existing?.id ?? randomUUID(),
+        courseKey: input.courseKey,
+        submissionRef: existing?.submissionRef ?? `RBD-2026-${Math.floor(1000 + Math.random() * 8999)}`,
+        email: clean,
+        fullName: input.fullName || existing?.fullName || 'Reset Participant',
+        company: input.company || existing?.company || 'Reset by Discipline',
+        status: input.status,
+        currentStage: input.currentStage,
+        formData: JSON.parse(JSON.stringify(input.formData)),
+        personalNotes: JSON.parse(JSON.stringify(input.personalNotes)),
+        lastSavedAt: now,
+        submittedAt: input.submittedAt !== undefined ? input.submittedAt : existing?.submittedAt ?? null,
+      };
+      resetWorkbooks.set(key, row);
+      return row;
+    },
+  };
+
   const mod = createCoursesModule({
     config,
     courseRepo,
     enrollmentRepo,
     paymentRepo,
     progressRepo,
+    resetWorkbookRepo,
     otpRepo,
     sessionRepo,
     emailAdapter,
@@ -596,6 +631,7 @@ function createInMemoryHarness() {
     mod,
     otps,
     sessions,
+    resetWorkbooks,
     sentOtpCodes,
     sentConfirmations,
     enrollments,
@@ -937,5 +973,298 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .expect(401);
     expect(expiredRes.body.error).toBe('SESSION_EXPIRED');
     expect(expiredRes.body.videos).toBeUndefined();
+  });
+
+  it('enforces BE-3 ordered progress, worksheet autosave, 400 missing keys, cross-browser resume, plain-text limits & review PDF rendering', async () => {
+    const { app, resetWorkbooks, sentOtpCodes } = createInMemoryHarness();
+
+    // OpenAPI includes BE-3 progress, worksheet & review paths
+    const specRes = await request(app).get('/api/courses/openapi.json').expect(200);
+    expect(specRes.body.paths['/courses/reset-by-discipline/progress']).toBeDefined();
+    expect(specRes.body.paths['/courses/reset-by-discipline/worksheets/{stage}']).toBeDefined();
+    expect(specRes.body.paths['/admin/courses/reset-by-discipline/review/{ref}']).toBeDefined();
+
+    // Create & publish reset-by-discipline
+    const courseRes = await request(app)
+      .post('/api/v1/admin/courses')
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        slug: 'reset-by-discipline',
+        title: 'Reset by Discipline',
+        description: 'Recorded masterclass by Mr. Lionel Eersteling',
+        priceMinor: 25000,
+        currency: 'usd',
+        accessType: 'PAID',
+      })
+      .expect(201);
+    const courseId = courseRes.body.data.id;
+
+    const secRes = await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/sections`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ sectionKey: 'course-steps', title: 'Steps', sortOrder: 1 })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/sections/${secRes.body.data.id}/videos`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        videoKey: 'orientation',
+        title: 'Orientation',
+        providerVideoRef: 'reset-by-discipline/orientation.mp4',
+        durationSeconds: 143,
+        sortOrder: 1,
+      })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/publish`)
+      .set('x-staff-token', 'lionel-admin')
+      .expect(200);
+
+    // 1. Unauthenticated -> 401; Authenticated unpaid -> 403 COURSE_NOT_ENTITLED
+    await request(app).get('/api/courses/reset-by-discipline/progress').expect(401);
+
+    const email = 'reset-learner@company.com';
+    await request(app).post('/api/courses/auth/request-otp').send({ email }).expect(200);
+    const verify1 = await request(app)
+      .post('/api/courses/auth/verify-otp')
+      .send({ email, code: sentOtpCodes[sentOtpCodes.length - 1].code })
+      .expect(200);
+    const tokenBrowserA = verify1.body.sessionToken as string;
+
+    await request(app)
+      .get('/api/courses/reset-by-discipline/progress')
+      .set('Authorization', `Bearer ${tokenBrowserA}`)
+      .expect(403);
+
+    // Grant access
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/enrollments/grant`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ email, fullName: 'Sander Founder', company: 'Founder Co' })
+      .expect(201);
+
+    // 2. Initial progress: orientation open only, percent 0
+    const initProg = await request(app)
+      .get('/api/courses/reset-by-discipline/progress')
+      .set('Authorization', `Bearer ${tokenBrowserA}`)
+      .expect(200);
+    expect(initProg.body.lastStep).toBe('orientation');
+    expect(initProg.body.completedSteps).toEqual([]);
+    expect(initProg.body.openSteps).toEqual(['orientation']);
+    expect(initProg.body.percent).toBe(0);
+
+    // 3. Stage 1 is locked before orientation is completed -> 403 STEP_LOCKED
+    const lockedStage1 = await request(app)
+      .put('/api/courses/reset-by-discipline/progress')
+      .set('Authorization', `Bearer ${tokenBrowserA}`)
+      .send({ step: 'stage-1', event: 'opened' })
+      .expect(403);
+    expect(lockedStage1.body.error).toBe('STEP_LOCKED');
+
+    const lockedWs = await request(app)
+      .put('/api/courses/reset-by-discipline/worksheets/1')
+      .set('Authorization', `Bearer ${tokenBrowserA}`)
+      .send({ answers: { focusArea: 'Health' }, final: false })
+      .expect(403);
+    expect(lockedWs.body.error).toBe('STEP_LOCKED');
+
+    // 4. Complete orientation ("Let's Begin") -> unlocks stage-1, percent = round(1/6 * 100) = 17
+    const afterOrientation = await request(app)
+      .put('/api/courses/reset-by-discipline/progress')
+      .set('Authorization', `Bearer ${tokenBrowserA}`)
+      .send({ step: 'orientation', event: 'completed' })
+      .expect(200);
+    expect(afterOrientation.body.completedSteps).toEqual(['orientation']);
+    expect(afterOrientation.body.openSteps).toEqual(['orientation', 'stage-1']);
+    expect(afterOrientation.body.percent).toBe(17);
+
+    // 5. Stage 1 autosave draft (final: false) + HTML stripped + persists across reload
+    await request(app)
+      .put('/api/courses/reset-by-discipline/worksheets/1')
+      .set('Authorization', `Bearer ${tokenBrowserA}`)
+      .send({
+        answers: {
+          focusArea: '<p>Morning execution discipline</p>',
+          currentPattern: 'Checking email before deep work',
+        },
+        notes: '<b>Need a firmer boundary</b>',
+        final: false,
+      })
+      .expect(200);
+
+    const reloadProg = await request(app)
+      .get('/api/courses/reset-by-discipline/progress')
+      .set('Authorization', `Bearer ${tokenBrowserA}`)
+      .expect(200);
+    expect(reloadProg.body.worksheets['stage-1'].answers.focusArea).toBe('Morning execution discipline');
+    expect(reloadProg.body.worksheets['stage-1'].notes).toBe('Need a firmer boundary');
+    expect(reloadProg.body.completedSteps).toEqual(['orientation']);
+
+    // 6. Plain-text length limits enforced (2,000 field / 5,000 notes)
+    await request(app)
+      .put('/api/courses/reset-by-discipline/worksheets/1')
+      .set('Authorization', `Bearer ${tokenBrowserA}`)
+      .send({ answers: { focusArea: 'x'.repeat(2001) }, final: false })
+      .expect(400);
+    await request(app)
+      .put('/api/courses/reset-by-discipline/worksheets/1')
+      .set('Authorization', `Bearer ${tokenBrowserA}`)
+      .send({ answers: {}, notes: 'n'.repeat(5001), final: false })
+      .expect(400);
+
+    // 7. Save & Continue (final: true) with empty sevenDayAction -> 400 with missingKeys
+    const missingRes = await request(app)
+      .put('/api/courses/reset-by-discipline/worksheets/1')
+      .set('Authorization', `Bearer ${tokenBrowserA}`)
+      .send({
+        answers: {
+          focusArea: 'Morning execution discipline',
+          currentPattern: 'Checking email before deep work',
+        },
+        final: true,
+      })
+      .expect(400);
+    expect(missingRes.body.error).toBe('MISSING_REQUIRED_FIELDS');
+    expect(missingRes.body.missingKeys).toEqual(['sevenDayAction']);
+
+    // 8. Complete stage-1 -> appears in completedSteps, unlocks stage-2, percent = 33
+    const stage1Done = await request(app)
+      .put('/api/courses/reset-by-discipline/worksheets/1')
+      .set('Authorization', `Bearer ${tokenBrowserA}`)
+      .send({
+        answers: {
+          focusArea: 'Morning execution discipline',
+          currentPattern: 'Checking email before deep work',
+          sevenDayAction: 'No inbox before 10:00 AM',
+        },
+        notes: 'Stage 1 reflection',
+        final: true,
+      })
+      .expect(200);
+    expect(stage1Done.body.completedSteps).toEqual(['orientation', 'stage-1']);
+    expect(stage1Done.body.openSteps).toEqual(['orientation', 'stage-1', 'stage-2']);
+    expect(stage1Done.body.percent).toBe(33);
+
+    // Open stage-2 on Browser A
+    await request(app)
+      .put('/api/courses/reset-by-discipline/progress')
+      .set('Authorization', `Bearer ${tokenBrowserA}`)
+      .send({ step: 'stage-2', event: 'opened' })
+      .expect(200);
+
+    // 9. Cross-browser resume: fresh login (Browser B) lands on stage-2 with stage-1 answers
+    await request(app).post('/api/courses/auth/request-otp').send({ email }).expect(200);
+    const verify2 = await request(app)
+      .post('/api/courses/auth/verify-otp')
+      .send({ email, code: sentOtpCodes[sentOtpCodes.length - 1].code })
+      .expect(200);
+    const tokenBrowserB = verify2.body.sessionToken as string;
+
+    const resumeB = await request(app)
+      .get('/api/courses/reset-by-discipline/progress')
+      .set('Authorization', `Bearer ${tokenBrowserB}`)
+      .expect(200);
+    expect(resumeB.body.lastStep).toBe('stage-2');
+    expect(resumeB.body.completedSteps).toEqual(['orientation', 'stage-1']);
+    expect(resumeB.body.worksheets['stage-1'].answers).toEqual({
+      focusArea: 'Morning execution discipline',
+      currentPattern: 'Checking email before deep work',
+      sevenDayAction: 'No inbox before 10:00 AM',
+    });
+
+    // 10. Complete stages 2, 3, 4 & closing -> percent = 100
+    await request(app)
+      .put('/api/courses/reset-by-discipline/worksheets/2')
+      .set('Authorization', `Bearer ${tokenBrowserB}`)
+      .send({
+        answers: {
+          chosenAction: 'No inbox before 10:00 AM',
+          routineWhen: '07:30 daily',
+          routineWhere: 'Home office',
+          minimumVersion: 'Phone outside office for 45 mins',
+          reviewPoint: 'Friday 16:00',
+          likelyObstacle: 'Urgent Slack pings',
+          obstacleResponse: 'Batch reply at 10:00',
+        },
+        final: true,
+      })
+      .expect(200);
+
+    await request(app)
+      .put('/api/courses/reset-by-discipline/worksheets/3')
+      .set('Authorization', `Bearer ${tokenBrowserB}`)
+      .send({
+        answers: {
+          timeLeaks: 'Ad-hoc calls',
+          priority1: 'Product roadmap',
+          priority2: 'Key hiring',
+          priority3: 'Daily movement',
+          trigger: 'Fatigue after lunch',
+          alternativeResponse: '10-minute walk',
+          futureDirection: 'Calm, focused executive health and output',
+        },
+        final: true,
+      })
+      .expect(200);
+
+    await request(app)
+      .put('/api/courses/reset-by-discipline/worksheets/4')
+      .set('Authorization', `Bearer ${tokenBrowserB}`)
+      .send({
+        answers: {
+          setback: 'Missed Q3 target week',
+          betterResponse: 'Reset same day instead of next Monday',
+          standard: 'Keep promises to myself first',
+          demonstratingAction: 'Complete weekly review every Friday',
+        },
+        final: true,
+      })
+      .expect(200);
+
+    const allComplete = await request(app)
+      .put('/api/courses/reset-by-discipline/progress')
+      .set('Authorization', `Bearer ${tokenBrowserB}`)
+      .send({ step: 'closing', event: 'completed' })
+      .expect(200);
+    expect(allComplete.body.percent).toBe(100);
+    expect(allComplete.body.completedSteps).toEqual([
+      'orientation',
+      'stage-1',
+      'stage-2',
+      'stage-3',
+      'stage-4',
+      'closing',
+    ]);
+
+    // 11. Stored row uses courseKey='reset-by-discipline' and renders clean Lionel HTML & PDF without _progress leak
+    const storedRow = resetWorkbooks.get(`reset-by-discipline:${email}`)!;
+    expect(storedRow.courseKey).toBe('reset-by-discipline');
+    expect(storedRow.status).toBe('submitted');
+
+    const html = renderWorksheetReviewHtml(storedRow.submissionRef, {
+      submission: storedRow,
+      booking: null,
+      enrollment: null,
+      recentSubmissions: [storedRow],
+      searchRef: storedRow.submissionRef,
+      found: true,
+    });
+    expect(html).toContain('The life or work area I want to focus on');
+    expect(html).toContain('Morning execution discipline');
+    expect(html).not.toContain('_progress');
+
+    const pdfBuffer = generateMasterclassWorksheetPdf({
+      courseKey: storedRow.courseKey,
+      submissionRef: storedRow.submissionRef,
+      fullName: storedRow.fullName,
+      email: storedRow.email,
+      company: storedRow.company,
+      formData: storedRow.formData,
+      personalNotes: storedRow.personalNotes,
+    });
+    const pdfText = pdfBuffer.toString('utf8');
+    expect(pdfText.startsWith('%PDF-1.4')).toBe(true);
+    expect(pdfText).toContain('Reset by Discipline');
+    expect(pdfText).not.toContain('_progress');
   });
 });

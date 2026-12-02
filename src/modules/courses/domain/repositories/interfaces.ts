@@ -234,3 +234,33 @@ export interface ISessionRepository {
   touchLastSeen(sessionId: string, now: Date): Promise<void>;
   revokeSession(sessionId: string, reason: string, now: Date): Promise<void>;
 }
+
+export interface ResetWorkbookState {
+  id: string;
+  courseKey: string;
+  submissionRef: string;
+  email: string;
+  fullName: string;
+  company: string;
+  status: string;
+  currentStage: number;
+  formData: Record<string, unknown>;
+  personalNotes: Record<string, unknown>;
+  lastSavedAt: Date;
+  submittedAt: Date | null;
+}
+
+export interface IResetWorkbookRepository {
+  findByEmail(courseKey: string, email: string): Promise<ResetWorkbookState | null>;
+  upsertByEmail(input: {
+    courseKey: string;
+    email: string;
+    fullName?: string;
+    company?: string;
+    status: string;
+    currentStage: number;
+    formData: Record<string, unknown>;
+    personalNotes: Record<string, unknown>;
+    submittedAt?: Date | null;
+  }): Promise<ResetWorkbookState>;
+}

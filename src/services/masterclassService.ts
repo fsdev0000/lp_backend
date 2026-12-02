@@ -1104,6 +1104,7 @@ export async function saveDraft(payload: MasterclassDraftPayload) {
 
   const existingSubmission = await prisma.masterclassWorkbookSubmission.findFirst({
     where: {
+      courseKey: 'founders-next-move',
       email: { equals: normalizedEmail, mode: 'insensitive' },
       status: 'draft',
     },
@@ -1185,6 +1186,7 @@ export async function getDraft(email: string) {
 
   const draft = await prisma.masterclassWorkbookSubmission.findFirst({
     where: {
+      courseKey: 'founders-next-move',
       email: { equals: normalizedEmail, mode: 'insensitive' },
     },
     orderBy: { updatedAt: 'desc' },
@@ -1255,6 +1257,7 @@ export async function submitWorkbook(payload: MasterclassWorkbookSubmissionPaylo
   // Check if draft exists to convert to submitted
   const existingDraft = await prisma.masterclassWorkbookSubmission.findFirst({
     where: {
+      courseKey: 'founders-next-move',
       email: { equals: normalizedEmail, mode: 'insensitive' },
       status: 'draft',
     },
@@ -2319,6 +2322,10 @@ function buildMasterclassStaffBriefingHtml(data: {
     'stage3_orgStrength', 'stage3_orgInvestment', 'stage3_focusArea',
     'stage4_priority30Days', 'stage4_priority90Days', 'stage4_milestone1', 'stage4_milestone2', 'stage4_milestone3',
     'stage4_action7Days', 'stage4_actionTiming', 'stage4_evidence',
+    'focusArea', 'currentPattern', 'sevenDayAction',
+    'chosenAction', 'routineWhen', 'routineWhere', 'minimumVersion', 'reviewPoint', 'likelyObstacle', 'obstacleResponse',
+    'timeLeaks', 'priority1', 'priority2', 'priority3', 'trigger', 'alternativeResponse', 'futureDirection',
+    'setback', 'betterResponse', 'standard', 'demonstratingAction',
   ]);
 
   let extraRows = '';
@@ -4062,7 +4069,10 @@ export async function getMasterclassAppConfig(email?: string, ref?: string, sess
       let latestSubmission = enrollment.submissions[0] || null;
       if (!latestSubmission) {
         latestSubmission = await prisma.masterclassWorkbookSubmission.findFirst({
-          where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+          where: {
+            courseKey: 'founders-next-move',
+            email: { equals: normalizedEmail, mode: 'insensitive' },
+          },
           orderBy: { updatedAt: 'desc' },
         });
       }
@@ -4152,7 +4162,10 @@ export async function getMasterclassAppConfig(email?: string, ref?: string, sess
 
     // Check if participant has submission records even without active enrollment
     const submissionOnly = await prisma.masterclassWorkbookSubmission.findFirst({
-      where: { email: { equals: normalizedEmail, mode: 'insensitive' } },
+      where: {
+        courseKey: 'founders-next-move',
+        email: { equals: normalizedEmail, mode: 'insensitive' },
+      },
       orderBy: { updatedAt: 'desc' },
     });
 
@@ -4475,7 +4488,15 @@ export async function getMasterclassWorksheetPdfBuffer(
     }
   }
 
+  // Strip internal progress/plan/review metadata so it never leaks into PDFs or review UI
+  if (parsedFormData && typeof parsedFormData === 'object') {
+    delete parsedFormData._progress;
+    delete parsedFormData._plan;
+    delete parsedFormData._review;
+  }
+
   const buffer = generateMasterclassWorksheetPdf({
+    courseKey: submission?.courseKey,
     submissionRef: submission?.submissionRef || booking?.bookingRef || worksheetIdOrRef,
     fullName: submission?.fullName || booking?.fullName || enrollment?.fullName || 'Masterclass Participant',
     email: submission?.email || booking?.email || enrollment?.email || '',
@@ -4532,7 +4553,12 @@ export function renderWorksheetReviewHtml(searchRef: string, dossier: WorksheetR
     }
   }
 
-  const f = submission?.formData || {};
+  const isResetCourse = submission?.courseKey === 'reset-by-discipline';
+  const rawForm = submission?.formData && typeof submission.formData === 'object' ? submission.formData : {};
+  const f: Record<string, any> = { ...rawForm };
+  delete f._progress;
+  delete f._plan;
+  delete f._review;
   const notes = submission?.personalNotes || {};
 
   const replyMailto = `mailto:${encodeURIComponent(email)}?subject=${encodeURIComponent(
@@ -4563,6 +4589,10 @@ export function renderWorksheetReviewHtml(searchRef: string, dossier: WorksheetR
     'stage3_orgStrength', 'stage3_orgInvestment', 'stage3_focusArea',
     'stage4_priority90Days', 'stage4_milestone1', 'stage4_milestone2', 'stage4_milestone3',
     'stage4_action7Days', 'stage4_actionTiming', 'stage4_evidence',
+    'focusArea', 'currentPattern', 'sevenDayAction',
+    'chosenAction', 'routineWhen', 'routineWhere', 'minimumVersion', 'reviewPoint', 'likelyObstacle', 'obstacleResponse',
+    'timeLeaks', 'priority1', 'priority2', 'priority3', 'trigger', 'alternativeResponse', 'futureDirection',
+    'setback', 'betterResponse', 'standard', 'demonstratingAction',
   ]);
 
   let extraFieldsHtml = '';
@@ -5499,6 +5529,68 @@ export function renderWorksheetReviewHtml(searchRef: string, dossier: WorksheetR
       </div>
     </section>
 
+    ${isResetCourse ? `
+    <!-- RESET BY DISCIPLINE STAGE 1 -->
+    <article class="stage-card">
+      <header class="stage-card-header">
+        <span class="stage-tag">Stage 1</span>
+        <h2 class="stage-title">Focus &amp; Pattern</h2>
+      </header>
+      <div class="stage-content">
+        ${renderDossierField('1.', 'The life or work area I want to focus on', f.focusArea)}
+        ${renderDossierField('2.', 'My current pattern and its cost', f.currentPattern)}
+        ${renderDossierField('3.', 'One small, realistic action to repeat for 7 days', f.sevenDayAction)}
+      </div>
+    </article>
+
+    <!-- RESET BY DISCIPLINE STAGE 2 -->
+    <article class="stage-card">
+      <header class="stage-card-header">
+        <span class="stage-tag">Stage 2</span>
+        <h2 class="stage-title">Routine &amp; Obstacle Plan</h2>
+      </header>
+      <div class="stage-content">
+        ${renderDossierField('1.', 'My chosen action from Stage 1', f.chosenAction)}
+        ${renderDossierField('2.', 'Routine / when I will do it', f.routineWhen)}
+        ${renderDossierField('3.', 'Where I will do it', f.routineWhere)}
+        ${renderDossierField('4.', 'My minimum manageable version', f.minimumVersion)}
+        ${renderDossierField('5.', 'My review point', f.reviewPoint)}
+        ${renderDossierField('6.', 'Likely obstacle / where effort drops', f.likelyObstacle)}
+        ${renderDossierField('7.', 'My response when this happens', f.obstacleResponse)}
+      </div>
+    </article>
+
+    <!-- RESET BY DISCIPLINE STAGE 3 -->
+    <article class="stage-card">
+      <header class="stage-card-header">
+        <span class="stage-tag">Stage 3</span>
+        <h2 class="stage-title">Time, Triggers &amp; Direction</h2>
+      </header>
+      <div class="stage-content">
+        ${renderDossierField('1.', 'My time leaks / where attention is being lost', f.timeLeaks)}
+        ${renderDossierField('2.', 'Weekly priority 1', f.priority1)}
+        ${renderDossierField('3.', 'Weekly priority 2', f.priority2)}
+        ${renderDossierField('4.', 'Weekly priority 3', f.priority3)}
+        ${renderDossierField('5.', 'The trigger I notice', f.trigger)}
+        ${renderDossierField('6.', 'The alternative response I choose', f.alternativeResponse)}
+        ${renderDossierField('7.', 'My future direction: physical, mental, financial and personal standards', f.futureDirection)}
+      </div>
+    </article>
+
+    <!-- RESET BY DISCIPLINE STAGE 4 -->
+    <article class="stage-card">
+      <header class="stage-card-header">
+        <span class="stage-tag">Stage 4</span>
+        <h2 class="stage-title">Setbacks &amp; Personal Standard</h2>
+      </header>
+      <div class="stage-content">
+        ${renderDossierField('1.', 'A setback I can learn from', f.setback)}
+        ${renderDossierField('2.', 'My better response next time', f.betterResponse)}
+        ${renderDossierField('3.', 'The leadership / personal standard I choose', f.standard)}
+        ${renderDossierField('4.', 'A concrete action that demonstrates it', f.demonstratingAction)}
+      </div>
+    </article>
+    ` : `
     <!-- STAGE 1 -->
     <article class="stage-card">
       <header class="stage-card-header">
@@ -5560,6 +5652,7 @@ export function renderWorksheetReviewHtml(searchRef: string, dossier: WorksheetR
         ${renderDossierField('•', 'Evidence to Tell Whether Action Has Helped', f.stage4_evidence)}
       </div>
     </article>
+    `}
 
     ${notesHtml
       ? `

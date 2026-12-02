@@ -50,6 +50,9 @@ export function createCoursesRouters(deps: {
   coursesRouter.get('/my-courses', requireCourseSession, deps.learningController.myCourses);
   coursesRouter.post('/videos/:videoId/progress', requireCourseSession, deps.learningController.updateVideoProgress);
   coursesRouter.post('/videos/:videoId/complete', requireCourseSession, deps.learningController.completeVideo);
+  coursesRouter.get('/reset-by-discipline/progress', requireCourseSession, deps.learningController.getResetProgress);
+  coursesRouter.put('/reset-by-discipline/progress', requireCourseSession, deps.learningController.recordResetProgress);
+  coursesRouter.put('/reset-by-discipline/worksheets/:stage', requireCourseSession, deps.learningController.saveResetWorksheet);
 
   // 3. Course Slug & Per-Course Operations
   coursesRouter.get('/:slug', deps.catalogController.getBySlug);
@@ -74,6 +77,7 @@ export function createCoursesRouters(deps: {
   coursesAdminRouter.post('/:id/resources', requireCourseEditor, deps.adminController.createResource);
   coursesAdminRouter.post('/:id/enrollments/grant', requireSuperOrAdmin, deps.adminController.grantEnrollment);
   coursesAdminRouter.post('/:id/enrollments/revoke', requireSuperOrAdmin, deps.adminController.revokeEnrollment);
+  coursesAdminRouter.get('/reset-by-discipline/review/:ref', requireSuperOrAdmin, deps.adminController.reviewResetWorksheet);
 
   return { coursesRouter, coursesAdminRouter };
 }

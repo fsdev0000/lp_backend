@@ -1,7 +1,12 @@
 import { Request, Response } from 'express';
 import { ZodError } from 'zod';
 import { CoursesModuleConfig } from '../../config/courses.config';
-import { CourseDomainError } from '../../domain/errors/CourseDomainError';
+import { CourseDomainError, MissingRequiredFieldsError } from '../../domain/errors/CourseDomainError';
+import {
+  getMasterclassWorksheetPdfBuffer,
+  getWorksheetReviewDossier,
+  renderWorksheetReviewHtml,
+} from '../../../../services/masterclassService';
 import {
   ArchiveCourseUseCase,
   CreateCourseUseCase,
@@ -32,6 +37,11 @@ import {
   UpdateVideoProgressUseCase,
 } from '../../application/use-cases/learningUseCases';
 import {
+  GetResetProgressUseCase,
+  RecordResetProgressUseCase,
+  SaveResetWorksheetUseCase,
+} from '../../application/use-cases/resetProgressUseCases';
+import {
   CreateCheckoutSchema,
   CreateCourseSchema,
   CreateResourceSchema,
@@ -39,7 +49,9 @@ import {
   CreateVideoSchema,
   ManualGrantSchema,
   RequestOtpSchema,
+  ResetProgressEventSchema,
   RevokeEnrollmentSchema,
+  SaveResetWorksheetSchema,
   UpdateCourseSchema,
   UpdateSectionSchema,
   UpdateVideoProgressSchema,
@@ -58,6 +70,7 @@ export function handleCourseError(res: Response, err: unknown): void {
       success: false,
       error: err.code,
       message: err.message,
+      ...(err instanceof MissingRequiredFieldsError ? { missingKeys: err.missingKeys } : {}),
       ...(err.details ? { details: err.details } : {}),
     });
     return;
@@ -220,7 +233,10 @@ export class CourseLearningController {
     private readonly progressUC: GetCourseProgressUseCase,
     private readonly updateProgressUC: UpdateVideoProgressUseCase,
     private readonly completeVideoUC: CompleteVideoUseCase,
-    private readonly courseVideosUC: GetCourseVideosUseCase
+    private readonly courseVideosUC: GetCourseVideosUseCase,
+    private readonly getResetProgressUC: GetResetProgressUseCase,
+    private readonly recordResetProgressUC: RecordResetProgressUseCase,
+    private readonly saveResetWorksheetUC: SaveResetWorksheetUseCase
   ) {}
 
   myCourses = async (req: Request, res: Response) => {
@@ -307,6 +323,48 @@ export class CourseLearningController {
         email: req.courseSession!.email,
       });
       res.status(200).json({ success: true, data });
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
+
+  getResetProgress = async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const data = await this.getResetProgressUC.execute(req.courseSession!.email);
+      res.status(200).json({ success: true, ...data });
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
+
+  recordResetProgress = async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const body = ResetProgressEventSchema.parse(req.body || {});
+      const data = await this.recordResetProgressUC.execute({
+        email: req.courseSession!.email,
+        step: body.step,
+        event: body.event,
+      });
+      res.status(200).json({ success: true, ...data });
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
+
+  saveResetWorksheet = async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const body = SaveResetWorksheetSchema.parse(req.body || {});
+      const data = await this.saveResetWorksheetUC.execute({
+        email: req.courseSession!.email,
+        stageRaw: paramStr(req, 'stage'),
+        answers: body.answers,
+        notes: body.notes,
+        final: body.final,
+      });
+      res.status(200).json({ success: true, ...data });
     } catch (err) {
       handleCourseError(res, err);
     }
@@ -463,6 +521,36 @@ export class CourseAdminController {
         reason: body.reason,
       });
       res.status(200).json({ success: true, data });
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
+
+  reviewResetWorksheet = async (req: Request, res: Response) => {
+    try {
+      res.setHeader('Cache-Control', 'private, no-store');
+      const ref = paramStr(req, 'ref');
+      if (req.query.format === 'pdf') {
+        const pdf = await getMasterclassWorksheetPdfBuffer(ref);
+        if (!pdf || pdf.submission?.courseKey !== 'reset-by-discipline') {
+          res.status(404).json({ success: false, error: 'NOT_FOUND', message: 'Reset worksheet submission not found.' });
+          return;
+        }
+        res.setHeader('Content-Type', 'application/pdf');
+        res.setHeader('Content-Disposition', `attachment; filename="${pdf.filename}"`);
+        res.setHeader('Content-Length', pdf.buffer.length);
+        res.end(pdf.buffer);
+        return;
+      }
+
+      const dossier = await getWorksheetReviewDossier(ref);
+      if (!dossier.submission || dossier.submission.courseKey !== 'reset-by-discipline') {
+        res.status(404).json({ success: false, error: 'NOT_FOUND', message: 'Reset worksheet submission not found.' });
+        return;
+      }
+      const html = renderWorksheetReviewHtml(ref, dossier);
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.status(200).send(html);
     } catch (err) {
       handleCourseError(res, err);
     }

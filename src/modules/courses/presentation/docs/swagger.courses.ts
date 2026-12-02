@@ -494,6 +494,92 @@ export const coursesSwaggerPaths: Record<string, any> = {
     },
   },
 
+  '/courses/reset-by-discipline/progress': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'Get Reset by Discipline progress, open steps, saved worksheets, notes, 30-Day Plan & Day 30 review status',
+      security: customerSecurity,
+      responses: {
+        200: {
+          description: 'Single resume payload with lastStep, completedSteps, openSteps, percent, worksheets, plan & review',
+        },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+      },
+    },
+    put: {
+      tags: [TAG_LEARNING],
+      summary: 'Record Reset by Discipline step opened or completed event',
+      description:
+        'Steps unlock in strict order (orientation, stage-1, stage-2, stage-3, stage-4, closing). Returns 403 STEP_LOCKED if step is not open yet.',
+      security: customerSecurity,
+      requestBody: jsonBody({
+        type: 'object',
+        required: ['step', 'event'],
+        properties: {
+          step: { type: 'string', enum: ['orientation', 'stage-1', 'stage-2', 'stage-3', 'stage-4', 'closing'] },
+          event: { type: 'string', enum: ['opened', 'completed'] },
+        },
+      }),
+      responses: {
+        200: { description: 'Updated progress snapshot with openSteps and percent' },
+        400: errResp('All required stage fields must be completed before marking stage completed.', 'MISSING_REQUIRED_FIELDS'),
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Step is locked until the previous step is completed.', 'STEP_LOCKED'),
+      },
+    },
+  },
+
+  '/courses/reset-by-discipline/worksheets/{stage}': {
+    put: {
+      tags: [TAG_LEARNING],
+      summary: 'Autosave draft or complete Reset by Discipline Stage 1-4 worksheet and notes',
+      description:
+        'Stores plain-text answers (<= 2000 chars per field) and notes (<= 5000 chars) into MasterclassWorkbookSubmission (courseKey = reset-by-discipline). When final=true, requires every key for that stage or returns 400 with missingKeys.',
+      security: customerSecurity,
+      parameters: [
+        {
+          name: 'stage',
+          in: 'path',
+          required: true,
+          schema: { type: 'string', enum: ['1', '2', '3', '4', 'stage-1', 'stage-2', 'stage-3', 'stage-4'] },
+          description: 'Stage number (1-4)',
+        },
+      ],
+      requestBody: jsonBody({
+        type: 'object',
+        properties: {
+          answers: { type: 'object', additionalProperties: { type: 'string', maxLength: 2000 } },
+          notes: { type: 'string', maxLength: 5000 },
+          final: { type: 'boolean', default: false },
+        },
+      }),
+      responses: {
+        200: { description: 'Updated progress snapshot with saved stage answers and notes' },
+        400: errResp('Validation error or missing required keys when final=true.', 'MISSING_REQUIRED_FIELDS'),
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Stage is locked until the previous step is completed.', 'STEP_LOCKED'),
+      },
+    },
+  },
+
+  '/admin/courses/reset-by-discipline/review/{ref}': {
+    get: {
+      tags: [TAG_ADMIN],
+      summary: 'View Reset by Discipline participant worksheet dossier HTML or download PDF (Lionel/Admin only)',
+      security: staffSecurity,
+      parameters: [
+        { name: 'ref', in: 'path', required: true, schema: { type: 'string', example: 'RBD-2026-1001' } },
+        { name: 'format', in: 'query', required: false, schema: { type: 'string', enum: ['html', 'pdf'] } },
+      ],
+      responses: {
+        200: { description: 'HTML review dossier or application/pdf worksheet dossier' },
+        401: errResp('Founder/Admin CRM authentication required.', 'UNAUTHORIZED'),
+        404: errResp('Reset worksheet submission not found.', 'NOT_FOUND'),
+      },
+    },
+  },
+
   '/admin/courses': {
     get: {
       tags: [TAG_ADMIN],

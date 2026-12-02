@@ -18,6 +18,15 @@ export class ValidationError extends CourseDomainError {
   }
 }
 
+export class MissingRequiredFieldsError extends CourseDomainError {
+  public readonly missingKeys: string[];
+
+  constructor(missingKeys: string[], message = 'All required fields for this stage must be completed.') {
+    super(400, 'MISSING_REQUIRED_FIELDS', message, { missingKeys });
+    this.missingKeys = missingKeys;
+  }
+}
+
 export class OtpInvalidError extends CourseDomainError {
   constructor(message = 'The verification code is invalid or has expired.') {
     super(401, 'OTP_INVALID_OR_EXPIRED', message);
@@ -56,6 +65,12 @@ export class CourseNotEntitledError extends CourseDomainError {
 export class ForbiddenError extends CourseDomainError {
   constructor(message = 'You do not have permission to perform this action.') {
     super(403, 'FORBIDDEN', message);
+  }
+}
+
+export class StepLockedError extends CourseDomainError {
+  constructor(step: string) {
+    super(403, 'STEP_LOCKED', `Step "${step}" is locked until the previous step is completed.`, { step });
   }
 }
 
