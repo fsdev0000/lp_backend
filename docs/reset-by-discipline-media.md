@@ -1,0 +1,58 @@
+# Reset by Discipline — Video & Thumbnail Media Guide
+
+This note explains where the 6 **Reset by Discipline** videos and thumbnails live in private Supabase Storage, their required encoding specifications, and how to replace an asset without code or database changes.
+
+---
+
+## 1. Storage Bucket & Folder Layout
+
+- **Supabase Storage bucket:** `masterclass` (private bucket; configurable via `COURSES_STORAGE_BUCKET`, defaults to `masterclass`).
+- **Folder prefix:** `reset-by-discipline/`
+- **Endpoint serving signed URLs:** `GET /api/courses/reset-by-discipline/videos` (and `/api/v1/courses/reset-by-discipline/videos`), requiring an active participant session (`lp_course_session` cookie or `Authorization: Bearer <token>`) and an active paid enrollment. Signed URLs expire in at most **6 hours** (`21600` seconds).
+
+| Order | Step (`videoKey`) | Title | Duration | Private Video Object Key | Private Thumbnail Object Key |
+|---|---|---|---|---|---|
+| 1 | `orientation` | Orientation | `2:23` (`143`s) | `reset-by-discipline/orientation.mp4` | `reset-by-discipline/orientation.webp` |
+| 2 | `stage-1` | Stage 1 | `3:48` (`228`s) | `reset-by-discipline/stage-1.mp4` | `reset-by-discipline/stage-1.webp` |
+| 3 | `stage-2` | Stage 2 | `3:11` (`191`s) | `reset-by-discipline/stage-2.mp4` | `reset-by-discipline/stage-2.webp` |
+| 4 | `stage-3` | Stage 3 | `2:53` (`173`s) | `reset-by-discipline/stage-3.mp4` | `reset-by-discipline/stage-3.webp` |
+| 5 | `stage-4` | Stage 4 | `2:32` (`152`s) | `reset-by-discipline/stage-4.mp4` | `reset-by-discipline/stage-4.webp` |
+| 6 | `closing` | Closing | `2:19` (`139`s) | `reset-by-discipline/closing.mp4` | `reset-by-discipline/closing.webp` |
+
+---
+
+## 2. Media Encoding Specifications
+
+1. **Videos (`.mp4`)**
+   - Container: **MP4**
+   - Video codec: **H.264** (`libx264`, `-pix_fmt yuv420p` for universal browser & iPhone Safari compatibility)
+   - Audio codec: **AAC** (`aac`, stereo, 44.1kHz or 48kHz)
+   - **`moov` atom at the start of the file (`faststart`):** required so playback starts immediately on desktop Chrome and iPhone Safari.
+
+   Reference `ffmpeg` command:
+   ```bash
+   ffmpeg -i input.mov \
+     -c:v libx264 -profile:v high -level 4.1 -pix_fmt yuv420p -preset slow -crf 20 \
+     -c:a aac -b:a 128k -ar 48000 \
+     -movflags +faststart \
+     orientation.mp4
+   ```
+
+2. **Thumbnails (`.webp` or `.jpg`)**
+   - Resolution: **1920×1080** (16:9)
+   - Format: **WebP** (`.webp`) or **JPG** (`.jpg`)
+   - Size: **under 200 KB** each
+
+---
+
+## 3. How to Replace a Video or Thumbnail
+
+No code change, redeploy, or database edit is needed when replacing an existing step's video or thumbnail:
+
+1. Prepare the new file meeting the specs in Section 2 (including `-movflags +faststart` for MP4s or `1920x1080` `< 200 KB` for thumbnails).
+2. Open **Supabase Dashboard → Storage → `masterclass` bucket → `reset-by-discipline/`**.
+3. Upload the new file using the **exact same filename** listed in the table above (e.g., `stage-1.mp4` or `stage-1.webp`) and choose **Overwrite / Upsert** (or delete the old object first, then upload with the identical name).
+4. **Effect:**
+   - The next call to `GET /api/courses/reset-by-discipline/videos` immediately signs and returns the updated file.
+   - Any previously issued signed URL continues working only until its short-lived token expires (at most 6 hours).
+   - If the video duration changed significantly, update `durationSeconds` in `course_videos` via `PUT /api/v1/admin/courses/videos/:videoId`.

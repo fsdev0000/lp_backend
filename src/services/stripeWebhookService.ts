@@ -9,6 +9,7 @@ import { upsertContact } from './ghl';
 import { incrementReferralUsage } from './masterclassReferralService';
 import { handleAudiobookWebhookSession } from './audiobookService';
 import { handleTextBookWebhookSession } from './bookInvoiceEmailService';
+import { coursePaymentWebhookUseCase } from '../modules/courses';
 import { isLiveStripeEnvironment, getEnvStripeSecretKey, createEnvStripeClient } from './stripeWebhookEnv';
 
 /**
@@ -360,6 +361,32 @@ async function handleCheckoutSessionSuccess(
   activeProcessingLocks.add(sessionId);
 
   try {
+    // 0. Founder-Led Courses Module checkout session dispatch
+    if (session.metadata?.module === 'courses') {
+      const paymentIntentId =
+        typeof session.payment_intent === 'string'
+          ? session.payment_intent
+          : session.payment_intent?.id || null;
+      const courseRes = await coursePaymentWebhookUseCase.handleCheckoutCompleted({
+        providerSessionId: sessionId,
+        paymentIntentId,
+        amountTotal: session.amount_total ?? null,
+        currency: session.currency ?? null,
+        livemode: Boolean(session.livemode),
+        metadataEnrollmentId: session.metadata?.enrollmentId,
+        metadataCourseId: session.metadata?.courseId,
+        customerEmail: session.customer_details?.email || session.customer_email || null,
+      });
+      if (courseRes.handled) {
+        await recordEventProcessed(eventId, 'checkout.session.completed', {
+          sessionId,
+          module: 'courses',
+          courseId: session.metadata?.courseId,
+        });
+        return { success: true, message: courseRes.message };
+      }
+    }
+
     // 1. Locate trusted enrollment record: by the stored session id or our enrollmentId only (N3). An `id: undefined`
     // entry would match every row, and an email match would let another product's session pay for the masterclass.
     const metadataEnrollmentId = session.metadata?.enrollmentId;
@@ -749,6 +776,14 @@ async function handleChargeRefunded(
         data: { paymentStatus: 'refunded', accessGranted: false },
       });
     }
+    await coursePaymentWebhookUseCase
+      .handleRefundOrDispute({
+        paymentIntentId,
+        kind: 'REFUND',
+        amountRefundedMinor: charge.amount_refunded,
+        fullyRefunded,
+      })
+      .catch((err) => console.warn('[Stripe Webhook] Courses refund sync notice:', err?.message));
   }
 
   await recordEventProcessed(eventId, eventType, {
@@ -780,6 +815,12 @@ async function handleChargeDispute(
       : { paymentStatus: 'disputed', accessGranted: false };
     await prisma.masterclassEnrollment.updateMany({ where: { stripePaymentIntentId: paymentIntentId }, data });
     await prisma.audiobookPurchase.updateMany({ where: { stripePaymentIntentId: paymentIntentId }, data });
+    await coursePaymentWebhookUseCase
+      .handleRefundOrDispute({
+        paymentIntentId,
+        kind: restore ? 'DISPUTE_WON' : 'DISPUTE_CREATED',
+      })
+      .catch((err) => console.warn('[Stripe Webhook] Courses dispute sync notice:', err?.message));
   }
 
   await recordEventProcessed(eventId, eventType, {

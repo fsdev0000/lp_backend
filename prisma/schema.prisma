@@ -1192,3 +1192,232 @@ model CrmInboxNotification {
   @@index([recipient, readAt, createdAt])
   @@map("crm_inbox_notifications")
 }
+
+// ============================================================================
+// FOUNDER-LED COURSES MODULE (10 Exclusive Tables — Zero Cross-Module FKs)
+// ============================================================================
+
+model Course {
+  id                  String    @id @default(uuid())
+  workspaceId         String    @default("leaders_performance") @map("workspace_id")
+  slug                String    @unique
+  title               String
+  subtitle            String?
+  description         String    @db.Text
+  thumbnailStorageKey String?   @map("thumbnail_storage_key")
+  coverStorageKey     String?   @map("cover_storage_key")
+  priceMinor          Int       @default(0) @map("price_minor")
+  currency            String    @default("usd")
+  accessType          String    @default("PAID") @map("access_type")
+  accessDurationDays  Int?      @map("access_duration_days")
+  stripeProductId     String?   @map("stripe_product_id")
+  stripePriceIdTest   String?   @map("stripe_price_id_test")
+  stripePriceIdLive   String?   @map("stripe_price_id_live")
+  status              String    @default("DRAFT")
+  visibility          String    @default("PUBLIC")
+  publishedAt         DateTime? @map("published_at")
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+
+  sections    CourseSection[]
+  videos      CourseVideo[]
+  resources   CourseResource[]
+  enrollments CourseEnrollment[]
+  payments    CoursePayment[]
+  progress    CourseProgress[]
+
+  @@index([workspaceId, status, visibility])
+  @@map("courses")
+}
+
+model CourseSection {
+  id          String   @id @default(uuid())
+  courseId    String   @map("course_id")
+  sectionKey  String   @map("section_key")
+  title       String
+  description String?  @db.Text
+  sortOrder   Int      @default(0) @map("sort_order")
+  isPublished Boolean  @default(true) @map("is_published")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  course Course        @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  videos CourseVideo[]
+
+  @@unique([courseId, sectionKey])
+  @@index([courseId, sortOrder])
+  @@map("course_sections")
+}
+
+model CourseVideo {
+  id                  String   @id @default(uuid())
+  sectionId           String   @map("section_id")
+  courseId            String   @map("course_id")
+  videoKey            String   @map("video_key")
+  title               String
+  description         String?  @db.Text
+  videoProvider       String   @default("supabase") @map("video_provider")
+  providerVideoRef    String   @map("provider_video_ref")
+  thumbnailStorageKey String?  @map("thumbnail_storage_key")
+  durationSeconds     Int      @default(0) @map("duration_seconds")
+  sortOrder           Int      @default(0) @map("sort_order")
+  isPreview           Boolean  @default(false) @map("is_preview")
+  isPublished         Boolean  @default(true) @map("is_published")
+  createdAt           DateTime @default(now()) @map("created_at")
+  updatedAt           DateTime @updatedAt @map("updated_at")
+
+  section       CourseSection         @relation(fields: [sectionId], references: [id], onDelete: Cascade)
+  course        Course                @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  resources     CourseResource[]
+  lastForCourse CourseProgress[]      @relation("CourseLastVideo")
+  videoProgress CourseVideoProgress[]
+
+  @@unique([courseId, videoKey])
+  @@index([sectionId, sortOrder])
+  @@map("course_videos")
+}
+
+model CourseResource {
+  id           String   @id @default(uuid())
+  courseId     String   @map("course_id")
+  videoId      String?  @map("video_id")
+  title        String
+  resourceType String   @default("PDF") @map("resource_type")
+  storageKey   String?  @map("storage_key")
+  externalUrl  String?  @map("external_url")
+  sortOrder    Int      @default(0) @map("sort_order")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  course Course       @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  video  CourseVideo? @relation(fields: [videoId], references: [id], onDelete: SetNull)
+
+  @@index([courseId, sortOrder])
+  @@map("course_resources")
+}
+
+model CourseEnrollment {
+  id               String    @id @default(uuid())
+  courseId         String    @map("course_id")
+  email            String
+  fullName         String?   @map("full_name")
+  company          String?
+  status           String    @default("PENDING")
+  source           String    @default("STRIPE")
+  accessGranted    Boolean   @default(false) @map("access_granted")
+  grantedByStaffId String?   @map("granted_by_staff_id")
+  enrolledAt       DateTime? @map("enrolled_at")
+  expiresAt        DateTime? @map("expires_at")
+  revokedAt        DateTime? @map("revoked_at")
+  revokedReason    String?   @map("revoked_reason")
+  createdAt        DateTime  @default(now()) @map("created_at")
+  updatedAt        DateTime  @updatedAt @map("updated_at")
+
+  course        Course                @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  payments      CoursePayment[]
+  progress      CourseProgress?
+  videoProgress CourseVideoProgress[]
+
+  @@unique([courseId, email])
+  @@index([email, status])
+  @@map("course_enrollments")
+}
+
+model CoursePayment {
+  id                    String    @id @default(uuid())
+  enrollmentId          String    @map("enrollment_id")
+  courseId              String    @map("course_id")
+  email                 String
+  provider              String    @default("stripe")
+  environment           String    @default("production")
+  providerSessionId     String    @unique @map("provider_session_id")
+  providerPaymentIntent String?   @map("provider_payment_intent_id")
+  status                String    @default("PENDING")
+  amountMinor           Int       @default(0) @map("amount_minor")
+  amountRefundedMinor   Int       @default(0) @map("amount_refunded_minor")
+  currency              String    @default("usd")
+  livemode              Boolean   @default(false)
+  paidAt                DateTime? @map("paid_at")
+  refundedAt            DateTime? @map("refunded_at")
+  createdAt             DateTime  @default(now()) @map("created_at")
+  updatedAt             DateTime  @updatedAt @map("updated_at")
+
+  enrollment CourseEnrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+  course     Course           @relation(fields: [courseId], references: [id], onDelete: Cascade)
+
+  @@index([providerPaymentIntent])
+  @@index([enrollmentId, status])
+  @@map("course_payments")
+}
+
+model CourseProgress {
+  id                   String    @id @default(uuid())
+  enrollmentId         String    @unique @map("enrollment_id")
+  courseId             String    @map("course_id")
+  email                String
+  lastVideoId          String?   @map("last_video_id")
+  completedVideosCount Int       @default(0) @map("completed_videos_count")
+  totalVideosCount     Int       @default(0) @map("total_videos_count")
+  completionPercent    Int       @default(0) @map("completion_percent")
+  lastAccessedAt       DateTime? @map("last_accessed_at")
+  completedAt          DateTime? @map("completed_at")
+  createdAt            DateTime  @default(now()) @map("created_at")
+  updatedAt            DateTime  @updatedAt @map("updated_at")
+
+  enrollment CourseEnrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+  course     Course           @relation(fields: [courseId], references: [id], onDelete: Cascade)
+  lastVideo  CourseVideo?     @relation("CourseLastVideo", fields: [lastVideoId], references: [id], onDelete: SetNull)
+
+  @@index([email, courseId])
+  @@map("course_progress")
+}
+
+model CourseVideoProgress {
+  id                  String    @id @default(uuid())
+  enrollmentId        String    @map("enrollment_id")
+  videoId             String    @map("video_id")
+  status              String    @default("NOT_STARTED")
+  lastPositionSeconds Int       @default(0) @map("last_position_seconds")
+  completedAt         DateTime? @map("completed_at")
+  lastAccessedAt      DateTime? @map("last_accessed_at")
+  createdAt           DateTime  @default(now()) @map("created_at")
+  updatedAt           DateTime  @updatedAt @map("updated_at")
+
+  enrollment CourseEnrollment @relation(fields: [enrollmentId], references: [id], onDelete: Cascade)
+  video      CourseVideo      @relation(fields: [videoId], references: [id], onDelete: Cascade)
+
+  @@unique([enrollmentId, videoId])
+  @@map("course_video_progress")
+}
+
+model CourseOtpVerification {
+  id              String    @id @default(uuid())
+  email           String
+  codeHash        String    @map("code_hash")
+  expiresAt       DateTime  @map("expires_at")
+  attemptCount    Int       @default(0) @map("attempt_count")
+  maxAttempts     Int       @default(5) @map("max_attempts")
+  consumedAt      DateTime? @map("consumed_at")
+  requestedIpHash String?   @map("requested_ip_hash")
+  createdAt       DateTime  @default(now()) @map("created_at")
+
+  @@index([email, createdAt])
+  @@index([expiresAt])
+  @@map("course_otp_verifications")
+}
+
+model CourseSession {
+  id            String    @id @default(uuid())
+  email         String
+  tokenHash     String    @unique @map("token_hash")
+  expiresAt     DateTime  @map("expires_at")
+  revokedAt     DateTime? @map("revoked_at")
+  revokedReason String?   @map("revoked_reason")
+  ipHash        String?   @map("ip_hash")
+  userAgentHash String?   @map("user_agent_hash")
+  lastSeenAt    DateTime? @map("last_seen_at")
+  createdAt     DateTime  @default(now()) @map("created_at")
+
+  @@index([email, expiresAt])
+  @@map("course_sessions")
+}

@@ -4,6 +4,12 @@ import {
   automationSwaggerSecuritySchemes,
   automationSwaggerTags,
 } from './swagger.automation';
+import {
+  coursesSwaggerPaths,
+  coursesSwaggerSchemas,
+  coursesSwaggerSecuritySchemes,
+  coursesSwaggerTags,
+} from '../modules/courses';
 
 const swaggerOptions = {
   definition: {
@@ -3270,16 +3276,21 @@ const swaggerOptions = {
 
 const baseSpec = swaggerJSDoc(swaggerOptions) as any;
 
-// Merge the Social CRM Content Automation module docs (n8n internal + CRM review endpoints)
+// Merge the Social CRM Content Automation & Founder-Led Courses module docs
 export const swaggerSpec = {
   ...baseSpec,
-  tags: [...(baseSpec.tags || []), ...automationSwaggerTags],
-  paths: { ...(baseSpec.paths || {}), ...automationSwaggerPaths },
+  tags: [...(baseSpec.tags || []), ...automationSwaggerTags, ...coursesSwaggerTags],
+  paths: { ...(baseSpec.paths || {}), ...automationSwaggerPaths, ...coursesSwaggerPaths },
   components: {
     ...(baseSpec.components || {}),
+    schemas: {
+      ...(baseSpec.components?.schemas || {}),
+      ...coursesSwaggerSchemas,
+    },
     securitySchemes: {
       ...(baseSpec.components?.securitySchemes || {}),
       ...automationSwaggerSecuritySchemes,
+      ...coursesSwaggerSecuritySchemes,
     },
   },
 };

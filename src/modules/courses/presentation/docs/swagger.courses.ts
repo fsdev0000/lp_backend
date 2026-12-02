@@ -1,0 +1,698 @@
+/**
+ * OpenAPI 3.0 Swagger specification for the Founder-Led Courses Module.
+ * Merged into the main backend Swagger UI at `/api-docs` and served standalone at `/api/v1/courses/openapi.json`.
+ */
+
+const TAG_AUTH = 'Courses - Auth & 7-Day Sessions';
+const TAG_CATALOG = 'Courses - Public Catalog & Checkout';
+const TAG_LEARNING = 'Courses - Authenticated Learning & Progress';
+const TAG_ADMIN = 'Courses - Founder Admin Management';
+
+export const coursesSwaggerTags = [
+  {
+    name: TAG_AUTH,
+    description:
+      'Passwordless 6-digit email OTP authentication (5-minute TTL, single-use, max 5 attempts) issuing a fixed 7-day HttpOnly session.',
+  },
+  {
+    name: TAG_CATALOG,
+    description:
+      'Public published founder-led masterclasses (Mr. Lionel Eersteling), course details, and Stripe Checkout enrollment.',
+  },
+  {
+    name: TAG_LEARNING,
+    description:
+      'Customer portal endpoints requiring a valid 7-day session and active course entitlement: entitled courses, signed video playback URLs, and playback resume.',
+  },
+  {
+    name: TAG_ADMIN,
+    description:
+      'Founder & operations authoring endpoints protected by CRM V2 roles (super_admin, admin, manager): create/edit/publish courses, sections, videos, resources, and grant/revoke access.',
+  },
+];
+
+export const coursesSwaggerSecuritySchemes = {
+  courseSessionCookie: {
+    type: 'apiKey',
+    in: 'cookie',
+    name: 'lp_course_session',
+    description: 'Fixed 7-day HttpOnly course customer session cookie issued by POST /courses/auth/verify-otp.',
+  },
+  courseBearerAuth: {
+    type: 'http',
+    scheme: 'bearer',
+    bearerFormat: 'Opaque 256-bit Token',
+    description: 'Alternative Bearer header for the 7-day course customer session token.',
+  },
+};
+
+const uuidParam = (name: string, description: string) => ({
+  name,
+  in: 'path',
+  required: true,
+  schema: { type: 'string', format: 'uuid' },
+  description,
+});
+
+const jsonBody = (schema: any) => ({
+  required: true,
+  content: { 'application/json': { schema } },
+});
+
+const errResp = (description: string, codeExample = 'VALIDATION_ERROR') => ({
+  description,
+  content: {
+    'application/json': {
+      schema: { $ref: '#/components/schemas/CourseErrorResponse' },
+      example: {
+        success: false,
+        error: codeExample,
+        message: description,
+      },
+    },
+  },
+});
+
+const customerSecurity = [{ courseSessionCookie: [] }, { courseBearerAuth: [] }];
+const staffSecurity = [{ bearerAuth: [] }, { apiKeyAuth: [] }];
+
+export const coursesSwaggerSchemas = {
+  CourseErrorResponse: {
+    type: 'object',
+    properties: {
+      success: { type: 'boolean', example: false },
+      error: { type: 'string', example: 'COURSE_NOT_ENTITLED' },
+      message: { type: 'string', example: 'Active course enrollment is required to access this content.' },
+      details: { type: 'object', nullable: true },
+    },
+  },
+  CoursePublicSummary: {
+    type: 'object',
+    properties: {
+      id: { type: 'string', format: 'uuid' },
+      slug: { type: 'string', example: 'reset-by-discipline' },
+      title: { type: 'string', example: 'Reset by Discipline Masterclass' },
+      subtitle: { type: 'string', nullable: true, example: 'Founder-led recorded masterclass by Lionel Eersteling' },
+      description: { type: 'string' },
+      thumbnailUrl: { type: 'string', nullable: true },
+      priceMinor: { type: 'integer', example: 25000, description: 'Price in minor currency units (25000 = $250.00)' },
+      currency: { type: 'string', example: 'usd' },
+      accessType: { type: 'string', enum: ['PAID', 'FREE'], example: 'PAID' },
+      videoCount: { type: 'integer', example: 6 },
+      totalDurationSeconds: { type: 'integer', example: 1026 },
+    },
+  },
+  CreateCourseInput: {
+    type: 'object',
+    required: ['slug', 'title', 'description', 'priceMinor'],
+    properties: {
+      workspaceId: { type: 'string', enum: ['leaders_performance', 'lionel_eersteling'], default: 'leaders_performance' },
+      slug: { type: 'string', example: 'reset-by-discipline' },
+      title: { type: 'string', example: 'Reset by Discipline Masterclass' },
+      subtitle: { type: 'string', nullable: true, example: 'Reclaim Discipline & Execution Rhythm' },
+      description: { type: 'string', example: 'Six recorded sessions led by Mr. Lionel Eersteling.' },
+      thumbnailStorageKey: { type: 'string', nullable: true, example: 'reset-by-discipline/thumb.webp' },
+      coverStorageKey: { type: 'string', nullable: true, example: 'reset-by-discipline/cover.webp' },
+      priceMinor: { type: 'integer', example: 25000 },
+      currency: { type: 'string', default: 'usd', example: 'usd' },
+      accessType: { type: 'string', enum: ['PAID', 'FREE'], default: 'PAID' },
+      accessDurationDays: { type: 'integer', nullable: true, example: null },
+      stripeProductId: { type: 'string', nullable: true },
+      stripePriceIdTest: { type: 'string', nullable: true },
+      stripePriceIdLive: { type: 'string', nullable: true },
+      visibility: { type: 'string', enum: ['PUBLIC', 'UNLISTED', 'PRIVATE'], default: 'PUBLIC' },
+    },
+  },
+  CreateSectionInput: {
+    type: 'object',
+    required: ['sectionKey', 'title'],
+    properties: {
+      sectionKey: { type: 'string', example: 'module-1' },
+      title: { type: 'string', example: 'Module 1: Foundation of Personal Discipline' },
+      description: { type: 'string', nullable: true },
+      sortOrder: { type: 'integer', example: 1 },
+      isPublished: { type: 'boolean', default: true },
+    },
+  },
+  CreateVideoInput: {
+    type: 'object',
+    required: ['videoKey', 'title', 'providerVideoRef'],
+    properties: {
+      videoKey: { type: 'string', example: 'stage-1' },
+      title: { type: 'string', example: 'Stage 1: Identify the Pattern' },
+      description: { type: 'string', nullable: true },
+      videoProvider: { type: 'string', default: 'supabase', example: 'supabase' },
+      providerVideoRef: { type: 'string', example: 'reset-by-discipline/stage-1.mp4' },
+      thumbnailStorageKey: { type: 'string', nullable: true, example: 'reset-by-discipline/stage-1.webp' },
+      durationSeconds: { type: 'integer', example: 228 },
+      sortOrder: { type: 'integer', example: 2 },
+      isPreview: { type: 'boolean', default: false },
+      isPublished: { type: 'boolean', default: true },
+    },
+  },
+};
+
+export const coursesSwaggerPaths: Record<string, any> = {
+  '/courses/auth/request-otp': {
+    post: {
+      tags: [TAG_AUTH],
+      summary: 'Request 6-digit email OTP verification code',
+      description:
+        'Generates a cryptographically random 6-digit OTP (5-minute TTL, single-use, hashed at rest) and delivers it via the email adapter. Always returns a generic 200 response to prevent email enumeration.',
+      security: [],
+      requestBody: jsonBody({
+        type: 'object',
+        required: ['email'],
+        properties: { email: { type: 'string', format: 'email', example: 'founder@company.com' } },
+      }),
+      responses: {
+        200: {
+          description: 'Generic acceptance response (anti-enumeration)',
+          content: {
+            'application/json': {
+              example: {
+                success: true,
+                message: 'If this email is valid, a 6-digit verification code has been sent.',
+                expiresInSeconds: 300,
+                resendCooldownSeconds: 60,
+              },
+            },
+          },
+        },
+        400: errResp('Invalid email address', 'VALIDATION_ERROR'),
+        429: errResp('Resend cooldown active or rate limit exceeded', 'OTP_COOLDOWN'),
+      },
+    },
+  },
+
+  '/courses/auth/verify-otp': {
+    post: {
+      tags: [TAG_AUTH],
+      summary: 'Verify 6-digit email OTP & create fixed 7-day session',
+      description:
+        'Validates the 6-digit OTP (max 5 attempts, single-use, timing-safe comparison), creates a fixed 7-day session in course_sessions, and sets HttpOnly cookie lp_course_session.',
+      security: [],
+      requestBody: jsonBody({
+        type: 'object',
+        required: ['email', 'code'],
+        properties: {
+          email: { type: 'string', format: 'email', example: 'founder@company.com' },
+          code: { type: 'string', pattern: '^\\d{6}$', example: '482910' },
+        },
+      }),
+      responses: {
+        200: {
+          description: 'OTP verified; 7-day session created (cookie + token returned)',
+          content: {
+            'application/json': {
+              example: {
+                success: true,
+                authenticated: true,
+                email: 'founder@company.com',
+                expiresAt: '2026-12-09T12:00:00.000Z',
+                sessionToken: 'opaque-base64url-token',
+              },
+            },
+          },
+        },
+        401: errResp('The verification code is invalid or has expired.', 'OTP_INVALID_OR_EXPIRED'),
+        429: errResp('Too many verification attempts.', 'TOO_MANY_REQUESTS'),
+      },
+    },
+  },
+
+  '/courses/auth/session': {
+    get: {
+      tags: [TAG_AUTH],
+      summary: 'Inspect current 7-day course session status',
+      description: 'Validates active cookie/Bearer session without silently extending its fixed 7-day expiry.',
+      security: customerSecurity,
+      responses: {
+        200: {
+          description: 'Current session status',
+          content: {
+            'application/json': {
+              example: {
+                success: true,
+                authenticated: true,
+                email: 'founder@company.com',
+                expiresAt: '2026-12-09T12:00:00.000Z',
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+
+  '/courses/auth/logout': {
+    post: {
+      tags: [TAG_AUTH],
+      summary: 'Logout and revoke active 7-day session',
+      security: customerSecurity,
+      responses: {
+        200: {
+          description: 'Session revoked and cookie cleared',
+          content: { 'application/json': { example: { success: true, authenticated: false } } },
+        },
+      },
+    },
+  },
+
+  '/courses': {
+    get: {
+      tags: [TAG_CATALOG],
+      summary: 'List published public courses',
+      security: [],
+      parameters: [
+        { name: 'page', in: 'query', schema: { type: 'integer', default: 1 } },
+        { name: 'limit', in: 'query', schema: { type: 'integer', default: 20 } },
+        { name: 'workspace', in: 'query', schema: { type: 'string', enum: ['leaders_performance', 'lionel_eersteling'] } },
+      ],
+      responses: {
+        200: {
+          description: 'Paginated published courses list',
+          content: {
+            'application/json': {
+              schema: {
+                type: 'object',
+                properties: {
+                  success: { type: 'boolean', example: true },
+                  data: { type: 'array', items: { $ref: '#/components/schemas/CoursePublicSummary' } },
+                  meta: { type: 'object' },
+                },
+              },
+            },
+          },
+        },
+      },
+    },
+  },
+
+  '/courses/{slug}': {
+    get: {
+      tags: [TAG_CATALOG],
+      summary: 'Get public course details, sections & video durations by slug',
+      security: [],
+      parameters: [
+        { name: 'slug', in: 'path', required: true, schema: { type: 'string', example: 'reset-by-discipline' } },
+      ],
+      responses: {
+        200: { description: 'Public course details and outline' },
+        404: errResp('Course not found.', 'NOT_FOUND'),
+      },
+    },
+  },
+
+  '/courses/{slug}/videos': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'Get all course step videos and thumbnails with short-lived signed URLs (Entitled only)',
+      description:
+        'Returns each published video step (e.g. orientation, stage-1..stage-4, closing) with a private Supabase signed videoUrl and thumbnailUrl valid for at most 6 hours (21600s). Sets Cache-Control: private, no-store.',
+      security: customerSecurity,
+      parameters: [
+        { name: 'slug', in: 'path', required: true, schema: { type: 'string', example: 'reset-by-discipline' } },
+        {
+          name: 'expiresIn',
+          in: 'query',
+          required: false,
+          schema: { type: 'integer', minimum: 60, maximum: 21600, example: 21600 },
+          description: 'Optional signed URL TTL in seconds (clamped between 60 and 21600).',
+        },
+      ],
+      responses: {
+        200: {
+          description: 'Ordered step videos and thumbnails with signed URLs (TTL <= 6h)',
+          content: {
+            'application/json': {
+              example: {
+                success: true,
+                courseSlug: 'reset-by-discipline',
+                expiresInSeconds: 21600,
+                expiresAt: '2026-12-02T22:00:00.000Z',
+                totalVideos: 6,
+                videos: [
+                  {
+                    step: 'orientation',
+                    videoId: '...',
+                    title: 'Orientation',
+                    durationSeconds: 143,
+                    videoUrl: 'https://.../storage/v1/object/sign/masterclass/reset-by-discipline/orientation.mp4?token=...',
+                    thumbnailUrl: 'https://.../storage/v1/object/sign/masterclass/reset-by-discipline/orientation.webp?token=...',
+                    expiresAt: '2026-12-02T22:00:00.000Z',
+                  },
+                ],
+              },
+            },
+          },
+        },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+        404: errResp('Course not found.', 'NOT_FOUND'),
+      },
+    },
+  },
+
+  '/courses/{id}/checkout': {
+    post: {
+      tags: [TAG_CATALOG],
+      summary: 'Create Stripe checkout session (or enroll directly for free courses)',
+      security: [],
+      parameters: [uuidParam('id', 'Course UUID')],
+      requestBody: jsonBody({
+        type: 'object',
+        required: ['email', 'returnUrl'],
+        properties: {
+          email: { type: 'string', format: 'email', example: 'founder@company.com' },
+          fullName: { type: 'string', example: 'Alex Founder' },
+          company: { type: 'string', example: 'Acme BV' },
+          returnUrl: { type: 'string', format: 'uri', example: 'https://leadersperformance.ae/courses/reset-by-discipline' },
+        },
+      }),
+      responses: {
+        200: {
+          description: 'Checkout session created or already enrolled',
+          content: {
+            'application/json': {
+              example: {
+                success: true,
+                alreadyEnrolled: false,
+                accessGranted: false,
+                checkoutUrl: 'https://checkout.stripe.com/c/pay/...',
+              },
+            },
+          },
+        },
+        404: errResp('Course not found or not published.', 'NOT_FOUND'),
+      },
+    },
+  },
+
+  '/courses/my-courses': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'List all courses the authenticated customer is entitled to watch',
+      security: customerSecurity,
+      responses: {
+        200: { description: 'Entitled courses with completion percentages and last accessed video' },
+        401: errResp('Authentication required or 7-day session expired.', 'SESSION_REQUIRED'),
+      },
+    },
+  },
+
+  '/courses/{id}/content': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'Get full course structure, progress & downloadable resources (Entitled only)',
+      security: customerSecurity,
+      parameters: [uuidParam('id', 'Course UUID')],
+      responses: {
+        200: { description: 'Sections, videos, signed thumbnails, saved positions, and resources' },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+      },
+    },
+  },
+
+  '/courses/{id}/videos/{videoId}/playback': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'Get time-limited signed playback URL & resume position for a video',
+      security: customerSecurity,
+      parameters: [uuidParam('id', 'Course UUID'), uuidParam('videoId', 'Video UUID')],
+      responses: {
+        200: {
+          description: 'Signed playback URL (TTL <= 6h) and resume timestamp',
+          content: {
+            'application/json': {
+              example: {
+                success: true,
+                data: {
+                  videoId: '...',
+                  title: 'Stage 1: Identify the Pattern',
+                  durationSeconds: 228,
+                  playbackUrl: 'https://.../object/sign/...',
+                  expiresAt: '2026-12-02T22:00:00.000Z',
+                  resumePositionSeconds: 84,
+                },
+              },
+            },
+          },
+        },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+        404: errResp('Video not found.', 'NOT_FOUND'),
+      },
+    },
+  },
+
+  '/courses/{id}/progress': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'Get overall course completion percentage and per-video watch positions',
+      security: customerSecurity,
+      parameters: [uuidParam('id', 'Course UUID')],
+      responses: {
+        200: { description: 'Course and per-video progress snapshot' },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+      },
+    },
+  },
+
+  '/courses/videos/{videoId}/progress': {
+    post: {
+      tags: [TAG_LEARNING],
+      summary: 'Save video playback position (resume heartbeat)',
+      security: customerSecurity,
+      parameters: [uuidParam('videoId', 'Video UUID')],
+      requestBody: jsonBody({
+        type: 'object',
+        required: ['positionSeconds'],
+        properties: { positionSeconds: { type: 'integer', minimum: 0, example: 142 } },
+      }),
+      responses: {
+        200: { description: 'Playback position updated' },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+      },
+    },
+  },
+
+  '/courses/videos/{videoId}/complete': {
+    post: {
+      tags: [TAG_LEARNING],
+      summary: 'Mark recorded video completed and recalculate course percentage',
+      security: customerSecurity,
+      parameters: [uuidParam('videoId', 'Video UUID')],
+      responses: {
+        200: { description: 'Video marked COMPLETED and course percentage updated' },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+      },
+    },
+  },
+
+  '/admin/courses': {
+    get: {
+      tags: [TAG_ADMIN],
+      summary: 'List all courses (draft, published, archived) for founder management',
+      security: staffSecurity,
+      responses: {
+        200: { description: 'Admin course list' },
+        401: errResp('Founder/Admin CRM authentication required.', 'UNAUTHORIZED'),
+      },
+    },
+    post: {
+      tags: [TAG_ADMIN],
+      summary: 'Create a new draft course',
+      security: staffSecurity,
+      requestBody: jsonBody({ $ref: '#/components/schemas/CreateCourseInput' }),
+      responses: {
+        201: { description: 'Draft course created' },
+        409: errResp('Duplicate slug.', 'CONFLICT'),
+      },
+    },
+  },
+
+  '/admin/courses/{id}': {
+    put: {
+      tags: [TAG_ADMIN],
+      summary: 'Update course details, pricing, thumbnails, or visibility',
+      security: staffSecurity,
+      parameters: [uuidParam('id', 'Course UUID')],
+      requestBody: jsonBody({ $ref: '#/components/schemas/CreateCourseInput' }),
+      responses: {
+        200: { description: 'Course updated' },
+        404: errResp('Course not found.', 'NOT_FOUND'),
+      },
+    },
+  },
+
+  '/admin/courses/{id}/publish': {
+    post: {
+      tags: [TAG_ADMIN],
+      summary: 'Validate invariants & publish a course',
+      security: staffSecurity,
+      parameters: [uuidParam('id', 'Course UUID')],
+      responses: {
+        200: { description: 'Course published' },
+        422: errResp('Course missing required published section, video, or pricing.', 'COURSE_NOT_PUBLISHABLE'),
+      },
+    },
+  },
+
+  '/admin/courses/{id}/archive': {
+    post: {
+      tags: [TAG_ADMIN],
+      summary: 'Archive a course without deleting existing customer enrollments',
+      security: staffSecurity,
+      parameters: [uuidParam('id', 'Course UUID')],
+      responses: { 200: { description: 'Course archived' } },
+    },
+  },
+
+  '/admin/courses/{id}/sections': {
+    post: {
+      tags: [TAG_ADMIN],
+      summary: 'Add a section to a course',
+      security: staffSecurity,
+      parameters: [uuidParam('id', 'Course UUID')],
+      requestBody: jsonBody({ $ref: '#/components/schemas/CreateSectionInput' }),
+      responses: { 201: { description: 'Section created' } },
+    },
+  },
+
+  '/admin/courses/sections/{sectionId}': {
+    put: {
+      tags: [TAG_ADMIN],
+      summary: 'Update or reorder a course section',
+      security: staffSecurity,
+      parameters: [uuidParam('sectionId', 'Section UUID')],
+      requestBody: jsonBody({ $ref: '#/components/schemas/CreateSectionInput' }),
+      responses: { 200: { description: 'Section updated' } },
+    },
+  },
+
+  '/admin/courses/sections/{sectionId}/videos': {
+    post: {
+      tags: [TAG_ADMIN],
+      summary: 'Add a recorded video to a course section',
+      security: staffSecurity,
+      parameters: [uuidParam('sectionId', 'Section UUID')],
+      requestBody: jsonBody({ $ref: '#/components/schemas/CreateVideoInput' }),
+      responses: { 201: { description: 'Video added' } },
+    },
+  },
+
+  '/admin/courses/videos/{videoId}': {
+    put: {
+      tags: [TAG_ADMIN],
+      summary: 'Update video metadata, provider ref, order, or preview flag',
+      security: staffSecurity,
+      parameters: [uuidParam('videoId', 'Video UUID')],
+      requestBody: jsonBody({ $ref: '#/components/schemas/CreateVideoInput' }),
+      responses: { 200: { description: 'Video updated' } },
+    },
+    delete: {
+      tags: [TAG_ADMIN],
+      summary: 'Remove a recorded video from a course section',
+      security: staffSecurity,
+      parameters: [uuidParam('videoId', 'Video UUID')],
+      responses: { 200: { description: 'Video deleted' } },
+    },
+  },
+
+  '/admin/courses/{id}/resources': {
+    post: {
+      tags: [TAG_ADMIN],
+      summary: 'Attach optional PDF/document/link resource to a course or video',
+      security: staffSecurity,
+      parameters: [uuidParam('id', 'Course UUID')],
+      requestBody: jsonBody({
+        type: 'object',
+        required: ['title'],
+        properties: {
+          videoId: { type: 'string', format: 'uuid', nullable: true },
+          title: { type: 'string', example: 'Stage 1 Companion Guide (PDF)' },
+          resourceType: { type: 'string', enum: ['PDF', 'DOCUMENT', 'LINK'], default: 'PDF' },
+          storageKey: { type: 'string', nullable: true },
+          externalUrl: { type: 'string', format: 'uri', nullable: true },
+          sortOrder: { type: 'integer', default: 0 },
+        },
+      }),
+      responses: { 201: { description: 'Resource created' } },
+    },
+  },
+
+  '/admin/courses/{id}/enrollments/grant': {
+    post: {
+      tags: [TAG_ADMIN],
+      summary: 'Manually grant customer access to a course',
+      security: staffSecurity,
+      parameters: [uuidParam('id', 'Course UUID')],
+      requestBody: jsonBody({
+        type: 'object',
+        required: ['email'],
+        properties: {
+          email: { type: 'string', format: 'email', example: 'vip@company.com' },
+          fullName: { type: 'string', example: 'VIP Executive' },
+          company: { type: 'string', example: 'Growth Holdings' },
+          expiresAt: { type: 'string', format: 'date-time', nullable: true },
+        },
+      }),
+      responses: { 201: { description: 'Access granted & confirmation emailed' } },
+    },
+  },
+
+  '/admin/courses/{id}/enrollments/revoke': {
+    post: {
+      tags: [TAG_ADMIN],
+      summary: 'Revoke a customer course enrollment',
+      security: staffSecurity,
+      parameters: [uuidParam('id', 'Course UUID')],
+      requestBody: jsonBody({
+        type: 'object',
+        required: ['email'],
+        properties: {
+          email: { type: 'string', format: 'email', example: 'vip@company.com' },
+          reason: { type: 'string', example: 'requested_cancellation' },
+        },
+      }),
+      responses: { 200: { description: 'Enrollment revoked' } },
+    },
+  },
+};
+
+export function buildCoursesOpenApiSpec() {
+  return {
+    openapi: '3.0.0',
+    info: {
+      title: 'Leaders Performance — Founder-Led Courses API',
+      version: '1.0.0',
+      description:
+        'Simple, modular Courses module for Mr. Lionel Eersteling’s recorded masterclasses: 6-digit email OTP authentication, fixed 7-day HttpOnly sessions, course entitlement, signed video playback, and lightweight progress resume.',
+    },
+    servers: [{ url: '/api/v1', description: 'Standard V1 API Prefix' }],
+    tags: coursesSwaggerTags,
+    paths: coursesSwaggerPaths,
+    components: {
+      schemas: coursesSwaggerSchemas,
+      securitySchemes: {
+        ...coursesSwaggerSecuritySchemes,
+        bearerAuth: {
+          type: 'http',
+          scheme: 'bearer',
+          description: 'CRM Staff JWT or lp_sess.* token for /admin/courses/* routes.',
+        },
+        apiKeyAuth: {
+          type: 'apiKey',
+          in: 'header',
+          name: 'x-api-key',
+          description: 'Admin API key for programmatic /admin/courses/* operations.',
+        },
+      },
+    },
+  };
+}

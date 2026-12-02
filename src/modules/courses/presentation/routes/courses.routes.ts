@@ -1,0 +1,79 @@
+import { Router } from 'express';
+import { CoursesModuleConfig } from '../../config/courses.config';
+import { IStaffAuthAdapter } from '../../application/adapters/interfaces';
+import { ISessionRepository } from '../../domain/repositories/interfaces';
+import {
+  CourseAdminController,
+  CourseAuthController,
+  CourseCatalogController,
+  CourseLearningController,
+} from '../controllers/coursesControllers';
+import { buildCoursesOpenApiSpec } from '../docs/swagger.courses';
+import {
+  createCourseSessionMiddleware,
+  createStaffAuthMiddleware,
+  otpRequestEmailLimiter,
+  otpRequestIpLimiter,
+  otpVerifyEmailLimiter,
+  otpVerifyIpLimiter,
+} from '../middleware/courseAuthMiddleware';
+
+export function createCoursesRouters(deps: {
+  config: CoursesModuleConfig;
+  sessionRepo: ISessionRepository;
+  staffAuthAdapter: IStaffAuthAdapter;
+  authController: CourseAuthController;
+  catalogController: CourseCatalogController;
+  learningController: CourseLearningController;
+  adminController: CourseAdminController;
+}) {
+  const requireCourseSession = createCourseSessionMiddleware(deps.sessionRepo, deps.config, true);
+  const optionalCourseSession = createCourseSessionMiddleware(deps.sessionRepo, deps.config, false);
+  const requireSuperOrAdmin = createStaffAuthMiddleware(deps.staffAuthAdapter, ['super_admin', 'admin']);
+  const requireCourseEditor = createStaffAuthMiddleware(deps.staffAuthAdapter, ['super_admin', 'admin', 'manager']);
+
+  const coursesRouter = Router();
+
+  // Standalone OpenAPI JSON specification endpoint
+  coursesRouter.get('/openapi.json', (_req, res) => {
+    res.status(200).json(buildCoursesOpenApiSpec());
+  });
+
+  // 1. Email OTP Auth & Fixed 7-Day Session
+  coursesRouter.post('/auth/request-otp', otpRequestIpLimiter, otpRequestEmailLimiter, deps.authController.requestOtp);
+  coursesRouter.post('/auth/verify-otp', otpVerifyIpLimiter, otpVerifyEmailLimiter, deps.authController.verifyOtp);
+  coursesRouter.get('/auth/session', optionalCourseSession, deps.authController.getSession);
+  coursesRouter.post('/auth/logout', optionalCourseSession, deps.authController.logout);
+
+  // 2. Public Catalog + Static-prefix Authenticated Routes (MUST precede /:slug)
+  coursesRouter.get('/', deps.catalogController.list);
+  coursesRouter.get('/my-courses', requireCourseSession, deps.learningController.myCourses);
+  coursesRouter.post('/videos/:videoId/progress', requireCourseSession, deps.learningController.updateVideoProgress);
+  coursesRouter.post('/videos/:videoId/complete', requireCourseSession, deps.learningController.completeVideo);
+
+  // 3. Course Slug & Per-Course Operations
+  coursesRouter.get('/:slug', deps.catalogController.getBySlug);
+  coursesRouter.get('/:slug/videos', requireCourseSession, deps.learningController.getCourseVideos);
+  coursesRouter.post('/:id/checkout', deps.catalogController.checkout);
+  coursesRouter.get('/:id/content', requireCourseSession, deps.learningController.getContent);
+  coursesRouter.get('/:id/progress', requireCourseSession, deps.learningController.getProgress);
+  coursesRouter.get('/:id/videos/:videoId/playback', optionalCourseSession, deps.learningController.getVideoPlayback);
+
+  // 4. Founder / Admin Authoring Routes (/api/v1/admin/courses)
+  const coursesAdminRouter = Router();
+  coursesAdminRouter.get('/', requireCourseEditor, deps.adminController.listCourses);
+  coursesAdminRouter.post('/', requireSuperOrAdmin, deps.adminController.createCourse);
+  coursesAdminRouter.put('/:id', requireCourseEditor, deps.adminController.updateCourse);
+  coursesAdminRouter.post('/:id/publish', requireSuperOrAdmin, deps.adminController.publishCourse);
+  coursesAdminRouter.post('/:id/archive', requireSuperOrAdmin, deps.adminController.archiveCourse);
+  coursesAdminRouter.post('/:id/sections', requireCourseEditor, deps.adminController.createSection);
+  coursesAdminRouter.put('/sections/:sectionId', requireCourseEditor, deps.adminController.updateSection);
+  coursesAdminRouter.post('/sections/:sectionId/videos', requireCourseEditor, deps.adminController.createVideo);
+  coursesAdminRouter.put('/videos/:videoId', requireCourseEditor, deps.adminController.updateVideo);
+  coursesAdminRouter.delete('/videos/:videoId', requireCourseEditor, deps.adminController.deleteVideo);
+  coursesAdminRouter.post('/:id/resources', requireCourseEditor, deps.adminController.createResource);
+  coursesAdminRouter.post('/:id/enrollments/grant', requireSuperOrAdmin, deps.adminController.grantEnrollment);
+  coursesAdminRouter.post('/:id/enrollments/revoke', requireSuperOrAdmin, deps.adminController.revokeEnrollment);
+
+  return { coursesRouter, coursesAdminRouter };
+}

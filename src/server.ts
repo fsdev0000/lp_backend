@@ -186,6 +186,7 @@ import { newsletterRouter } from './api/routes/newsletter';
 import { masterclassRouter } from './api/routes/masterclass';
 import { attributionRouter } from './api/routes/attribution';
 import { booksRouter } from './api/routes/books';
+import { coursesAdminRouter, coursesRouter } from './modules/courses';
 import { handleStripeWebhook } from './api/controllers/stripeWebhookController';
 
 // Prevent all search engine crawling / indexing on backend & staging requests
@@ -245,6 +246,10 @@ app.use('/api/v1/masterclass', masterclassRouter);
 app.use('/books', booksRouter);
 app.use('/api/books', booksRouter);
 app.use('/api/v1/books', booksRouter);
+app.use('/api/courses', coursesRouter);
+app.use('/api/v1/courses', coursesRouter);
+app.use('/api/admin/courses', coursesAdminRouter);
+app.use('/api/v1/admin/courses', coursesAdminRouter);
 
 import { authRouter } from './api/routes/auth.routes';
 app.use('/api/auth', authRouter);

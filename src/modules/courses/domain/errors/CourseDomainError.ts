@@ -1,0 +1,78 @@
+export class CourseDomainError extends Error {
+  public readonly statusCode: number;
+  public readonly code: string;
+  public readonly details?: Record<string, unknown>;
+
+  constructor(statusCode: number, code: string, message: string, details?: Record<string, unknown>) {
+    super(message);
+    this.name = new.target.name;
+    this.statusCode = statusCode;
+    this.code = code;
+    this.details = details;
+  }
+}
+
+export class ValidationError extends CourseDomainError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super(400, 'VALIDATION_ERROR', message, details);
+  }
+}
+
+export class OtpInvalidError extends CourseDomainError {
+  constructor(message = 'The verification code is invalid or has expired.') {
+    super(401, 'OTP_INVALID_OR_EXPIRED', message);
+  }
+}
+
+export class OtpCooldownError extends CourseDomainError {
+  constructor(retryAfterSeconds: number) {
+    super(
+      429,
+      'OTP_COOLDOWN',
+      `Please wait ${retryAfterSeconds} seconds before requesting a new verification code.`,
+      { retryAfterSeconds }
+    );
+  }
+}
+
+export class SessionRequiredError extends CourseDomainError {
+  constructor(message = 'Authentication required. Please verify your email code.') {
+    super(401, 'SESSION_REQUIRED', message);
+  }
+}
+
+export class SessionExpiredError extends CourseDomainError {
+  constructor(message = 'Your 7-day course session has expired. Request a new email code to sign in.') {
+    super(401, 'SESSION_EXPIRED', message);
+  }
+}
+
+export class CourseNotEntitledError extends CourseDomainError {
+  constructor(message = 'Active course enrollment is required to access this content.') {
+    super(403, 'COURSE_NOT_ENTITLED', message);
+  }
+}
+
+export class ForbiddenError extends CourseDomainError {
+  constructor(message = 'You do not have permission to perform this action.') {
+    super(403, 'FORBIDDEN', message);
+  }
+}
+
+export class NotFoundError extends CourseDomainError {
+  constructor(message = 'Requested resource was not found.') {
+    super(404, 'NOT_FOUND', message);
+  }
+}
+
+export class ConflictError extends CourseDomainError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super(409, 'CONFLICT', message, details);
+  }
+}
+
+export class CourseNotPublishableError extends CourseDomainError {
+  constructor(message: string, details?: Record<string, unknown>) {
+    super(422, 'COURSE_NOT_PUBLISHABLE', message, details);
+  }
+}
