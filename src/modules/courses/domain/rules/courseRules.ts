@@ -7,7 +7,53 @@ import {
   EnrollmentEntity,
   OtpVerificationEntity,
 } from '../entities/types';
-import { CourseNotPublishableError } from '../errors/CourseDomainError';
+import { CourseNotPublishableError, ValidationError } from '../errors/CourseDomainError';
+
+export function resolveSafeCourseReturnUrl(
+  rawReturnUrl: string | undefined,
+  frontendUrl: string,
+  fallbackPath: string
+): string {
+  const base = (frontendUrl || 'https://leadersperformance.ae').trim().replace(/\/+$/, '');
+  const cleanFallback = fallbackPath.startsWith('/') ? fallbackPath : `/${fallbackPath}`;
+  const trimmed = (rawReturnUrl || '').trim();
+  if (!trimmed) {
+    return `${base}${cleanFallback}`;
+  }
+
+  let allowedOrigin: string;
+  try {
+    allowedOrigin = new URL(base).origin;
+  } catch {
+    throw new ValidationError('Invalid server FRONTEND_URL configuration.');
+  }
+
+  let cleanPath: string;
+  if (trimmed.startsWith('/')) {
+    if (trimmed.startsWith('//') || trimmed.includes('\\')) {
+      throw new ValidationError('Invalid returnUrl path.');
+    }
+    cleanPath = trimmed.split(/[?#]/)[0].replace(/\/+$/, '');
+  } else if (/^https?:\/\//i.test(trimmed)) {
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new ValidationError('Invalid returnUrl format.');
+    }
+    if (parsed.origin !== allowedOrigin) {
+      throw new ValidationError('returnUrl must belong to our site or be a relative path.');
+    }
+    cleanPath = parsed.pathname.replace(/\/+$/, '');
+  } else {
+    throw new ValidationError('returnUrl must be a relative path or an HTTPS URL on our site.');
+  }
+
+  if (!cleanPath || cleanPath === '/') {
+    return `${base}${cleanFallback}`;
+  }
+  return `${base}${cleanPath.startsWith('/') ? cleanPath : `/${cleanPath}`}`;
+}
 
 export function normalizeEmail(email: string): string {
   return email.trim().toLowerCase();

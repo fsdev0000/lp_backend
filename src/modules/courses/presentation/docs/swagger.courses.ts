@@ -359,15 +359,20 @@ export const coursesSwaggerPaths: Record<string, any> = {
       tags: [TAG_CATALOG],
       summary: 'Create Stripe checkout session (or enroll directly for free courses)',
       security: [],
-      parameters: [uuidParam('id', 'Course UUID')],
+      parameters: [uuidParam('id', 'Course UUID or slug (e.g. reset-by-discipline)')],
       requestBody: jsonBody({
         type: 'object',
-        required: ['email', 'returnUrl'],
+        required: ['email'],
         properties: {
           email: { type: 'string', format: 'email', example: 'founder@company.com' },
           fullName: { type: 'string', example: 'Alex Founder' },
           company: { type: 'string', example: 'Acme BV' },
-          returnUrl: { type: 'string', format: 'uri', example: 'https://leadersperformance.ae/courses/reset-by-discipline' },
+          privacyConsent: { type: 'boolean', default: true },
+          how_did_you_hear: { type: 'string', example: 'linkedin' },
+          how_did_you_hear_other: { type: 'string', example: 'Podcast interview' },
+          attribution: { type: 'object', additionalProperties: true },
+          source: { type: 'string', example: 'website' },
+          returnUrl: { type: 'string', example: '/courses/reset-by-discipline' },
         },
       }),
       responses: {

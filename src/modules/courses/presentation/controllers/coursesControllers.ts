@@ -229,6 +229,11 @@ export class CourseCatalogController {
         email: body.email,
         fullName: body.fullName,
         company: body.company,
+        privacyConsent: body.privacyConsent,
+        how_did_you_hear: body.how_did_you_hear,
+        how_did_you_hear_other: body.how_did_you_hear_other,
+        attribution: body.attribution,
+        source: body.source,
         returnUrl: body.returnUrl,
       });
       res.status(200).json({ success: true, ...result });

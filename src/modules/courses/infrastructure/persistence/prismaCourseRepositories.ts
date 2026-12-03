@@ -44,6 +44,13 @@ function mapCourse(row: any): CourseEntity {
 function mapEnrollment(row: any): EnrollmentEntity {
   return {
     ...row,
+    privacyConsent: row.privacyConsent ?? true,
+    howDidYouHear: row.howDidYouHear ?? null,
+    attribution:
+      row.attribution && typeof row.attribution === 'object' && !Array.isArray(row.attribution)
+        ? (row.attribution as Record<string, unknown>)
+        : null,
+    leadSource: row.leadSource ?? null,
     status: row.status as EnrollmentStatus,
     source: row.source as EnrollmentSource,
   };
@@ -244,6 +251,10 @@ export class PrismaEnrollmentRepository implements IEnrollmentRepository {
     email: string;
     fullName?: string | null;
     company?: string | null;
+    privacyConsent?: boolean;
+    howDidYouHear?: string | null;
+    attribution?: Record<string, unknown> | null;
+    leadSource?: string | null;
     status: EnrollmentStatus;
     source: EnrollmentSource;
     accessGranted: boolean;
@@ -256,10 +267,31 @@ export class PrismaEnrollmentRepository implements IEnrollmentRepository {
     const email = normalizeEmail(input.email);
     const row = await this.prisma.courseEnrollment.upsert({
       where: { courseId_email: { courseId: input.courseId, email } },
-      create: { ...input, email },
+      create: {
+        courseId: input.courseId,
+        email,
+        fullName: input.fullName ?? null,
+        company: input.company ?? null,
+        privacyConsent: input.privacyConsent ?? true,
+        howDidYouHear: input.howDidYouHear ?? null,
+        attribution: (input.attribution ?? undefined) as any,
+        leadSource: input.leadSource ?? null,
+        status: input.status,
+        source: input.source,
+        accessGranted: input.accessGranted,
+        grantedByStaffId: input.grantedByStaffId ?? null,
+        enrolledAt: input.enrolledAt ?? null,
+        expiresAt: input.expiresAt ?? null,
+        revokedAt: input.revokedAt ?? null,
+        revokedReason: input.revokedReason ?? null,
+      },
       update: {
         ...(input.fullName !== undefined ? { fullName: input.fullName } : {}),
         ...(input.company !== undefined ? { company: input.company } : {}),
+        ...(input.privacyConsent !== undefined ? { privacyConsent: input.privacyConsent } : {}),
+        ...(input.howDidYouHear !== undefined ? { howDidYouHear: input.howDidYouHear } : {}),
+        ...(input.attribution !== undefined ? { attribution: (input.attribution ?? undefined) as any } : {}),
+        ...(input.leadSource !== undefined ? { leadSource: input.leadSource } : {}),
         status: input.status,
         source: input.source,
         accessGranted: input.accessGranted,

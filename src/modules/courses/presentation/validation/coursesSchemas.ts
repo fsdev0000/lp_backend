@@ -22,7 +22,12 @@ export const CreateCheckoutSchema = z.object({
   email: emailSchema,
   fullName: z.string().trim().min(1).max(200).optional(),
   company: z.string().trim().max(200).optional(),
-  returnUrl: z.string().trim().url('A valid returnUrl is required.').max(500),
+  privacyConsent: z.boolean().optional().default(true),
+  how_did_you_hear: z.string().trim().max(200).optional(),
+  how_did_you_hear_other: z.string().trim().max(300).optional(),
+  attribution: z.record(z.string(), z.unknown()).optional().default({}),
+  source: z.string().trim().max(200).optional(),
+  returnUrl: z.string().trim().max(500).optional(),
 });
 
 export const UpdateVideoProgressSchema = z.object({

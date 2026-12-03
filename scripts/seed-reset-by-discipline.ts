@@ -45,6 +45,9 @@ async function main() {
       priceMinor: 25000,
       currency: 'usd',
       accessType: 'PAID',
+      ...(process.env.STRIPE_RESET_PRODUCT_ID ? { stripeProductId: process.env.STRIPE_RESET_PRODUCT_ID } : {}),
+      ...(process.env.STRIPE_RESET_PRICE_ID_TEST ? { stripePriceIdTest: process.env.STRIPE_RESET_PRICE_ID_TEST } : {}),
+      ...(process.env.STRIPE_RESET_PRICE_ID_LIVE ? { stripePriceIdLive: process.env.STRIPE_RESET_PRICE_ID_LIVE } : {}),
       ...(publish ? { status: 'PUBLISHED', publishedAt: new Date() } : {}),
     },
   });

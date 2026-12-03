@@ -161,6 +161,10 @@ export class SupabaseStorageAdapter implements IStorageAdapter {
 }
 
 export class StripePaymentAdapter implements IPaymentAdapter {
+  isLiveMode(): boolean {
+    return isLiveStripeEnvironment();
+  }
+
   isPurchaseLivemodeAllowed(livemode: boolean, sessionId: string): boolean {
     return isPurchaseModeAccepted(livemode, sessionId);
   }
@@ -174,12 +178,22 @@ export class StripePaymentAdapter implements IPaymentAdapter {
     currency: string;
     stripePriceId?: string | null;
     customerEmail: string;
+    privacyConsent?: boolean;
+    howDidYouHear?: string | null;
+    leadSource?: string | null;
     successUrl: string;
     cancelUrl: string;
   }): Promise<{ providerSessionId: string; checkoutUrl: string; livemode: boolean }> {
     const stripe = createEnvStripeClient();
-    const lineItem = input.stripePriceId
-      ? { price: input.stripePriceId, quantity: 1 }
+    const isLive = isLiveStripeEnvironment();
+    const fallbackPriceId =
+      input.courseSlug === 'reset-by-discipline'
+        ? (isLive ? process.env.STRIPE_RESET_PRICE_ID_LIVE : process.env.STRIPE_RESET_PRICE_ID_TEST)
+        : null;
+    const effectivePriceId = input.stripePriceId || fallbackPriceId || null;
+
+    const lineItem = effectivePriceId
+      ? { price: effectivePriceId, quantity: 1 }
       : {
           price_data: {
             currency: input.currency,
@@ -201,6 +215,9 @@ export class StripePaymentAdapter implements IPaymentAdapter {
         courseId: input.courseId,
         courseSlug: input.courseSlug,
         enrollmentId: input.enrollmentId,
+        ...(input.leadSource ? { source: input.leadSource } : {}),
+        ...(input.howDidYouHear ? { howDidYouHear: input.howDidYouHear } : {}),
+        ...(input.privacyConsent !== undefined ? { privacyConsent: String(input.privacyConsent) } : {}),
       },
     });
 
@@ -266,11 +283,17 @@ export class OptionalGhlAdapter implements IGhlAdapter {
     email: string;
     fullName?: string | null;
     courseSlug: string;
+    howDidYouHear?: string | null;
+    attribution?: Record<string, unknown> | null;
+    source?: string | null;
   }): Promise<void> {
     if (!this.config.ghlSyncEnabled) return;
     const contactId = await upsertContact({
       email: input.email,
       firstName: input.fullName?.split(' ')[0] || undefined,
+      source: input.source ? `Course Enrollment (${input.source})` : undefined,
+      howDidYouHear: input.howDidYouHear ?? undefined,
+      attribution: input.attribution ?? undefined,
     });
     if (contactId) {
       await addContactTags(contactId, ['course-buyer', `course-${input.courseSlug}`]);

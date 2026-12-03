@@ -244,6 +244,10 @@ function createInMemoryHarness() {
             ...existing,
             ...input,
             email: clean,
+            privacyConsent: input.privacyConsent ?? existing.privacyConsent,
+            howDidYouHear: input.howDidYouHear ?? existing.howDidYouHear,
+            attribution: input.attribution ?? existing.attribution,
+            leadSource: input.leadSource ?? existing.leadSource,
             updatedAt: now,
           }
         : {
@@ -252,6 +256,10 @@ function createInMemoryHarness() {
             email: clean,
             fullName: input.fullName ?? null,
             company: input.company ?? null,
+            privacyConsent: input.privacyConsent ?? true,
+            howDidYouHear: input.howDidYouHear ?? null,
+            attribution: input.attribution ?? null,
+            leadSource: input.leadSource ?? null,
             status: input.status,
             source: input.source,
             accessGranted: input.accessGranted,
@@ -565,12 +573,17 @@ function createInMemoryHarness() {
     async putAsset() {},
   };
 
+  const checkoutCalls: Array<Record<string, unknown>> = [];
+  const ghlTagCalls: Array<Record<string, unknown>> = [];
+
   const paymentAdapter: IPaymentAdapter = {
+    isLiveMode: () => false,
     isPurchaseLivemodeAllowed: () => true,
-    async createCheckoutSession({ enrollmentId }) {
+    async createCheckoutSession(input) {
+      checkoutCalls.push(input as unknown as Record<string, unknown>);
       return {
-        providerSessionId: `cs_test_${enrollmentId}`,
-        checkoutUrl: `https://checkout.stripe.com/pay/cs_test_${enrollmentId}`,
+        providerSessionId: `cs_test_${input.enrollmentId}`,
+        checkoutUrl: `https://checkout.stripe.com/pay/cs_test_${input.enrollmentId}`,
         livemode: false,
       };
     },
@@ -593,7 +606,9 @@ function createInMemoryHarness() {
   };
 
   const ghlAdapter: IGhlAdapter = {
-    async tagCoursePurchaser() {},
+    async tagCoursePurchaser(input) {
+      ghlTagCalls.push(input as unknown as Record<string, unknown>);
+    },
   };
 
   const resetAfterCourseAdapter: IResetAfterCourseAdapter = {
@@ -761,6 +776,8 @@ function createInMemoryHarness() {
     planEmails,
     resetBookings,
     bookingEmails,
+    checkoutCalls,
+    ghlTagCalls,
     sentOtpCodes,
     sentConfirmations,
     enrollments,
@@ -1704,5 +1721,94 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       })
       .expect(409);
     expect(conflictRes.body.error).toBe('SLOT_TAKEN');
+  });
+
+  it('enforces safe returnUrl, saves privacyConsent/how_did_you_hear/attribution/source & supports slug checkout', async () => {
+    const { app, enrollments, checkoutCalls, ghlTagCalls } = createInMemoryHarness();
+
+    const courseRes = await request(app)
+      .post('/api/v1/admin/courses')
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        slug: 'reset-by-discipline',
+        title: 'Reset by Discipline',
+        description: 'Recorded masterclass',
+        priceMinor: 25000,
+        currency: 'usd',
+      })
+      .expect(201);
+    const courseId = courseRes.body.data.id;
+    const secRes = await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/sections`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ sectionKey: 'steps', title: 'Steps', sortOrder: 1 })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/sections/${secRes.body.data.id}/videos`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ videoKey: 'orientation', title: 'Orientation', providerVideoRef: 'reset/o.mp4', durationSeconds: 143, sortOrder: 1 })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/publish`)
+      .set('x-staff-token', 'lionel-admin')
+      .expect(200);
+
+    // 1. External / protocol-relative / unsafe returnUrl rejected 400
+    for (const badUrl of ['https://evil.com/steal', '//evil.com/steal', 'javascript:alert(1)']) {
+      const bad = await request(app)
+        .post('/api/courses/reset-by-discipline/checkout')
+        .send({ email: 'sec@company.com', returnUrl: badUrl })
+        .expect(400);
+      expect(bad.body.error).toBe('VALIDATION_ERROR');
+    }
+
+    // 2. Relative returnUrl + full attribution/consent saved via slug endpoint
+    await request(app)
+      .post('/api/courses/reset-by-discipline/checkout')
+      .send({
+        email: 'attr-buyer@company.com',
+        fullName: 'Dana Founder',
+        company: 'Dana BV',
+        privacyConsent: true,
+        how_did_you_hear: 'other',
+        how_did_you_hear_other: 'Founder friend',
+        attribution: { utm_source: 'linkedin', utm_campaign: 'reset-launch' },
+        source: 'website-reset',
+        returnUrl: '/courses/reset-by-discipline?ignored=query',
+      })
+      .expect(200);
+
+    expect(checkoutCalls).toHaveLength(1);
+    expect(checkoutCalls[0].successUrl).toBe(
+      'https://leadersperformance.ae/courses/reset-by-discipline?session_id={CHECKOUT_SESSION_ID}&success=true'
+    );
+    expect(checkoutCalls[0].cancelUrl).toBe(
+      'https://leadersperformance.ae/courses/reset-by-discipline?cancelled=true'
+    );
+    expect(checkoutCalls[0].howDidYouHear).toBe('other: Founder friend');
+    expect(checkoutCalls[0].leadSource).toBe('website-reset');
+    expect(checkoutCalls[0].privacyConsent).toBe(true);
+
+    const saved = [...enrollments.values()].find((e) => e.email === 'attr-buyer@company.com')!;
+    expect(saved.privacyConsent).toBe(true);
+    expect(saved.howDidYouHear).toBe('other: Founder friend');
+    expect(saved.attribution).toEqual({ utm_source: 'linkedin', utm_campaign: 'reset-launch' });
+    expect(saved.leadSource).toBe('website-reset');
+
+    expect(ghlTagCalls).toHaveLength(1);
+    expect(ghlTagCalls[0].source).toBe('website-reset');
+    expect(ghlTagCalls[0].howDidYouHear).toBe('other: Founder friend');
+
+    // 3. Same-origin full URL accepted & strips external query cleanly
+    await request(app)
+      .post(`/api/courses/${courseId}/checkout`)
+      .send({
+        email: 'same-origin@company.com',
+        returnUrl: 'https://leadersperformance.ae/courses/reset-by-discipline/learn/',
+      })
+      .expect(200);
+    expect(checkoutCalls[1].successUrl).toBe(
+      'https://leadersperformance.ae/courses/reset-by-discipline/learn?session_id={CHECKOUT_SESSION_ID}&success=true'
+    );
   });
 });

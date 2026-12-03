@@ -87,6 +87,10 @@ export interface EnrollmentEntity {
   email: string;
   fullName: string | null;
   company: string | null;
+  privacyConsent: boolean;
+  howDidYouHear: string | null;
+  attribution: Record<string, unknown> | null;
+  leadSource: string | null;
   status: EnrollmentStatus;
   source: EnrollmentSource;
   accessGranted: boolean;

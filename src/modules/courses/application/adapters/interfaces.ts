@@ -30,6 +30,7 @@ export interface IStorageAdapter {
 }
 
 export interface IPaymentAdapter {
+  isLiveMode?(): boolean;
   isPurchaseLivemodeAllowed(livemode: boolean, sessionId: string): boolean;
   createCheckoutSession(input: {
     courseId: string;
@@ -40,6 +41,9 @@ export interface IPaymentAdapter {
     currency: string;
     stripePriceId?: string | null;
     customerEmail: string;
+    privacyConsent?: boolean;
+    howDidYouHear?: string | null;
+    leadSource?: string | null;
     successUrl: string;
     cancelUrl: string;
   }): Promise<{ providerSessionId: string; checkoutUrl: string; livemode: boolean }>;
@@ -57,6 +61,9 @@ export interface IGhlAdapter {
     email: string;
     fullName?: string | null;
     courseSlug: string;
+    howDidYouHear?: string | null;
+    attribution?: Record<string, unknown> | null;
+    source?: string | null;
   }): Promise<void>;
 }
 

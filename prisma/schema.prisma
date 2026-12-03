@@ -1309,6 +1309,10 @@ model CourseEnrollment {
   email            String
   fullName         String?   @map("full_name")
   company          String?
+  privacyConsent   Boolean   @default(true) @map("privacy_consent")
+  howDidYouHear    String?   @map("how_did_you_hear")
+  attribution      Json?
+  leadSource       String?   @map("lead_source")
   status           String    @default("PENDING")
   source           String    @default("STRIPE")
   accessGranted    Boolean   @default(false) @map("access_granted")

@@ -6,7 +6,7 @@ import {
   IPaymentRepository,
   IProgressRepository,
 } from '../../domain/repositories/interfaces';
-import { hasActiveEntitlement, normalizeEmail } from '../../domain/rules/courseRules';
+import { hasActiveEntitlement, normalizeEmail, resolveSafeCourseReturnUrl } from '../../domain/rules/courseRules';
 import { IEmailDeliveryAdapter, IGhlAdapter, IPaymentAdapter } from '../adapters/interfaces';
 
 export class CreateCourseCheckoutUseCase {
@@ -26,10 +26,17 @@ export class CreateCourseCheckoutUseCase {
     email: string;
     fullName?: string;
     company?: string;
-    returnUrl: string;
+    privacyConsent?: boolean;
+    how_did_you_hear?: string;
+    how_did_you_hear_other?: string;
+    attribution?: Record<string, unknown>;
+    source?: string;
+    returnUrl?: string;
   }) {
     const email = normalizeEmail(input.email);
-    const course = await this.courseRepo.findById(input.courseId);
+    const course =
+      (await this.courseRepo.findById(input.courseId)) ??
+      (await this.courseRepo.findBySlug(input.courseId));
     if (!course || course.status !== 'PUBLISHED') {
       throw new NotFoundError('Course not found or not currently published.');
     }
@@ -43,6 +50,25 @@ export class CreateCourseCheckoutUseCase {
       };
     }
 
+    const cleanReturn = resolveSafeCourseReturnUrl(
+      input.returnUrl,
+      this.config.frontendUrl,
+      `/courses/${course.slug}`
+    );
+
+    const rawHear = input.how_did_you_hear?.trim() || '';
+    const otherHear = input.how_did_you_hear_other?.trim() || '';
+    const howDidYouHear =
+      rawHear === 'other' && otherHear
+        ? `other: ${otherHear}`
+        : rawHear && otherHear
+          ? `${rawHear} (${otherHear})`
+          : rawHear || otherHear || null;
+    const privacyConsent = input.privacyConsent ?? true;
+    const attribution =
+      input.attribution && Object.keys(input.attribution).length > 0 ? input.attribution : null;
+    const leadSource = input.source?.trim() || existing?.leadSource || 'website';
+
     if (course.accessType === 'FREE' || course.priceMinor <= 0) {
       const now = new Date();
       const expiresAt = course.accessDurationDays
@@ -53,6 +79,10 @@ export class CreateCourseCheckoutUseCase {
         email,
         fullName: input.fullName?.trim() || null,
         company: input.company?.trim() || null,
+        privacyConsent,
+        howDidYouHear,
+        attribution,
+        leadSource,
         status: 'ACTIVE',
         source: 'FREE',
         accessGranted: true,
@@ -84,13 +114,17 @@ export class CreateCourseCheckoutUseCase {
       email,
       fullName: input.fullName?.trim() || existing?.fullName || null,
       company: input.company?.trim() || existing?.company || null,
+      privacyConsent,
+      howDidYouHear: howDidYouHear ?? existing?.howDidYouHear ?? null,
+      attribution: attribution ?? existing?.attribution ?? null,
+      leadSource,
       status: 'PENDING',
       source: 'STRIPE',
       accessGranted: false,
     });
 
-    const cleanReturn = input.returnUrl.split('?')[0].replace(/\/$/, '');
-    const stripePriceId = this.config.isProduction ? course.stripePriceIdLive : course.stripePriceIdTest;
+    const isLive = this.paymentAdapter.isLiveMode ? this.paymentAdapter.isLiveMode() : this.config.isProduction;
+    const stripePriceId = isLive ? course.stripePriceIdLive : course.stripePriceIdTest;
 
     const checkout = await this.paymentAdapter.createCheckoutSession({
       courseId: course.id,
@@ -101,6 +135,9 @@ export class CreateCourseCheckoutUseCase {
       currency: course.currency,
       stripePriceId,
       customerEmail: email,
+      privacyConsent,
+      howDidYouHear: howDidYouHear ?? existing?.howDidYouHear ?? null,
+      leadSource,
       successUrl: `${cleanReturn}?session_id={CHECKOUT_SESSION_ID}&success=true`,
       cancelUrl: `${cleanReturn}?cancelled=true`,
     });
@@ -110,7 +147,7 @@ export class CreateCourseCheckoutUseCase {
       courseId: course.id,
       email,
       provider: 'stripe',
-      environment: this.config.isProduction ? 'production' : 'staging',
+      environment: isLive ? 'production' : 'staging',
       providerSessionId: checkout.providerSessionId,
       amountMinor: course.priceMinor,
       currency: course.currency,
@@ -121,6 +158,9 @@ export class CreateCourseCheckoutUseCase {
       email,
       fullName: input.fullName,
       courseSlug: course.slug,
+      howDidYouHear: howDidYouHear ?? existing?.howDidYouHear ?? null,
+      attribution: attribution ?? existing?.attribution ?? null,
+      source: leadSource,
     }).catch(() => undefined);
 
     return {
