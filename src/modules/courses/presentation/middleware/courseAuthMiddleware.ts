@@ -7,6 +7,7 @@ import { StaffActor } from '../../domain/entities/types';
 import { SessionExpiredError, SessionRequiredError } from '../../domain/errors/CourseDomainError';
 import { ISessionRepository } from '../../domain/repositories/interfaces';
 import { hashSessionToken, isSessionValid } from '../../domain/rules/courseRules';
+import { CourseMediaCache } from '../../infrastructure/cache/courseMediaCache';
 
 export interface CourseRequestSession {
   sessionId: string;
@@ -55,7 +56,8 @@ export function extractCourseSessionToken(req: Request, cookieName: string): str
 export function createCourseSessionMiddleware(
   sessionRepo: ISessionRepository,
   config: CoursesModuleConfig,
-  required = true
+  required = true,
+  mediaCache?: CourseMediaCache
 ) {
   return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     try {
@@ -71,8 +73,22 @@ export function createCourseSessionMiddleware(
       }
 
       const tokenHash = hashSessionToken(rawToken);
-      const session = await sessionRepo.findByTokenHash(tokenHash);
       const now = new Date();
+
+      if (mediaCache) {
+        const cached = mediaCache.getSession(tokenHash, now);
+        if (cached) {
+          req.courseSession = {
+            sessionId: cached.sessionId,
+            email: cached.email,
+            expiresAt: cached.expiresAt,
+          };
+          next();
+          return;
+        }
+      }
+
+      const session = await sessionRepo.findByTokenHash(tokenHash);
 
       if (!session || session.revokedAt !== null) {
         if (required) {
@@ -92,6 +108,14 @@ export function createCourseSessionMiddleware(
         }
         next();
         return;
+      }
+
+      if (mediaCache) {
+        mediaCache.setSession(
+          tokenHash,
+          { sessionId: session.id, email: session.email, expiresAt: session.expiresAt },
+          config.mediaAuthCacheTtlMs
+        );
       }
 
       await sessionRepo.touchLastSeen(session.id, now).catch(() => undefined);

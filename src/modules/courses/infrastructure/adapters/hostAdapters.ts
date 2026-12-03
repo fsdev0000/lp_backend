@@ -132,26 +132,71 @@ function inferMediaContentType(objectKey: string, upstreamType: string | null): 
   }
 }
 
-async function openSupabaseStorageStream(
-  bucket: string,
-  objectKey: string,
-  opts: { range?: string; method?: 'GET' | 'HEAD'; signal?: AbortSignal }
-): Promise<MediaStreamResult> {
+const SIGNED_URL_CACHE_MAX = 200;
+const SIGNED_URL_TTL_SECONDS = 180;
+const SIGNED_URL_CACHE_MS = 90_000;
+const signedUrlCache = new Map<string, { signedUrl: string; expiresAtMs: number }>();
+
+async function resolveCachedSignedUrl(bucket: string, objectKey: string): Promise<string> {
+  const key = `${bucket}:${objectKey}`;
+  const cached = signedUrlCache.get(key);
+  if (cached && Date.now() < cached.expiresAtMs) {
+    return cached.signedUrl;
+  }
+
   const supabase = await getSupabaseClient();
-  const { data, error } = await supabase.storage.from(bucket).createSignedUrl(objectKey, 120);
+  const { data, error } = await supabase.storage
+    .from(bucket)
+    .createSignedUrl(objectKey, SIGNED_URL_TTL_SECONDS);
 
   if (error || !data?.signedUrl) {
     throw new NotFoundError('Course media asset is currently unavailable.');
   }
 
+  if (signedUrlCache.has(key)) {
+    signedUrlCache.delete(key);
+  } else if (signedUrlCache.size >= SIGNED_URL_CACHE_MAX) {
+    const oldestKey = signedUrlCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      signedUrlCache.delete(oldestKey);
+    }
+  }
+  signedUrlCache.set(key, {
+    signedUrl: data.signedUrl,
+    expiresAtMs: Date.now() + SIGNED_URL_CACHE_MS,
+  });
+
+  return data.signedUrl;
+}
+
+async function openSupabaseStorageStream(
+  bucket: string,
+  objectKey: string,
+  opts: { range?: string; method?: 'GET' | 'HEAD'; signal?: AbortSignal }
+): Promise<MediaStreamResult> {
+  const cacheKey = `${bucket}:${objectKey}`;
   const method = opts.method || 'GET';
-  const upstream = await fetch(data.signedUrl, {
+
+  let signedUrl = await resolveCachedSignedUrl(bucket, objectKey);
+  let upstream = await fetch(signedUrl, {
     method,
     headers: opts.range ? { Range: opts.range } : undefined,
     signal: opts.signal,
   });
 
+  // If a cached signed URL expired or rotated early upstream, evict and retry once cleanly.
+  if (upstream.status === 401 || upstream.status === 403) {
+    signedUrlCache.delete(cacheKey);
+    signedUrl = await resolveCachedSignedUrl(bucket, objectKey);
+    upstream = await fetch(signedUrl, {
+      method,
+      headers: opts.range ? { Range: opts.range } : undefined,
+      signal: opts.signal,
+    });
+  }
+
   if (upstream.status === 404) {
+    signedUrlCache.delete(cacheKey);
     throw new NotFoundError('Course media asset is currently unavailable.');
   }
 

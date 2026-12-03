@@ -202,9 +202,11 @@ function pipeMediaStream(
   req: Request,
   res: Response,
   streamResult: MediaStreamResult,
-  cacheControl: string
+  cacheControl: string,
+  vary?: string
 ): void {
   res.setHeader('Cache-Control', cacheControl);
+  if (vary) res.setHeader('Vary', vary);
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Content-Disposition', 'inline');
   res.setHeader('Content-Type', streamResult.contentType || 'application/octet-stream');
@@ -265,7 +267,8 @@ async function handleMediaStreamRequest(
     range?: string;
     method: 'GET' | 'HEAD';
     signal: AbortSignal;
-  }) => Promise<MediaStreamResult>
+  }) => Promise<MediaStreamResult>,
+  vary?: string
 ): Promise<void> {
   const ac = new AbortController();
   res.on('close', () => {
@@ -277,7 +280,7 @@ async function handleMediaStreamRequest(
     const range = typeof req.headers.range === 'string' ? req.headers.range : undefined;
     const streamResult = await loader({ range, method, signal: ac.signal });
     if (ac.signal.aborted || res.headersSent) return;
-    pipeMediaStream(req, res, streamResult, cacheControl);
+    pipeMediaStream(req, res, streamResult, cacheControl, vary);
   } catch (err) {
     if (ac.signal.aborted && (err as any)?.name === 'AbortError') return;
     if (!res.headersSent) {
@@ -460,13 +463,18 @@ export class CourseLearningController {
   };
 
   streamVideoThumbnail = async (req: Request, res: Response) => {
-    await handleMediaStreamRequest(req, res, 'private, no-store', (opts) =>
-      this.streamVideoThumbnailUC.execute({
-        courseIdOrSlug: paramStr(req, 'slug'),
-        videoId: paramStr(req, 'videoId'),
-        email: req.courseSession?.email ?? null,
-        ...opts,
-      })
+    await handleMediaStreamRequest(
+      req,
+      res,
+      'private, max-age=300',
+      (opts) =>
+        this.streamVideoThumbnailUC.execute({
+          courseIdOrSlug: paramStr(req, 'slug'),
+          videoId: paramStr(req, 'videoId'),
+          email: req.courseSession?.email ?? null,
+          ...opts,
+        }),
+      'Cookie, Authorization'
     );
   };
 

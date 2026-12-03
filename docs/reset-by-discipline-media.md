@@ -50,10 +50,13 @@ This note explains where the 6 **Reset by Discipline** videos and thumbnails liv
 
 No code change, redeploy, or database edit is needed when replacing an existing step's video or thumbnail:
 
-1. Prepare the new file meeting the specs in Section 2 (including `-movflags +faststart` for MP4s or `1920x1080` `< 200 KB` for thumbnails).
-2. Open **Supabase Dashboard → Storage → `masterclass` bucket → `reset-by-discipline/`**.
-3. Upload the new file using the **exact same filename** listed in the table above (e.g., `stage-1.mp4` or `stage-1.webp`) and choose **Overwrite / Upsert** (or delete the old object first, then upload with the identical name).
+1. Prepare the new file meeting the specs in Section 2 (including `-movflags +faststart` at 3–5 Mbit/s 1080p for MP4s, or `1920x1080` `< 200 KB` for thumbnails).
+2. Open **Supabase Dashboard → Storage → `masterclass` bucket**:
+   - Videos live under **`reset_by_discipline/`**
+   - Thumbnails live under **`reset_by_discipline/thumbnails/`**
+3. Upload the new file using the **exact same filename** listed in the table above (e.g., `STAGE-01.mp4` in `reset_by_discipline/` or `Stage- 01.jpg` in `reset_by_discipline/thumbnails/`) and choose **Overwrite / Upsert** (or delete the old object first, then upload with the identical name).
 4. **Effect:**
-   - The next call to `GET /api/courses/reset-by-discipline/videos` immediately signs and returns the updated file.
-   - Any previously issued signed URL continues working only until its short-lived token expires (at most 6 hours).
+   - Media is streamed privately through the backend (`/api/v1/courses/reset-by-discipline/videos/:videoId/stream` and `/thumbnail`), never exposing Supabase URLs.
+   - The backend caches session/authorization and upstream signed URLs in memory for ~60–90 seconds so HTTP Range seeking has minimal overhead, while step thumbnails use `Cache-Control: private, max-age=300`.
+   - New uploads take effect once the short in-memory signed URL cache (up to 90s) expires or after server restart.
    - If the video duration changed significantly, update `durationSeconds` in `course_videos` via `PUT /api/v1/admin/courses/videos/:videoId`.

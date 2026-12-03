@@ -513,8 +513,25 @@ function createInMemoryHarness() {
     },
   };
 
+  const repoCalls = {
+    sessionFindByTokenHash: 0,
+    courseFindVideoById: 0,
+    enrollmentFindByCourseAndEmail: 0,
+  };
+  const baseCourseRepoFindVideoById = courseRepo.findVideoById.bind(courseRepo);
+  courseRepo.findVideoById = async (videoId: string) => {
+    repoCalls.courseFindVideoById += 1;
+    return baseCourseRepoFindVideoById(videoId);
+  };
+  const baseEnrollmentFindByCourseAndEmail = enrollmentRepo.findByCourseAndEmail.bind(enrollmentRepo);
+  enrollmentRepo.findByCourseAndEmail = async (courseId: string, email: string) => {
+    repoCalls.enrollmentFindByCourseAndEmail += 1;
+    return baseEnrollmentFindByCourseAndEmail(courseId, email);
+  };
+
   const sessionRepo: ISessionRepository = {
     async findByTokenHash(tokenHash) {
+      repoCalls.sessionFindByTokenHash += 1;
       return sessions.get(tokenHash) ?? null;
     },
     async touchLastSeen(sessionId, now) {
@@ -544,6 +561,7 @@ function createInMemoryHarness() {
     ghlSyncEnabled: false,
     frontendUrl: 'https://leadersperformance.ae',
     isProduction: false,
+    mediaAuthCacheTtlMs: 60_000,
   };
 
   const emailAdapter: IEmailDeliveryAdapter = {
@@ -833,6 +851,7 @@ function createInMemoryHarness() {
     scheduledReminders,
     planEmails,
     resetBookings,
+    repoCalls,
     bookingEmails,
     checkoutCalls,
     ghlTagCalls,
@@ -2039,7 +2058,9 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .set('Cookie', cookieHeader)
       .expect(200);
     expect(stepThumbRes.headers['content-type']).toContain('image/jpeg');
-    expect(stepThumbRes.headers['cache-control']).toBe('private, no-store');
+    expect(stepThumbRes.headers['cache-control']).toBe('private, max-age=300');
+    expect(stepThumbRes.headers['vary']).toContain('Cookie');
+    expect(stepThumbRes.headers['vary']).toContain('Authorization');
 
     const lockedStreamRes = await request(app)
       .get(`/api/v1/courses/reset-by-discipline/videos/${v1Id}/stream`)
@@ -2052,5 +2073,147 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .set('Authorization', `Bearer ${bearer}`)
       .expect(403);
     expect(lockedThumbRes.body.error).toBe('STEP_LOCKED');
+  });
+
+  it('caches positive media session and entitlement across HTTP Range seeks and invalidates on logout/revoke/step-unlock', async () => {
+    const { app, sessions, sentOtpCodes, repoCalls } = createInMemoryHarness();
+
+    const courseRes = await request(app)
+      .post('/api/v1/admin/courses')
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        slug: 'reset-by-discipline',
+        title: 'Reset by Discipline',
+        description: 'Recorded masterclass by Mr. Lionel Eersteling',
+        thumbnailStorageKey: 'reset_by_discipline/thumbnails/Welcome.jpg',
+        priceMinor: 25000,
+        currency: 'usd',
+      })
+      .expect(201);
+    const courseId = courseRes.body.data.id;
+
+    const secRes = await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/sections`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ sectionKey: 'course-steps', title: 'Steps', sortOrder: 1 })
+      .expect(201);
+
+    const v0Res = await request(app)
+      .post(`/api/v1/admin/courses/sections/${secRes.body.data.id}/videos`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        videoKey: 'orientation',
+        title: 'Orientation',
+        providerVideoRef: 'reset_by_discipline/WELCOME VIDEO.mp4',
+        thumbnailStorageKey: 'reset_by_discipline/thumbnails/Welcome.jpg',
+        durationSeconds: 143,
+        sortOrder: 1,
+      })
+      .expect(201);
+    const v0Id = v0Res.body.data.id;
+
+    const v1Res = await request(app)
+      .post(`/api/v1/admin/courses/sections/${secRes.body.data.id}/videos`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        videoKey: 'stage-1',
+        title: 'Stage 1',
+        providerVideoRef: 'reset_by_discipline/STAGE-01.mp4',
+        thumbnailStorageKey: 'reset_by_discipline/thumbnails/Stage- 01.jpg',
+        durationSeconds: 228,
+        sortOrder: 2,
+      })
+      .expect(201);
+    const v1Id = v1Res.body.data.id;
+
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/publish`)
+      .set('x-staff-token', 'lionel-admin')
+      .expect(200);
+
+    const buyerEmail = 'cache-tester@company.com';
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/enrollments/grant`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ email: buyerEmail, fullName: 'Cache Tester' })
+      .expect(201);
+
+    await request(app).post('/api/v1/courses/auth/request-otp').send({ email: buyerEmail }).expect(200);
+    const verifyRes = await request(app)
+      .post('/api/v1/courses/auth/verify-otp')
+      .send({ email: buyerEmail, code: sentOtpCodes[sentOtpCodes.length - 1].code })
+      .expect(200);
+    const bearer = verifyRes.body.sessionToken as string;
+
+    // 1. Three consecutive Range seeks on v0 hit session/video/enrollment DB only once (requests 2 & 3 = 0 DB lookups)
+    repoCalls.sessionFindByTokenHash = 0;
+    repoCalls.courseFindVideoById = 0;
+    repoCalls.enrollmentFindByCourseAndEmail = 0;
+
+    for (const [range, expectedBody] of [
+      ['bytes=0-3', '0123'],
+      ['bytes=4-7', '4567'],
+      ['bytes=8-11', '89AB'],
+    ] as const) {
+      const r = await request(app)
+        .get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/stream`)
+        .set('Authorization', `Bearer ${bearer}`)
+        .set('Range', range)
+        .expect(206);
+      expect(r.body.toString('utf8')).toBe(expectedBody);
+    }
+
+    expect(repoCalls.sessionFindByTokenHash).toBe(1);
+    expect(repoCalls.courseFindVideoById).toBe(1);
+    expect(repoCalls.enrollmentFindByCourseAndEmail).toBe(1);
+
+    // 2. Denied locked step (403 STEP_LOCKED) is NEVER cached: completing orientation immediately unlocks stage-1
+    await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/videos/${v1Id}/stream`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(403);
+
+    await request(app)
+      .put('/api/v1/courses/reset-by-discipline/progress')
+      .set('Authorization', `Bearer ${bearer}`)
+      .send({ step: 'orientation', event: 'completed' })
+      .expect(200);
+
+    await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/videos/${v1Id}/stream`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .set('Range', 'bytes=0-3')
+      .expect(206);
+
+    // 3. Logout immediately invalidates cached session
+    await request(app)
+      .post('/api/v1/courses/auth/logout')
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(200);
+    await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/stream`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(401);
+
+    // Restore session cleanly via unrevoking & test enrollment revocation invalidation
+    for (const s of sessions.values()) {
+      s.revokedAt = null;
+    }
+    await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/stream`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .set('Range', 'bytes=0-3')
+      .expect(206);
+
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/enrollments/revoke`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ email: buyerEmail, reason: 'chargeback' })
+      .expect(200);
+
+    await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/stream`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(403);
   });
 });

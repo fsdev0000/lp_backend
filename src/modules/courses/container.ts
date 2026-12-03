@@ -84,6 +84,7 @@ import {
   PrismaResetWorkbookRepository,
   PrismaSessionRepository,
 } from './infrastructure/persistence/prismaCourseRepositories';
+import { CourseMediaCache } from './infrastructure/cache/courseMediaCache';
 import {
   CourseAdminController,
   CourseAuthController,
@@ -121,6 +122,7 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
     overrides.resetWorkbookRepo ?? new PrismaResetWorkbookRepository(defaultPrisma);
   const otpRepo = overrides.otpRepo ?? new PrismaOtpRepository(defaultPrisma);
   const sessionRepo = overrides.sessionRepo ?? new PrismaSessionRepository(defaultPrisma);
+  const mediaCache = new CourseMediaCache();
 
   const emailAdapter = overrides.emailAdapter ?? new SmtpEmailAdapter();
   const videoAdapter = overrides.videoAdapter ?? new SupabaseVideoAdapter(config);
@@ -134,7 +136,7 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
   const authController = new CourseAuthController(
     new RequestOtpUseCase(otpRepo, emailAdapter, config),
     new VerifyOtpUseCase(otpRepo, config),
-    new LogoutUseCase(sessionRepo),
+    new LogoutUseCase(sessionRepo, mediaCache),
     config
   );
 
@@ -162,8 +164,22 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
     new UpdateVideoProgressUseCase(courseRepo, enrollmentRepo, progressRepo),
     new CompleteVideoUseCase(courseRepo, enrollmentRepo, progressRepo),
     new GetCourseVideosUseCase(courseRepo, enrollmentRepo, videoAdapter, storageAdapter, config, resetWorkbookRepo),
-    new StreamCourseVideoUseCase(courseRepo, enrollmentRepo, videoAdapter, resetWorkbookRepo),
-    new StreamCourseVideoThumbnailUseCase(courseRepo, enrollmentRepo, storageAdapter, resetWorkbookRepo),
+    new StreamCourseVideoUseCase(
+      courseRepo,
+      enrollmentRepo,
+      videoAdapter,
+      resetWorkbookRepo,
+      mediaCache,
+      config.mediaAuthCacheTtlMs
+    ),
+    new StreamCourseVideoThumbnailUseCase(
+      courseRepo,
+      enrollmentRepo,
+      storageAdapter,
+      resetWorkbookRepo,
+      mediaCache,
+      config.mediaAuthCacheTtlMs
+    ),
     new StreamCourseResourceUseCase(courseRepo, enrollmentRepo, storageAdapter),
     new GetResetProgressUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
     new RecordResetProgressUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
@@ -190,7 +206,7 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
     new DeleteVideoUseCase(courseRepo),
     new CreateResourceUseCase(courseRepo),
     new ManualGrantEnrollmentUseCase(courseRepo, enrollmentRepo, progressRepo, emailAdapter, config),
-    new RevokeEnrollmentUseCase(courseRepo, enrollmentRepo)
+    new RevokeEnrollmentUseCase(courseRepo, enrollmentRepo, mediaCache)
   );
 
   const webhookUseCase = new HandleCoursePaymentWebhookUseCase(
@@ -200,7 +216,8 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
     paymentAdapter,
     emailAdapter,
     ghlAdapter,
-    config
+    config,
+    mediaCache
   );
 
   const { coursesRouter, coursesAdminRouter } = createCoursesRouters({
@@ -211,6 +228,7 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
     catalogController,
     learningController,
     adminController,
+    mediaCache,
   });
 
   return {

@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { CoursesModuleConfig } from '../../config/courses.config';
 import { IStaffAuthAdapter } from '../../application/adapters/interfaces';
 import { ISessionRepository } from '../../domain/repositories/interfaces';
+import { CourseMediaCache } from '../../infrastructure/cache/courseMediaCache';
 import {
   CourseAdminController,
   CourseAuthController,
@@ -26,9 +27,16 @@ export function createCoursesRouters(deps: {
   catalogController: CourseCatalogController;
   learningController: CourseLearningController;
   adminController: CourseAdminController;
+  mediaCache?: CourseMediaCache;
 }) {
   const requireCourseSession = createCourseSessionMiddleware(deps.sessionRepo, deps.config, true);
   const optionalCourseSession = createCourseSessionMiddleware(deps.sessionRepo, deps.config, false);
+  const optionalCourseMediaSession = createCourseSessionMiddleware(
+    deps.sessionRepo,
+    deps.config,
+    false,
+    deps.mediaCache
+  );
   const requireSuperOrAdmin = createStaffAuthMiddleware(deps.staffAuthAdapter, ['super_admin', 'admin']);
   const requireCourseEditor = createStaffAuthMiddleware(deps.staffAuthAdapter, ['super_admin', 'admin', 'manager']);
 
@@ -64,8 +72,8 @@ export function createCoursesRouters(deps: {
   // 3. Private Media Proxy & Course Slug Operations
   coursesRouter.get('/:slug/thumbnail', deps.catalogController.streamCourseThumbnail);
   coursesRouter.get('/:slug/cover', deps.catalogController.streamCourseCover);
-  coursesRouter.get('/:slug/videos/:videoId/stream', optionalCourseSession, deps.learningController.streamVideo);
-  coursesRouter.get('/:slug/videos/:videoId/thumbnail', optionalCourseSession, deps.learningController.streamVideoThumbnail);
+  coursesRouter.get('/:slug/videos/:videoId/stream', optionalCourseMediaSession, deps.learningController.streamVideo);
+  coursesRouter.get('/:slug/videos/:videoId/thumbnail', optionalCourseMediaSession, deps.learningController.streamVideoThumbnail);
   coursesRouter.get('/:slug/resources/:resourceId/download', requireCourseSession, deps.learningController.streamResource);
   coursesRouter.get('/:slug', deps.catalogController.getBySlug);
   coursesRouter.get('/:slug/videos', requireCourseSession, deps.learningController.getCourseVideos);

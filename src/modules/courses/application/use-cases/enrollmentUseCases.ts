@@ -7,6 +7,7 @@ import {
   IProgressRepository,
 } from '../../domain/repositories/interfaces';
 import { hasActiveEntitlement, normalizeEmail, resolveSafeCourseReturnUrl } from '../../domain/rules/courseRules';
+import { CourseMediaCache } from '../../infrastructure/cache/courseMediaCache';
 import { IEmailDeliveryAdapter, IGhlAdapter, IPaymentAdapter } from '../adapters/interfaces';
 
 export class CreateCourseCheckoutUseCase {
@@ -179,7 +180,8 @@ export class HandleCoursePaymentWebhookUseCase {
     private readonly paymentAdapter: IPaymentAdapter,
     private readonly emailAdapter: IEmailDeliveryAdapter,
     private readonly ghlAdapter: IGhlAdapter,
-    private readonly config: CoursesModuleConfig
+    private readonly config: CoursesModuleConfig,
+    private readonly mediaCache?: CourseMediaCache
   ) {}
 
   async handleCheckoutCompleted(input: {
@@ -289,6 +291,9 @@ export class HandleCoursePaymentWebhookUseCase {
           revokeAccess: Boolean(input.fullyRefunded),
           revokedReason: input.fullyRefunded ? 'stripe_refund' : undefined,
         });
+        if (input.fullyRefunded) {
+          this.mediaCache?.invalidateUserAuth(payment.email);
+        }
       } else if (input.kind === 'DISPUTE_CREATED') {
         await this.paymentRepo.updatePaymentAndRevokeTx({
           paymentId: payment.id,
@@ -297,6 +302,7 @@ export class HandleCoursePaymentWebhookUseCase {
           revokeAccess: true,
           revokedReason: 'stripe_dispute_opened',
         });
+        this.mediaCache?.invalidateUserAuth(payment.email);
       } else if (input.kind === 'DISPUTE_WON') {
         await this.paymentRepo.updatePaymentAndRevokeTx({
           paymentId: payment.id,
@@ -377,7 +383,8 @@ export class ManualGrantEnrollmentUseCase {
 export class RevokeEnrollmentUseCase {
   constructor(
     private readonly courseRepo: ICourseRepository,
-    private readonly enrollmentRepo: IEnrollmentRepository
+    private readonly enrollmentRepo: IEnrollmentRepository,
+    private readonly mediaCache?: CourseMediaCache
   ) {}
 
   async execute(input: { courseId: string; email: string; reason: string }) {
@@ -388,7 +395,7 @@ export class RevokeEnrollmentUseCase {
     const existing = await this.enrollmentRepo.findByCourseAndEmail(course.id, email);
     if (!existing) throw new NotFoundError('Enrollment not found for this email.');
 
-    return this.enrollmentRepo.upsertEnrollment({
+    const updated = await this.enrollmentRepo.upsertEnrollment({
       courseId: course.id,
       email,
       status: 'REVOKED',
@@ -397,5 +404,7 @@ export class RevokeEnrollmentUseCase {
       revokedAt: new Date(),
       revokedReason: input.reason.trim() || 'revoked_by_admin',
     });
+    this.mediaCache?.invalidateUserAuth(email);
+    return updated;
   }
 }

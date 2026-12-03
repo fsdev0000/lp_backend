@@ -10,6 +10,7 @@ export interface CoursesModuleConfig {
   ghlSyncEnabled: boolean;
   frontendUrl: string;
   isProduction: boolean;
+  mediaAuthCacheTtlMs: number;
 }
 
 const MAX_SIGNED_URL_TTL_SECONDS = 6 * 60 * 60; // 6 hours hard cap
@@ -30,6 +31,10 @@ export function loadCoursesConfig(): CoursesModuleConfig {
   }
 
   const rawVideoTtl = Number(process.env.COURSES_VIDEO_URL_TTL_SECONDS) || MAX_SIGNED_URL_TTL_SECONDS;
+  const rawMediaCacheTtl = Number(process.env.COURSES_MEDIA_AUTH_CACHE_TTL_MS);
+  const mediaAuthCacheTtlMs = Number.isFinite(rawMediaCacheTtl)
+    ? Math.min(Math.max(0, rawMediaCacheTtl), 300_000)
+    : 60_000;
 
   return {
     otpSecret: otpSecret || 'dev-courses-otp-secret',
@@ -43,5 +48,6 @@ export function loadCoursesConfig(): CoursesModuleConfig {
     ghlSyncEnabled: process.env.COURSES_GHL_SYNC_ENABLED === 'true',
     frontendUrl: (process.env.FRONTEND_URL || 'https://leadersperformance.ae').replace(/\/$/, ''),
     isProduction: isProd,
+    mediaAuthCacheTtlMs,
   };
 }

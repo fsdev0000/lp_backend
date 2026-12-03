@@ -12,6 +12,7 @@ import {
   verifyOtpCode,
 } from '../../domain/rules/courseRules';
 import { OtpCooldownError, OtpInvalidError } from '../../domain/errors/CourseDomainError';
+import { CourseMediaCache } from '../../infrastructure/cache/courseMediaCache';
 import { IEmailDeliveryAdapter } from '../adapters/interfaces';
 
 export class RequestOtpUseCase {
@@ -147,10 +148,14 @@ export class GetSessionUseCase {
 }
 
 export class LogoutUseCase {
-  constructor(private readonly sessionRepo: ISessionRepository) {}
+  constructor(
+    private readonly sessionRepo: ISessionRepository,
+    private readonly mediaCache?: CourseMediaCache
+  ) {}
 
   async execute(sessionId?: string | null): Promise<void> {
     if (!sessionId) return;
     await this.sessionRepo.revokeSession(sessionId, 'user_logout', new Date());
+    this.mediaCache?.invalidateSessionById(sessionId);
   }
 }
