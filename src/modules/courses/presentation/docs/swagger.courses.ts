@@ -307,9 +307,9 @@ export const coursesSwaggerPaths: Record<string, any> = {
   '/courses/{slug}/videos': {
     get: {
       tags: [TAG_LEARNING],
-      summary: 'Get all course step videos and thumbnails with short-lived signed URLs (Entitled only)',
+      summary: 'Get course step videos and thumbnails with short-lived signed URLs for open steps only (Entitled only)',
       description:
-        'Returns each published video step (e.g. orientation, stage-1..stage-4, closing) with a private Supabase signed videoUrl and thumbnailUrl valid for at most 6 hours (21600s). Sets Cache-Control: private, no-store.',
+        'Returns published video steps (e.g. orientation, stage-1..stage-4, closing). For step-gated courses (reset-by-discipline), locked steps return locked: true with videoUrl: null and thumbnailUrl: null; open steps return private Supabase signed URLs valid for at most 6 hours (21600s). Sets Cache-Control: private, no-store.',
       security: customerSecurity,
       parameters: [
         { name: 'slug', in: 'path', required: true, schema: { type: 'string', example: 'reset-by-discipline' } },

@@ -2,13 +2,21 @@ import { CoursesModuleConfig } from '../../config/courses.config';
 import {
   CourseNotEntitledError,
   NotFoundError,
+  StepLockedError,
 } from '../../domain/errors/CourseDomainError';
 import {
   ICourseRepository,
   IEnrollmentRepository,
   IProgressRepository,
+  IResetWorkbookRepository,
 } from '../../domain/repositories/interfaces';
 import { calculateCompletionPercent, hasActiveEntitlement, normalizeEmail } from '../../domain/rules/courseRules';
+import {
+  computeOpenSteps,
+  normalizeCompletedSteps,
+  RESET_COURSE_KEY,
+  RESET_STEPS,
+} from '../../domain/rules/resetWorksheetRules';
 import { IStorageAdapter, IVideoProviderAdapter } from '../adapters/interfaces';
 
 export class GetMyCoursesUseCase {
@@ -157,7 +165,8 @@ export class GetVideoPlaybackUseCase {
     private readonly enrollmentRepo: IEnrollmentRepository,
     private readonly progressRepo: IProgressRepository,
     private readonly videoAdapter: IVideoProviderAdapter,
-    private readonly config: CoursesModuleConfig
+    private readonly config: CoursesModuleConfig,
+    private readonly resetWorkbookRepo?: IResetWorkbookRepository
   ) {}
 
   async execute(input: { courseId: string; videoId: string; email?: string | null }) {
@@ -175,9 +184,22 @@ export class GetVideoPlaybackUseCase {
 
     if (!video.isPreview) {
       if (!input.email) throw new CourseNotEntitledError();
-      const enrollment = await this.enrollmentRepo.findByCourseAndEmail(course.id, normalizeEmail(input.email));
+      const email = normalizeEmail(input.email);
+      const enrollment = await this.enrollmentRepo.findByCourseAndEmail(course.id, email);
       if (!hasActiveEntitlement(enrollment) || !enrollment) {
         throw new CourseNotEntitledError();
+      }
+      if (
+        course.slug === RESET_COURSE_KEY &&
+        this.resetWorkbookRepo &&
+        (RESET_STEPS as readonly string[]).includes(video.videoKey)
+      ) {
+        const state = await this.resetWorkbookRepo.findByEmail(RESET_COURSE_KEY, email);
+        const completed = normalizeCompletedSteps((state?.formData as any)?._progress?.completedSteps);
+        const openSteps = computeOpenSteps(completed);
+        if (!openSteps.includes(video.videoKey as any)) {
+          throw new StepLockedError(video.videoKey);
+        }
       }
       const vp = await this.progressRepo.getVideoProgress(enrollment.id, video.id);
       resumePositionSeconds = vp?.lastPositionSeconds ?? 0;
@@ -205,7 +227,8 @@ export class GetCourseVideosUseCase {
     private readonly enrollmentRepo: IEnrollmentRepository,
     private readonly videoAdapter: IVideoProviderAdapter,
     private readonly storageAdapter: IStorageAdapter,
-    private readonly config: CoursesModuleConfig
+    private readonly config: CoursesModuleConfig,
+    private readonly resetWorkbookRepo?: IResetWorkbookRepository
   ) {}
 
   async execute(input: { slugOrId: string; email: string; expiresInSeconds?: number }) {
@@ -230,10 +253,19 @@ export class GetCourseVideosUseCase {
         ? Math.min(Math.max(60, Math.floor(requested)), maxTtl)
         : maxTtl;
 
-    const [sections, rawVideos] = await Promise.all([
+    const [sections, rawVideos, resetState] = await Promise.all([
       this.courseRepo.listSections(course.id, true),
       this.courseRepo.listVideos(course.id, true),
+      course.slug === RESET_COURSE_KEY && this.resetWorkbookRepo
+        ? this.resetWorkbookRepo.findByEmail(RESET_COURSE_KEY, email)
+        : Promise.resolve(null),
     ]);
+
+    const openSteps =
+      course.slug === RESET_COURSE_KEY && this.resetWorkbookRepo
+        ? computeOpenSteps(normalizeCompletedSteps((resetState?.formData as any)?._progress?.completedSteps))
+        : null;
+    const openStepSet = openSteps ? new Set<string>(openSteps) : null;
 
     const sectionOrderMap = new Map(sections.map((s) => [s.id, s.sortOrder]));
     const videos = [...rawVideos].sort((a, b) => {
@@ -250,6 +282,19 @@ export class GetCourseVideosUseCase {
 
     const items = await Promise.all(
       videos.map(async (v) => {
+        if (openStepSet && !openStepSet.has(v.videoKey)) {
+          return {
+            step: v.videoKey,
+            videoId: v.id,
+            title: v.title,
+            durationSeconds: v.durationSeconds,
+            locked: true,
+            videoUrl: null,
+            thumbnailUrl: null,
+            expiresAt: null,
+          };
+        }
+
         let videoUrl: string | null = null;
         try {
           const playback = await this.videoAdapter.getSignedPlaybackUrl({
@@ -272,6 +317,7 @@ export class GetCourseVideosUseCase {
           videoId: v.id,
           title: v.title,
           durationSeconds: v.durationSeconds,
+          locked: false,
           videoUrl,
           thumbnailUrl,
           expiresAt,
@@ -283,6 +329,7 @@ export class GetCourseVideosUseCase {
       courseSlug: course.slug,
       expiresInSeconds: ttl,
       expiresAt,
+      ...(openSteps ? { openSteps } : {}),
       totalVideos: items.length,
       videos: items,
     };

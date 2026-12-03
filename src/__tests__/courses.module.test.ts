@@ -1070,6 +1070,7 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     expect(clampedRes.headers['cache-control']).toBe('private, no-store');
     expect(clampedRes.body.courseSlug).toBe('reset-by-discipline');
     expect(clampedRes.body.expiresInSeconds).toBe(21600);
+    expect(clampedRes.body.openSteps).toEqual(['orientation']);
     expect(clampedRes.body.totalVideos).toBe(6);
     expect(clampedRes.body.videos.map((v: any) => v.step)).toEqual([
       'orientation',
@@ -1079,35 +1080,59 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       'stage-4',
       'closing',
     ]);
-    for (const v of clampedRes.body.videos) {
-      expect(typeof v.title).toBe('string');
-      expect(typeof v.durationSeconds).toBe('number');
-      expect(v.videoUrl).toContain(`reset-by-discipline/${v.step}.mp4?ttl=21600`);
-      expect(v.thumbnailUrl).toContain(`asset/reset-by-discipline/${v.step}.webp?ttl=21600`);
+    // Initially ONLY orientation is open; locked steps must not expose signed video/thumbnail URLs
+    expect(clampedRes.body.videos[0].locked).toBe(false);
+    expect(clampedRes.body.videos[0].videoUrl).toContain('reset-by-discipline/orientation.mp4?ttl=21600');
+    expect(clampedRes.body.videos[0].thumbnailUrl).toContain('asset/reset-by-discipline/orientation.webp?ttl=21600');
+    for (const lockedVideo of clampedRes.body.videos.slice(1)) {
+      expect(lockedVideo.locked).toBe(true);
+      expect(lockedVideo.videoUrl).toBeNull();
+      expect(lockedVideo.thumbnailUrl).toBeNull();
+      expect(lockedVideo.expiresAt).toBeNull();
     }
 
-    // 5. Cookie auth also works & smaller expiresIn query parameter is respected
+    // Single-video playback for locked stage-1 also returns 403 STEP_LOCKED
+    const lockedPlaybackRes = await request(app)
+      .get(`/api/courses/${courseId}/videos/${createdVideoIds[1]}/playback`)
+      .set('Authorization', `Bearer ${sessionToken}`)
+      .expect(403);
+    expect(lockedPlaybackRes.body.error).toBe('STEP_LOCKED');
+
+    // Completing orientation unlocks stage-1 and returns signed URLs for orientation + stage-1 only
+    await request(app)
+      .put('/api/courses/reset-by-discipline/progress')
+      .set('Authorization', `Bearer ${sessionToken}`)
+      .send({ step: 'orientation', event: 'completed' })
+      .expect(200);
+
+    // 5. Cookie auth also works & smaller expiresIn query parameter is respected on open steps
     const customTtlRes = await request(app)
       .get('/api/courses/reset-by-discipline/videos?expiresIn=600')
       .set('Cookie', cookieHeader)
       .expect(200);
+    expect(customTtlRes.body.openSteps).toEqual(['orientation', 'stage-1']);
     expect(customTtlRes.body.expiresInSeconds).toBe(600);
     expect(customTtlRes.body.videos[0].videoUrl).toContain('ttl=600');
     expect(customTtlRes.body.videos[0].thumbnailUrl).toContain('ttl=600');
+    expect(customTtlRes.body.videos[1].locked).toBe(false);
+    expect(customTtlRes.body.videos[1].videoUrl).toContain('reset-by-discipline/stage-1.mp4?ttl=600');
+    expect(customTtlRes.body.videos[2].locked).toBe(true);
+    expect(customTtlRes.body.videos[2].videoUrl).toBeNull();
 
-    // 6. Missing asset on one step gracefully sets videoUrl: null without failing the list
+    // 6. Missing asset on an open step gracefully sets videoUrl: null without failing the list
     await request(app)
-      .put(`/api/v1/admin/courses/videos/${createdVideoIds[5]}`)
+      .put(`/api/v1/admin/courses/videos/${createdVideoIds[1]}`)
       .set('x-staff-token', 'lionel-admin')
-      .send({ providerVideoRef: 'reset-by-discipline/__missing__.mp4', sortOrder: 6 })
+      .send({ providerVideoRef: 'reset-by-discipline/__missing__.mp4', sortOrder: 2 })
       .expect(200);
     const partialRes = await request(app)
       .get('/api/courses/reset-by-discipline/videos')
       .set('Authorization', `Bearer ${sessionToken}`)
       .expect(200);
     expect(partialRes.body.videos).toHaveLength(6);
-    expect(partialRes.body.videos[5].step).toBe('closing');
-    expect(partialRes.body.videos[5].videoUrl).toBeNull();
+    expect(partialRes.body.videos[1].step).toBe('stage-1');
+    expect(partialRes.body.videos[1].locked).toBe(false);
+    expect(partialRes.body.videos[1].videoUrl).toBeNull();
     expect(partialRes.body.videos[0].videoUrl).toBeTruthy();
 
     // 7. Expired session -> 401 SESSION_EXPIRED with no URLs

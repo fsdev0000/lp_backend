@@ -152,11 +152,11 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
   const learningController = new CourseLearningController(
     new GetMyCoursesUseCase(enrollmentRepo, progressRepo, storageAdapter, config),
     new GetCourseContentUseCase(courseRepo, enrollmentRepo, progressRepo, storageAdapter, config),
-    new GetVideoPlaybackUseCase(courseRepo, enrollmentRepo, progressRepo, videoAdapter, config),
+    new GetVideoPlaybackUseCase(courseRepo, enrollmentRepo, progressRepo, videoAdapter, config, resetWorkbookRepo),
     new GetCourseProgressUseCase(courseRepo, enrollmentRepo, progressRepo),
     new UpdateVideoProgressUseCase(courseRepo, enrollmentRepo, progressRepo),
     new CompleteVideoUseCase(courseRepo, enrollmentRepo, progressRepo),
-    new GetCourseVideosUseCase(courseRepo, enrollmentRepo, videoAdapter, storageAdapter, config),
+    new GetCourseVideosUseCase(courseRepo, enrollmentRepo, videoAdapter, storageAdapter, config, resetWorkbookRepo),
     new GetResetProgressUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
     new RecordResetProgressUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
     new SaveResetWorksheetUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
