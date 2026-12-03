@@ -1,7 +1,9 @@
 import { CoursesModuleConfig } from '../../config/courses.config';
+import { CourseEntity, CourseVideoEntity, EnrollmentEntity } from '../../domain/entities/types';
 import {
   CourseNotEntitledError,
   NotFoundError,
+  SessionRequiredError,
   StepLockedError,
 } from '../../domain/errors/CourseDomainError';
 import {
@@ -10,24 +12,92 @@ import {
   IProgressRepository,
   IResetWorkbookRepository,
 } from '../../domain/repositories/interfaces';
-import { calculateCompletionPercent, hasActiveEntitlement, normalizeEmail } from '../../domain/rules/courseRules';
+import {
+  calculateCompletionPercent,
+  hasActiveEntitlement,
+  normalizeCourseBasePath,
+  normalizeEmail,
+} from '../../domain/rules/courseRules';
 import {
   computeOpenSteps,
   normalizeCompletedSteps,
   RESET_COURSE_KEY,
   RESET_STEPS,
 } from '../../domain/rules/resetWorksheetRules';
-import { IStorageAdapter, IVideoProviderAdapter } from '../adapters/interfaces';
+import { IStorageAdapter, IVideoProviderAdapter, MediaStreamResult } from '../adapters/interfaces';
+
+async function resolveCourseByIdOrSlug(
+  courseRepo: ICourseRepository,
+  idOrSlug: string
+): Promise<CourseEntity> {
+  const course =
+    (await courseRepo.findById(idOrSlug)) ??
+    (await courseRepo.findBySlug(idOrSlug.trim().toLowerCase()));
+  if (!course || course.status !== 'PUBLISHED') {
+    throw new NotFoundError('Course not found.');
+  }
+  return course;
+}
+
+async function authorizeVideoAccess(params: {
+  courseRepo: ICourseRepository;
+  enrollmentRepo: IEnrollmentRepository;
+  resetWorkbookRepo?: IResetWorkbookRepository;
+  courseIdOrSlug: string;
+  videoId: string;
+  email?: string | null;
+  requireSessionErrorWhenUnauthenticated: boolean;
+}): Promise<{
+  course: CourseEntity;
+  video: CourseVideoEntity;
+  enrollment: EnrollmentEntity | null;
+}> {
+  const course = await resolveCourseByIdOrSlug(params.courseRepo, params.courseIdOrSlug);
+  const video = await params.courseRepo.findVideoById(params.videoId);
+  if (!video || video.courseId !== course.id || !video.isPublished) {
+    throw new NotFoundError('Video not found.');
+  }
+
+  let enrollment: EnrollmentEntity | null = null;
+  if (!video.isPreview) {
+    if (!params.email) {
+      if (params.requireSessionErrorWhenUnauthenticated) {
+        throw new SessionRequiredError();
+      }
+      throw new CourseNotEntitledError();
+    }
+    const email = normalizeEmail(params.email);
+    enrollment = await params.enrollmentRepo.findByCourseAndEmail(course.id, email);
+    if (!hasActiveEntitlement(enrollment) || !enrollment) {
+      throw new CourseNotEntitledError();
+    }
+    if (
+      course.slug === RESET_COURSE_KEY &&
+      params.resetWorkbookRepo &&
+      (RESET_STEPS as readonly string[]).includes(video.videoKey)
+    ) {
+      const state = await params.resetWorkbookRepo.findByEmail(RESET_COURSE_KEY, email);
+      const completed = normalizeCompletedSteps((state?.formData as any)?._progress?.completedSteps);
+      const openSteps = computeOpenSteps(completed);
+      if (!openSteps.includes(video.videoKey as any)) {
+        throw new StepLockedError(video.videoKey);
+      }
+    }
+  }
+
+  return { course, video, enrollment };
+}
 
 export class GetMyCoursesUseCase {
   constructor(
     private readonly enrollmentRepo: IEnrollmentRepository,
     private readonly progressRepo: IProgressRepository,
-    private readonly storageAdapter: IStorageAdapter,
-    private readonly config: CoursesModuleConfig
+    _storageAdapter: IStorageAdapter,
+    _config: CoursesModuleConfig
   ) {}
 
-  async execute(email: string) {
+  async execute(email: string, basePath?: string) {
+    const base = normalizeCourseBasePath(basePath);
     const normalized = normalizeEmail(email);
     const rows = await this.enrollmentRepo.listActiveByEmail(normalized);
     const now = new Date();
@@ -35,18 +105,13 @@ export class GetMyCoursesUseCase {
 
     return Promise.all(
       activeRows.map(async ({ enrollment, course }) => {
-        const [progress, thumbnailUrl] = await Promise.all([
-          this.progressRepo.getCourseProgress(enrollment.id),
-          course.thumbnailStorageKey
-            ? this.storageAdapter.getSignedAssetUrl(course.thumbnailStorageKey, this.config.videoUrlTtlSeconds)
-            : Promise.resolve(null),
-        ]);
+        const progress = await this.progressRepo.getCourseProgress(enrollment.id);
         return {
           courseId: course.id,
           slug: course.slug,
           title: course.title,
           subtitle: course.subtitle,
-          thumbnailUrl,
+          thumbnailUrl: course.thumbnailStorageKey ? `${base}/${course.slug}/thumbnail` : null,
           enrolledAt: enrollment.enrolledAt,
           expiresAt: enrollment.expiresAt,
           progress: {
@@ -68,67 +133,74 @@ export class GetCourseContentUseCase {
     private readonly courseRepo: ICourseRepository,
     private readonly enrollmentRepo: IEnrollmentRepository,
     private readonly progressRepo: IProgressRepository,
-    private readonly storageAdapter: IStorageAdapter,
-    private readonly config: CoursesModuleConfig
+    _storageAdapter: IStorageAdapter,
+    _config: CoursesModuleConfig,
+    private readonly resetWorkbookRepo?: IResetWorkbookRepository
   ) {}
 
-  async execute(input: { courseId: string; email: string }) {
+  async execute(input: { courseId: string; email: string; basePath?: string }) {
+    const base = normalizeCourseBasePath(input.basePath);
     const email = normalizeEmail(input.email);
-    const course = await this.courseRepo.findById(input.courseId);
-    if (!course || course.status !== 'PUBLISHED') {
-      throw new NotFoundError('Course not found.');
-    }
+    const course = await resolveCourseByIdOrSlug(this.courseRepo, input.courseId);
 
     const enrollment = await this.enrollmentRepo.findByCourseAndEmail(course.id, email);
     if (!hasActiveEntitlement(enrollment) || !enrollment) {
       throw new CourseNotEntitledError();
     }
 
-    const [sections, videos, resources, courseProg, videoProgs] = await Promise.all([
+    const [sections, videos, resources, courseProg, videoProgs, resetState] = await Promise.all([
       this.courseRepo.listSections(course.id, true),
       this.courseRepo.listVideos(course.id, true),
       this.courseRepo.listResources(course.id),
       this.progressRepo.getCourseProgress(enrollment.id),
       this.progressRepo.listVideoProgress(enrollment.id),
+      course.slug === RESET_COURSE_KEY && this.resetWorkbookRepo
+        ? this.resetWorkbookRepo.findByEmail(RESET_COURSE_KEY, email)
+        : Promise.resolve(null),
     ]);
+
+    const openStepSet =
+      course.slug === RESET_COURSE_KEY && this.resetWorkbookRepo
+        ? new Set<string>(
+            computeOpenSteps(normalizeCompletedSteps((resetState?.formData as any)?._progress?.completedSteps))
+          )
+        : null;
 
     const progMap = new Map(videoProgs.map((vp) => [vp.videoId, vp]));
 
-    const signedVideos = await Promise.all(
-      videos.map(async (v) => {
-        const vp = progMap.get(v.id);
-        const thumbnailUrl = v.thumbnailStorageKey
-          ? await this.storageAdapter.getSignedAssetUrl(v.thumbnailStorageKey, this.config.videoUrlTtlSeconds)
+    const signedVideos = videos.map((v) => {
+      const vp = progMap.get(v.id);
+      const isLocked = Boolean(openStepSet && !openStepSet.has(v.videoKey));
+      const thumbnailUrl =
+        !isLocked && v.thumbnailStorageKey
+          ? `${base}/${course.slug}/videos/${v.id}/thumbnail`
           : null;
-        return {
-          id: v.id,
-          sectionId: v.sectionId,
-          videoKey: v.videoKey,
-          title: v.title,
-          description: v.description,
-          durationSeconds: v.durationSeconds,
-          sortOrder: v.sortOrder,
-          thumbnailUrl,
-          progress: {
-            status: vp?.status ?? 'NOT_STARTED',
-            lastPositionSeconds: vp?.lastPositionSeconds ?? 0,
-            completedAt: vp?.completedAt ?? null,
-          },
-        };
-      })
-    );
+      return {
+        id: v.id,
+        sectionId: v.sectionId,
+        videoKey: v.videoKey,
+        title: v.title,
+        description: v.description,
+        durationSeconds: v.durationSeconds,
+        sortOrder: v.sortOrder,
+        thumbnailUrl,
+        progress: {
+          status: vp?.status ?? 'NOT_STARTED',
+          lastPositionSeconds: vp?.lastPositionSeconds ?? 0,
+          completedAt: vp?.completedAt ?? null,
+        },
+      };
+    });
 
-    const signedResources = await Promise.all(
-      resources.map(async (r) => ({
-        id: r.id,
-        videoId: r.videoId,
-        title: r.title,
-        resourceType: r.resourceType,
-        downloadUrl: r.storageKey
-          ? await this.storageAdapter.getSignedAssetUrl(r.storageKey, this.config.videoUrlTtlSeconds)
-          : r.externalUrl,
-      }))
-    );
+    const signedResources = resources.map((r) => ({
+      id: r.id,
+      videoId: r.videoId,
+      title: r.title,
+      resourceType: r.resourceType,
+      downloadUrl: r.storageKey
+        ? `${base}/${course.slug}/resources/${r.id}/download`
+        : r.externalUrl,
+    }));
 
     return {
       course: {
@@ -169,38 +241,20 @@ export class GetVideoPlaybackUseCase {
     private readonly resetWorkbookRepo?: IResetWorkbookRepository
   ) {}
 
-  async execute(input: { courseId: string; videoId: string; email?: string | null }) {
-    const course = await this.courseRepo.findById(input.courseId);
-    if (!course || course.status !== 'PUBLISHED') {
-      throw new NotFoundError('Course not found.');
-    }
-
-    const video = await this.courseRepo.findVideoById(input.videoId);
-    if (!video || video.courseId !== course.id || !video.isPublished) {
-      throw new NotFoundError('Video not found.');
-    }
+  async execute(input: { courseId: string; videoId: string; email?: string | null; basePath?: string }) {
+    const base = normalizeCourseBasePath(input.basePath);
+    const { course, video, enrollment } = await authorizeVideoAccess({
+      courseRepo: this.courseRepo,
+      enrollmentRepo: this.enrollmentRepo,
+      resetWorkbookRepo: this.resetWorkbookRepo,
+      courseIdOrSlug: input.courseId,
+      videoId: input.videoId,
+      email: input.email,
+      requireSessionErrorWhenUnauthenticated: false,
+    });
 
     let resumePositionSeconds = 0;
-
-    if (!video.isPreview) {
-      if (!input.email) throw new CourseNotEntitledError();
-      const email = normalizeEmail(input.email);
-      const enrollment = await this.enrollmentRepo.findByCourseAndEmail(course.id, email);
-      if (!hasActiveEntitlement(enrollment) || !enrollment) {
-        throw new CourseNotEntitledError();
-      }
-      if (
-        course.slug === RESET_COURSE_KEY &&
-        this.resetWorkbookRepo &&
-        (RESET_STEPS as readonly string[]).includes(video.videoKey)
-      ) {
-        const state = await this.resetWorkbookRepo.findByEmail(RESET_COURSE_KEY, email);
-        const completed = normalizeCompletedSteps((state?.formData as any)?._progress?.completedSteps);
-        const openSteps = computeOpenSteps(completed);
-        if (!openSteps.includes(video.videoKey as any)) {
-          throw new StepLockedError(video.videoKey);
-        }
-      }
+    if (enrollment) {
       const vp = await this.progressRepo.getVideoProgress(enrollment.id, video.id);
       resumePositionSeconds = vp?.lastPositionSeconds ?? 0;
     }
@@ -214,7 +268,10 @@ export class GetVideoPlaybackUseCase {
       videoId: video.id,
       title: video.title,
       durationSeconds: video.durationSeconds,
-      playbackUrl: playback.url,
+      playbackUrl: `${base}/${course.slug}/videos/${video.id}/stream`,
+      thumbnailUrl: video.thumbnailStorageKey
+        ? `${base}/${course.slug}/videos/${video.id}/thumbnail`
+        : null,
       expiresAt: playback.expiresAt,
       resumePositionSeconds,
     };
@@ -226,20 +283,20 @@ export class GetCourseVideosUseCase {
     private readonly courseRepo: ICourseRepository,
     private readonly enrollmentRepo: IEnrollmentRepository,
     private readonly videoAdapter: IVideoProviderAdapter,
-    private readonly storageAdapter: IStorageAdapter,
+    _storageAdapter: IStorageAdapter,
     private readonly config: CoursesModuleConfig,
     private readonly resetWorkbookRepo?: IResetWorkbookRepository
   ) {}
 
-  async execute(input: { slugOrId: string; email: string; expiresInSeconds?: number }) {
+  async execute(input: {
+    slugOrId: string;
+    email: string;
+    expiresInSeconds?: number;
+    basePath?: string;
+  }) {
+    const base = normalizeCourseBasePath(input.basePath);
     const email = normalizeEmail(input.email);
-    const course =
-      (await this.courseRepo.findBySlug(input.slugOrId)) ??
-      (await this.courseRepo.findById(input.slugOrId));
-
-    if (!course || course.status !== 'PUBLISHED') {
-      throw new NotFoundError('Course not found.');
-    }
+    const course = await resolveCourseByIdOrSlug(this.courseRepo, input.slugOrId);
 
     const enrollment = await this.enrollmentRepo.findByCourseAndEmail(course.id, email);
     if (!hasActiveEntitlement(enrollment) || !enrollment) {
@@ -295,21 +352,22 @@ export class GetCourseVideosUseCase {
           };
         }
 
-        let videoUrl: string | null = null;
+        let videoAvailable = false;
         try {
-          const playback = await this.videoAdapter.getSignedPlaybackUrl({
+          await this.videoAdapter.getSignedPlaybackUrl({
             providerVideoRef: v.providerVideoRef,
             ttlSeconds: ttl,
           });
-          videoUrl = playback.url;
+          videoAvailable = true;
         } catch (err) {
           if (!(err instanceof NotFoundError)) {
             throw err;
           }
         }
 
+        const videoUrl = videoAvailable ? `${base}/${course.slug}/videos/${v.id}/stream` : null;
         const thumbnailUrl = v.thumbnailStorageKey
-          ? await this.storageAdapter.getSignedAssetUrl(v.thumbnailStorageKey, ttl)
+          ? `${base}/${course.slug}/videos/${v.id}/thumbnail`
           : null;
 
         return {
@@ -333,6 +391,156 @@ export class GetCourseVideosUseCase {
       totalVideos: items.length,
       videos: items,
     };
+  }
+}
+
+export class StreamCourseVideoUseCase {
+  constructor(
+    private readonly courseRepo: ICourseRepository,
+    private readonly enrollmentRepo: IEnrollmentRepository,
+    private readonly videoAdapter: IVideoProviderAdapter,
+    private readonly resetWorkbookRepo?: IResetWorkbookRepository
+  ) {}
+
+  async execute(input: {
+    courseIdOrSlug: string;
+    videoId: string;
+    email?: string | null;
+    range?: string;
+    method?: 'GET' | 'HEAD';
+    signal?: AbortSignal;
+  }): Promise<MediaStreamResult> {
+    const { video } = await authorizeVideoAccess({
+      courseRepo: this.courseRepo,
+      enrollmentRepo: this.enrollmentRepo,
+      resetWorkbookRepo: this.resetWorkbookRepo,
+      courseIdOrSlug: input.courseIdOrSlug,
+      videoId: input.videoId,
+      email: input.email,
+      requireSessionErrorWhenUnauthenticated: true,
+    });
+
+    return this.videoAdapter.openVideoStream({
+      providerVideoRef: video.providerVideoRef,
+      range: input.range,
+      method: input.method,
+      signal: input.signal,
+    });
+  }
+}
+
+export class StreamCourseVideoThumbnailUseCase {
+  constructor(
+    private readonly courseRepo: ICourseRepository,
+    private readonly enrollmentRepo: IEnrollmentRepository,
+    private readonly storageAdapter: IStorageAdapter,
+    private readonly resetWorkbookRepo?: IResetWorkbookRepository
+  ) {}
+
+  async execute(input: {
+    courseIdOrSlug: string;
+    videoId: string;
+    email?: string | null;
+    range?: string;
+    method?: 'GET' | 'HEAD';
+    signal?: AbortSignal;
+  }): Promise<MediaStreamResult> {
+    const { video } = await authorizeVideoAccess({
+      courseRepo: this.courseRepo,
+      enrollmentRepo: this.enrollmentRepo,
+      resetWorkbookRepo: this.resetWorkbookRepo,
+      courseIdOrSlug: input.courseIdOrSlug,
+      videoId: input.videoId,
+      email: input.email,
+      requireSessionErrorWhenUnauthenticated: true,
+    });
+
+    if (!video.thumbnailStorageKey) {
+      throw new NotFoundError('Video thumbnail not found.');
+    }
+
+    return this.storageAdapter.openAssetStream({
+      storageKey: video.thumbnailStorageKey,
+      range: input.range,
+      method: input.method,
+      signal: input.signal,
+    });
+  }
+}
+
+export class StreamCourseImageUseCase {
+  constructor(
+    private readonly courseRepo: ICourseRepository,
+    private readonly storageAdapter: IStorageAdapter
+  ) {}
+
+  async execute(input: {
+    slugOrId: string;
+    kind: 'thumbnail' | 'cover';
+    range?: string;
+    method?: 'GET' | 'HEAD';
+    signal?: AbortSignal;
+  }): Promise<MediaStreamResult> {
+    const course =
+      (await this.courseRepo.findBySlug(input.slugOrId.trim().toLowerCase())) ??
+      (await this.courseRepo.findById(input.slugOrId));
+
+    if (!course || course.status !== 'PUBLISHED' || course.visibility === 'PRIVATE') {
+      throw new NotFoundError('Course not found.');
+    }
+
+    const storageKey =
+      input.kind === 'cover'
+        ? course.coverStorageKey || course.thumbnailStorageKey
+        : course.thumbnailStorageKey || course.coverStorageKey;
+
+    if (!storageKey) {
+      throw new NotFoundError('Course image not found.');
+    }
+
+    return this.storageAdapter.openAssetStream({
+      storageKey,
+      range: input.range,
+      method: input.method,
+      signal: input.signal,
+    });
+  }
+}
+
+export class StreamCourseResourceUseCase {
+  constructor(
+    private readonly courseRepo: ICourseRepository,
+    private readonly enrollmentRepo: IEnrollmentRepository,
+    private readonly storageAdapter: IStorageAdapter
+  ) {}
+
+  async execute(input: {
+    courseIdOrSlug: string;
+    resourceId: string;
+    email: string;
+    range?: string;
+    method?: 'GET' | 'HEAD';
+    signal?: AbortSignal;
+  }): Promise<MediaStreamResult> {
+    const email = normalizeEmail(input.email);
+    const course = await resolveCourseByIdOrSlug(this.courseRepo, input.courseIdOrSlug);
+    const enrollment = await this.enrollmentRepo.findByCourseAndEmail(course.id, email);
+    if (!hasActiveEntitlement(enrollment) || !enrollment) {
+      throw new CourseNotEntitledError();
+    }
+
+    const resources = await this.courseRepo.listResources(course.id);
+    const resource = resources.find((r) => r.id === input.resourceId);
+    if (!resource || !resource.storageKey) {
+      throw new NotFoundError('Course resource not found.');
+    }
+
+    return this.storageAdapter.openAssetStream({
+      storageKey: resource.storageKey,
+      range: input.range,
+      method: input.method,
+      signal: input.signal,
+    });
   }
 }
 

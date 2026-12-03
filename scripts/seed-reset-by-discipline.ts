@@ -5,15 +5,61 @@ interface StepSeed {
   title: string;
   durationSeconds: number;
   sortOrder: number;
+  videoRef: string;
+  thumbnailKey: string;
 }
 
+const COURSE_THUMBNAIL_KEY = 'reset_by_discipline/thumbnails/Welcome.jpg';
+
 const RESET_STEPS: StepSeed[] = [
-  { step: 'orientation', title: 'Orientation', durationSeconds: 143, sortOrder: 1 },
-  { step: 'stage-1', title: 'Stage 1', durationSeconds: 228, sortOrder: 2 },
-  { step: 'stage-2', title: 'Stage 2', durationSeconds: 191, sortOrder: 3 },
-  { step: 'stage-3', title: 'Stage 3', durationSeconds: 173, sortOrder: 4 },
-  { step: 'stage-4', title: 'Stage 4', durationSeconds: 152, sortOrder: 5 },
-  { step: 'closing', title: 'Closing', durationSeconds: 139, sortOrder: 6 },
+  {
+    step: 'orientation',
+    title: 'Orientation',
+    durationSeconds: 143,
+    sortOrder: 1,
+    videoRef: 'reset_by_discipline/WELCOME VIDEO.mp4',
+    thumbnailKey: 'reset_by_discipline/thumbnails/Welcome.jpg',
+  },
+  {
+    step: 'stage-1',
+    title: 'Stage 1',
+    durationSeconds: 228,
+    sortOrder: 2,
+    videoRef: 'reset_by_discipline/STAGE-01.mp4',
+    thumbnailKey: 'reset_by_discipline/thumbnails/Stage- 01.jpg',
+  },
+  {
+    step: 'stage-2',
+    title: 'Stage 2',
+    durationSeconds: 191,
+    sortOrder: 3,
+    videoRef: 'reset_by_discipline/STAGE-02.mp4',
+    thumbnailKey: 'reset_by_discipline/thumbnails/Stage- 02.jpg',
+  },
+  {
+    step: 'stage-3',
+    title: 'Stage 3',
+    durationSeconds: 173,
+    sortOrder: 4,
+    videoRef: 'reset_by_discipline/STAGE-03.mp4',
+    thumbnailKey: 'reset_by_discipline/thumbnails/Stage- 03.jpg',
+  },
+  {
+    step: 'stage-4',
+    title: 'Stage 4',
+    durationSeconds: 152,
+    sortOrder: 5,
+    videoRef: 'reset_by_discipline/STAGE-04.mp4',
+    thumbnailKey: 'reset_by_discipline/thumbnails/Stage- 04.jpg',
+  },
+  {
+    step: 'closing',
+    title: 'Closing',
+    durationSeconds: 139,
+    sortOrder: 6,
+    videoRef: 'reset_by_discipline/CLOSING VIDEO.mp4',
+    thumbnailKey: 'reset_by_discipline/thumbnails/Ending.jpg',
+  },
 ];
 
 async function main() {
@@ -28,8 +74,8 @@ async function main() {
       subtitle: 'Recorded Founder-Led Program by Mr. Lionel Eersteling',
       description:
         'Six structured recorded sessions (Orientation, Stages 1-4, and Closing) designed to rebuild personal discipline and weekly execution rhythm.',
-      thumbnailStorageKey: 'reset-by-discipline/orientation.webp',
-      coverStorageKey: 'reset-by-discipline/orientation.webp',
+      thumbnailStorageKey: COURSE_THUMBNAIL_KEY,
+      coverStorageKey: COURSE_THUMBNAIL_KEY,
       priceMinor: 25000,
       currency: 'usd',
       accessType: 'PAID',
@@ -42,6 +88,8 @@ async function main() {
     },
     update: {
       title: 'Reset by Discipline',
+      thumbnailStorageKey: COURSE_THUMBNAIL_KEY,
+      coverStorageKey: COURSE_THUMBNAIL_KEY,
       priceMinor: 25000,
       currency: 'usd',
       accessType: 'PAID',
@@ -87,8 +135,8 @@ async function main() {
         videoKey: item.step,
         title: item.title,
         videoProvider: 'supabase',
-        providerVideoRef: `reset-by-discipline/${item.step}.mp4`,
-        thumbnailStorageKey: `reset-by-discipline/${item.step}.webp`,
+        providerVideoRef: item.videoRef,
+        thumbnailStorageKey: item.thumbnailKey,
         durationSeconds: item.durationSeconds,
         sortOrder: item.sortOrder,
         isPreview: false,
@@ -97,8 +145,8 @@ async function main() {
       update: {
         sectionId: section.id,
         title: item.title,
-        providerVideoRef: `reset-by-discipline/${item.step}.mp4`,
-        thumbnailStorageKey: `reset-by-discipline/${item.step}.webp`,
+        providerVideoRef: item.videoRef,
+        thumbnailStorageKey: item.thumbnailKey,
         durationSeconds: item.durationSeconds,
         sortOrder: item.sortOrder,
         isPublished: true,

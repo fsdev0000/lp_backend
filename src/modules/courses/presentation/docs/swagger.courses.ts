@@ -289,6 +289,40 @@ export const coursesSwaggerPaths: Record<string, any> = {
     },
   },
 
+  '/courses/{slug}/thumbnail': {
+    get: {
+      tags: [TAG_CATALOG],
+      summary: 'Stream public course thumbnail image through backend proxy',
+      description:
+        'Streams the course thumbnail from private Supabase Storage through the backend without exposing any Supabase URL.',
+      security: [],
+      parameters: [
+        { name: 'slug', in: 'path', required: true, schema: { type: 'string', example: 'reset-by-discipline' } },
+      ],
+      responses: {
+        200: { description: 'Course thumbnail binary stream (e.g. image/jpeg)' },
+        404: errResp('Course or thumbnail not found.', 'NOT_FOUND'),
+      },
+    },
+  },
+
+  '/courses/{slug}/cover': {
+    get: {
+      tags: [TAG_CATALOG],
+      summary: 'Stream public course cover image through backend proxy',
+      description:
+        'Streams the course cover image from private Supabase Storage through the backend without exposing any Supabase URL.',
+      security: [],
+      parameters: [
+        { name: 'slug', in: 'path', required: true, schema: { type: 'string', example: 'reset-by-discipline' } },
+      ],
+      responses: {
+        200: { description: 'Course cover image binary stream (e.g. image/jpeg)' },
+        404: errResp('Course or cover image not found.', 'NOT_FOUND'),
+      },
+    },
+  },
+
   '/courses/{slug}': {
     get: {
       tags: [TAG_CATALOG],
@@ -307,9 +341,9 @@ export const coursesSwaggerPaths: Record<string, any> = {
   '/courses/{slug}/videos': {
     get: {
       tags: [TAG_LEARNING],
-      summary: 'Get course step videos and thumbnails with short-lived signed URLs for open steps only (Entitled only)',
+      summary: 'Get course step videos and private backend proxy URLs for open steps only (Entitled only)',
       description:
-        'Returns published video steps (e.g. orientation, stage-1..stage-4, closing). For step-gated courses (reset-by-discipline), locked steps return locked: true with videoUrl: null and thumbnailUrl: null; open steps return private Supabase signed URLs valid for at most 6 hours (21600s). Sets Cache-Control: private, no-store.',
+        'Returns published video steps (e.g. orientation, stage-1..stage-4, closing). For step-gated courses (reset-by-discipline), locked steps return locked: true with videoUrl: null and thumbnailUrl: null; open steps return private backend proxy paths (/api/v1/courses/{slug}/videos/{videoId}/stream and /thumbnail) — never direct Supabase URLs. Sets Cache-Control: private, no-store.',
       security: customerSecurity,
       parameters: [
         { name: 'slug', in: 'path', required: true, schema: { type: 'string', example: 'reset-by-discipline' } },
@@ -318,12 +352,12 @@ export const coursesSwaggerPaths: Record<string, any> = {
           in: 'query',
           required: false,
           schema: { type: 'integer', minimum: 60, maximum: 21600, example: 21600 },
-          description: 'Optional signed URL TTL in seconds (clamped between 60 and 21600).',
+          description: 'Optional session metadata window in seconds (clamped between 60 and 21600).',
         },
       ],
       responses: {
         200: {
-          description: 'Ordered step videos and thumbnails with signed URLs (TTL <= 6h)',
+          description: 'Ordered step videos and thumbnails with private backend proxy paths',
           content: {
             'application/json': {
               example: {
@@ -338,8 +372,9 @@ export const coursesSwaggerPaths: Record<string, any> = {
                     videoId: '...',
                     title: 'Orientation',
                     durationSeconds: 143,
-                    videoUrl: 'https://.../storage/v1/object/sign/masterclass/reset-by-discipline/orientation.mp4?token=...',
-                    thumbnailUrl: 'https://.../storage/v1/object/sign/masterclass/reset-by-discipline/orientation.webp?token=...',
+                    locked: false,
+                    videoUrl: '/api/v1/courses/reset-by-discipline/videos/{videoId}/stream',
+                    thumbnailUrl: '/api/v1/courses/reset-by-discipline/videos/{videoId}/thumbnail',
                     expiresAt: '2026-12-02T22:00:00.000Z',
                   },
                 ],
@@ -350,6 +385,66 @@ export const coursesSwaggerPaths: Record<string, any> = {
         401: errResp('Authentication required.', 'SESSION_REQUIRED'),
         403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
         404: errResp('Course not found.', 'NOT_FOUND'),
+      },
+    },
+  },
+
+  '/courses/{slug}/videos/{videoId}/stream': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'Stream private course video with HTTP Range support through backend proxy',
+      description:
+        'Streams MP4 video bytes privately from Supabase Storage via the backend with Accept-Ranges: bytes and 206 Partial Content seeking support. Enforces customer session, active enrollment, and step lock without exposing any Supabase URL.',
+      security: customerSecurity,
+      parameters: [
+        { name: 'slug', in: 'path', required: true, schema: { type: 'string', example: 'reset-by-discipline' } },
+        uuidParam('videoId', 'Video UUID'),
+      ],
+      responses: {
+        200: { description: 'Full video stream (video/mp4)' },
+        206: { description: 'Partial video stream for HTTP Range seeking (video/mp4)' },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required or step is locked.', 'COURSE_NOT_ENTITLED'),
+        404: errResp('Video not found.', 'NOT_FOUND'),
+        416: { description: 'Range Not Satisfiable' },
+      },
+    },
+  },
+
+  '/courses/{slug}/videos/{videoId}/thumbnail': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'Stream private step thumbnail image through backend proxy',
+      description:
+        'Streams the step thumbnail image from private Supabase Storage through the backend. Enforces customer session, active enrollment, and step lock without exposing any Supabase URL.',
+      security: customerSecurity,
+      parameters: [
+        { name: 'slug', in: 'path', required: true, schema: { type: 'string', example: 'reset-by-discipline' } },
+        uuidParam('videoId', 'Video UUID'),
+      ],
+      responses: {
+        200: { description: 'Thumbnail image stream (e.g. image/jpeg)' },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required or step is locked.', 'COURSE_NOT_ENTITLED'),
+        404: errResp('Thumbnail not found.', 'NOT_FOUND'),
+      },
+    },
+  },
+
+  '/courses/{slug}/resources/{resourceId}/download': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'Download or view private course resource through backend proxy',
+      security: customerSecurity,
+      parameters: [
+        { name: 'slug', in: 'path', required: true, schema: { type: 'string', example: 'reset-by-discipline' } },
+        uuidParam('resourceId', 'Resource UUID'),
+      ],
+      responses: {
+        200: { description: 'Private resource stream' },
+        401: errResp('Authentication required.', 'SESSION_REQUIRED'),
+        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+        404: errResp('Resource not found.', 'NOT_FOUND'),
       },
     },
   },
@@ -423,12 +518,12 @@ export const coursesSwaggerPaths: Record<string, any> = {
   '/courses/{id}/videos/{videoId}/playback': {
     get: {
       tags: [TAG_LEARNING],
-      summary: 'Get time-limited signed playback URL & resume position for a video',
+      summary: 'Get private backend playback proxy URL, thumbnail URL & resume position for a video',
       security: customerSecurity,
-      parameters: [uuidParam('id', 'Course UUID'), uuidParam('videoId', 'Video UUID')],
+      parameters: [uuidParam('id', 'Course UUID or slug'), uuidParam('videoId', 'Video UUID')],
       responses: {
         200: {
-          description: 'Signed playback URL (TTL <= 6h) and resume timestamp',
+          description: 'Private backend playback proxy URL and resume timestamp (never direct Supabase URLs)',
           content: {
             'application/json': {
               example: {
@@ -437,7 +532,8 @@ export const coursesSwaggerPaths: Record<string, any> = {
                   videoId: '...',
                   title: 'Stage 1: Identify the Pattern',
                   durationSeconds: 228,
-                  playbackUrl: 'https://.../object/sign/...',
+                  playbackUrl: '/api/v1/courses/reset-by-discipline/videos/{videoId}/stream',
+                  thumbnailUrl: '/api/v1/courses/reset-by-discipline/videos/{videoId}/thumbnail',
                   expiresAt: '2026-12-02T22:00:00.000Z',
                   resumePositionSeconds: 84,
                 },

@@ -61,7 +61,12 @@ export function createCoursesRouters(deps: {
   coursesRouter.get('/reset-by-discipline/review/slots', requireCourseSession, deps.learningController.getResetReviewSlots);
   coursesRouter.post('/reset-by-discipline/review', requireCourseSession, deps.learningController.submitResetReview);
 
-  // 3. Course Slug & Per-Course Operations
+  // 3. Private Media Proxy & Course Slug Operations
+  coursesRouter.get('/:slug/thumbnail', deps.catalogController.streamCourseThumbnail);
+  coursesRouter.get('/:slug/cover', deps.catalogController.streamCourseCover);
+  coursesRouter.get('/:slug/videos/:videoId/stream', optionalCourseSession, deps.learningController.streamVideo);
+  coursesRouter.get('/:slug/videos/:videoId/thumbnail', optionalCourseSession, deps.learningController.streamVideoThumbnail);
+  coursesRouter.get('/:slug/resources/:resourceId/download', requireCourseSession, deps.learningController.streamResource);
   coursesRouter.get('/:slug', deps.catalogController.getBySlug);
   coursesRouter.get('/:slug/videos', requireCourseSession, deps.learningController.getCourseVideos);
   coursesRouter.post('/:id/checkout', deps.catalogController.checkout);

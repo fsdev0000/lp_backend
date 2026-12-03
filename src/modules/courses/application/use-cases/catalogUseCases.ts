@@ -1,25 +1,22 @@
 import { CoursesModuleConfig } from '../../config/courses.config';
 import { NotFoundError } from '../../domain/errors/CourseDomainError';
 import { ICourseRepository } from '../../domain/repositories/interfaces';
+import { normalizeCourseBasePath } from '../../domain/rules/courseRules';
 import { IStorageAdapter } from '../adapters/interfaces';
 
 export class ListPublicCoursesUseCase {
   constructor(
     private readonly courseRepo: ICourseRepository,
-    private readonly storageAdapter: IStorageAdapter,
-    private readonly config: CoursesModuleConfig
+    _storageAdapter: IStorageAdapter,
+    _config: CoursesModuleConfig
   ) {}
 
-  async execute(input: { workspaceId?: string; page: number; limit: number }) {
+  async execute(input: { workspaceId?: string; page: number; limit: number; basePath?: string }) {
+    const base = normalizeCourseBasePath(input.basePath);
     const { items, total } = await this.courseRepo.listPublic(input);
     const enriched = await Promise.all(
       items.map(async (c) => {
-        const [videos, thumbnailUrl] = await Promise.all([
-          this.courseRepo.listVideos(c.id, true),
-          c.thumbnailStorageKey
-            ? this.storageAdapter.getSignedAssetUrl(c.thumbnailStorageKey, this.config.videoUrlTtlSeconds)
-            : Promise.resolve(null),
-        ]);
+        const videos = await this.courseRepo.listVideos(c.id, true);
         const totalDurationSeconds = videos.reduce((acc, v) => acc + v.durationSeconds, 0);
         return {
           id: c.id,
@@ -27,7 +24,7 @@ export class ListPublicCoursesUseCase {
           title: c.title,
           subtitle: c.subtitle,
           description: c.description,
-          thumbnailUrl,
+          thumbnailUrl: c.thumbnailStorageKey ? `${base}/${c.slug}/thumbnail` : null,
           priceMinor: c.priceMinor,
           currency: c.currency,
           accessType: c.accessType,
@@ -53,26 +50,21 @@ export class ListPublicCoursesUseCase {
 export class GetPublicCourseBySlugUseCase {
   constructor(
     private readonly courseRepo: ICourseRepository,
-    private readonly storageAdapter: IStorageAdapter,
-    private readonly config: CoursesModuleConfig
+    _storageAdapter: IStorageAdapter,
+    _config: CoursesModuleConfig
   ) {}
 
-  async execute(slug: string) {
+  async execute(slug: string, basePath?: string) {
+    const base = normalizeCourseBasePath(basePath);
     const course = await this.courseRepo.findBySlug(slug.trim().toLowerCase());
     if (!course || course.status !== 'PUBLISHED' || course.visibility === 'PRIVATE') {
       throw new NotFoundError('Course not found.');
     }
 
-    const [sections, videos, resources, thumbnailUrl, coverUrl] = await Promise.all([
+    const [sections, videos, resources] = await Promise.all([
       this.courseRepo.listSections(course.id, true),
       this.courseRepo.listVideos(course.id, true),
       this.courseRepo.listResources(course.id),
-      course.thumbnailStorageKey
-        ? this.storageAdapter.getSignedAssetUrl(course.thumbnailStorageKey, this.config.videoUrlTtlSeconds)
-        : Promise.resolve(null),
-      course.coverStorageKey
-        ? this.storageAdapter.getSignedAssetUrl(course.coverStorageKey, this.config.videoUrlTtlSeconds)
-        : Promise.resolve(null),
     ]);
 
     return {
@@ -81,8 +73,8 @@ export class GetPublicCourseBySlugUseCase {
       title: course.title,
       subtitle: course.subtitle,
       description: course.description,
-      thumbnailUrl,
-      coverUrl,
+      thumbnailUrl: course.thumbnailStorageKey ? `${base}/${course.slug}/thumbnail` : null,
+      coverUrl: course.coverStorageKey ? `${base}/${course.slug}/cover` : null,
       priceMinor: course.priceMinor,
       currency: course.currency,
       accessType: course.accessType,

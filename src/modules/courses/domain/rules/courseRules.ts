@@ -158,3 +158,8 @@ export function assertPublishableCourse(
     });
   }
 }
+
+export function normalizeCourseBasePath(basePath?: string): string {
+  const clean = (basePath || '').trim().replace(/\/+$/, '');
+  return clean || '/api/v1/courses';
+}

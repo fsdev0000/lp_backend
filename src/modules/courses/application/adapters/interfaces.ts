@@ -16,16 +16,39 @@ export interface IEmailDeliveryAdapter {
   }): Promise<void>;
 }
 
+export interface MediaStreamResult {
+  status: number;
+  contentType: string;
+  contentLength?: string | null;
+  contentRange?: string | null;
+  acceptRanges?: string | null;
+  etag?: string | null;
+  lastModified?: string | null;
+  body: NodeJS.ReadableStream | null;
+}
+
 export interface IVideoProviderAdapter {
   readonly providerName: string;
   getSignedPlaybackUrl(input: {
     providerVideoRef: string;
     ttlSeconds: number;
   }): Promise<{ url: string; expiresAt: Date }>;
+  openVideoStream(input: {
+    providerVideoRef: string;
+    range?: string;
+    method?: 'GET' | 'HEAD';
+    signal?: AbortSignal;
+  }): Promise<MediaStreamResult>;
 }
 
 export interface IStorageAdapter {
   getSignedAssetUrl(storageKey: string, ttlSeconds: number): Promise<string | null>;
+  openAssetStream(input: {
+    storageKey: string;
+    range?: string;
+    method?: 'GET' | 'HEAD';
+    signal?: AbortSignal;
+  }): Promise<MediaStreamResult>;
   putAsset(storageKey: string, buffer: Buffer, contentType: string): Promise<void>;
 }
 

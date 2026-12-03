@@ -1,6 +1,7 @@
 import express from 'express';
 import request from 'supertest';
 import { randomUUID } from 'crypto';
+import { Readable } from 'stream';
 import { createCoursesModule } from '../modules/courses/container';
 import {
   CourseEntity,
@@ -33,6 +34,7 @@ import {
   IStaffAuthAdapter,
   IStorageAdapter,
   IVideoProviderAdapter,
+  MediaStreamResult,
 } from '../modules/courses/application/adapters/interfaces';
 import { CoursesModuleConfig } from '../modules/courses/config/courses.config';
 import { NotFoundError, SlotTakenError } from '../modules/courses/domain/errors/CourseDomainError';
@@ -553,6 +555,49 @@ function createInMemoryHarness() {
     },
   };
 
+  const MOCK_VIDEO_BYTES = Buffer.from('0123456789ABCDEF');
+  const MOCK_IMAGE_BYTES = Buffer.from('FAKEJPEGDATA1234');
+
+  function streamMockBuffer(
+    buf: Buffer,
+    contentType: string,
+    range?: string,
+    method?: 'GET' | 'HEAD'
+  ): MediaStreamResult {
+    if (range) {
+      const m = /^bytes=(\d+)-(\d*)$/.exec(range.trim());
+      if (m) {
+        const start = Number(m[1]);
+        const end = m[2] ? Math.min(Number(m[2]), buf.length - 1) : buf.length - 1;
+        if (start >= buf.length || start > end) {
+          return {
+            status: 416,
+            contentType: 'application/octet-stream',
+            contentRange: `bytes */${buf.length}`,
+            acceptRanges: 'bytes',
+            body: null,
+          };
+        }
+        const slice = buf.subarray(start, end + 1);
+        return {
+          status: 206,
+          contentType,
+          contentLength: String(slice.length),
+          contentRange: `bytes ${start}-${end}/${buf.length}`,
+          acceptRanges: 'bytes',
+          body: method === 'HEAD' ? null : Readable.from(slice),
+        };
+      }
+    }
+    return {
+      status: 200,
+      contentType,
+      contentLength: String(buf.length),
+      acceptRanges: 'bytes',
+      body: method === 'HEAD' ? null : Readable.from(buf),
+    };
+  }
+
   const videoAdapter: IVideoProviderAdapter = {
     providerName: 'mock',
     async getSignedPlaybackUrl({ providerVideoRef, ttlSeconds }) {
@@ -564,11 +609,24 @@ function createInMemoryHarness() {
         expiresAt: new Date(Date.now() + ttlSeconds * 1000),
       };
     },
+    async openVideoStream({ providerVideoRef, range, method }) {
+      if (providerVideoRef.includes('__missing__')) {
+        throw new NotFoundError('Course video asset is currently unavailable.');
+      }
+      return streamMockBuffer(MOCK_VIDEO_BYTES, 'video/mp4', range, method);
+    },
   };
 
   const storageAdapter: IStorageAdapter = {
     async getSignedAssetUrl(key, ttlSeconds) {
       return `https://signed.example.com/asset/${key}?ttl=${ttlSeconds}`;
+    },
+    async openAssetStream({ storageKey, range, method }) {
+      if (!storageKey || storageKey.includes('__missing__')) {
+        throw new NotFoundError('Course asset is currently unavailable.');
+      }
+      const contentType = storageKey.toLowerCase().endsWith('.jpg') ? 'image/jpeg' : 'image/webp';
+      return streamMockBuffer(MOCK_IMAGE_BYTES, contentType, range, method);
     },
     async putAsset() {},
   };
@@ -936,7 +994,9 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .set('Cookie', cookieHeader)
       .expect(200);
     expect(playRes.body.data.resumePositionSeconds).toBe(145);
-    expect(playRes.body.data.playbackUrl).toContain('ttl=21600');
+    expect(playRes.body.data.playbackUrl).toBe(`/api/v1/courses/reset-by-discipline/videos/${video1Id}/stream`);
+    expect(playRes.body.data.playbackUrl).not.toContain('supabase.co');
+    expect(playRes.body.data.playbackUrl).not.toContain('signed.example.com');
 
     const compRes = await request(app)
       .post(`/api/v1/courses/videos/${video1Id}/complete`)
@@ -1080,10 +1140,14 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       'stage-4',
       'closing',
     ]);
-    // Initially ONLY orientation is open; locked steps must not expose signed video/thumbnail URLs
+    // Initially ONLY orientation is open; locked steps must not expose video/thumbnail URLs, and open steps return backend proxy paths only
     expect(clampedRes.body.videos[0].locked).toBe(false);
-    expect(clampedRes.body.videos[0].videoUrl).toContain('reset-by-discipline/orientation.mp4?ttl=21600');
-    expect(clampedRes.body.videos[0].thumbnailUrl).toContain('asset/reset-by-discipline/orientation.webp?ttl=21600');
+    expect(clampedRes.body.videos[0].videoUrl).toBe(`/api/courses/reset-by-discipline/videos/${createdVideoIds[0]}/stream`);
+    expect(clampedRes.body.videos[0].thumbnailUrl).toBe(`/api/courses/reset-by-discipline/videos/${createdVideoIds[0]}/thumbnail`);
+    expect(clampedRes.body.videos[0].videoUrl).not.toContain('supabase.co');
+    expect(clampedRes.body.videos[0].videoUrl).not.toContain('signed.example.com');
+    expect(clampedRes.body.videos[0].thumbnailUrl).not.toContain('supabase.co');
+    expect(clampedRes.body.videos[0].thumbnailUrl).not.toContain('signed.example.com');
     for (const lockedVideo of clampedRes.body.videos.slice(1)) {
       expect(lockedVideo.locked).toBe(true);
       expect(lockedVideo.videoUrl).toBeNull();
@@ -1098,7 +1162,7 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .expect(403);
     expect(lockedPlaybackRes.body.error).toBe('STEP_LOCKED');
 
-    // Completing orientation unlocks stage-1 and returns signed URLs for orientation + stage-1 only
+    // Completing orientation unlocks stage-1 and returns backend proxy URLs for orientation + stage-1 only
     await request(app)
       .put('/api/courses/reset-by-discipline/progress')
       .set('Authorization', `Bearer ${sessionToken}`)
@@ -1112,10 +1176,10 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .expect(200);
     expect(customTtlRes.body.openSteps).toEqual(['orientation', 'stage-1']);
     expect(customTtlRes.body.expiresInSeconds).toBe(600);
-    expect(customTtlRes.body.videos[0].videoUrl).toContain('ttl=600');
-    expect(customTtlRes.body.videos[0].thumbnailUrl).toContain('ttl=600');
+    expect(customTtlRes.body.videos[0].videoUrl).toBe(`/api/courses/reset-by-discipline/videos/${createdVideoIds[0]}/stream`);
+    expect(customTtlRes.body.videos[0].thumbnailUrl).toBe(`/api/courses/reset-by-discipline/videos/${createdVideoIds[0]}/thumbnail`);
     expect(customTtlRes.body.videos[1].locked).toBe(false);
-    expect(customTtlRes.body.videos[1].videoUrl).toContain('reset-by-discipline/stage-1.mp4?ttl=600');
+    expect(customTtlRes.body.videos[1].videoUrl).toBe(`/api/courses/reset-by-discipline/videos/${createdVideoIds[1]}/stream`);
     expect(customTtlRes.body.videos[2].locked).toBe(true);
     expect(customTtlRes.body.videos[2].videoUrl).toBeNull();
 
@@ -1835,5 +1899,158 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     expect(checkoutCalls[1].successUrl).toBe(
       'https://leadersperformance.ae/courses/reset-by-discipline/learn?session_id={CHECKOUT_SESSION_ID}&success=true'
     );
+  });
+
+  it('streams private videos with Range 206, thumbnails, and course images via backend proxy without exposing Supabase URLs', async () => {
+    const { app, sentOtpCodes } = createInMemoryHarness();
+
+    const courseRes = await request(app)
+      .post('/api/v1/admin/courses')
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        slug: 'reset-by-discipline',
+        title: 'Reset by Discipline',
+        description: 'Recorded masterclass by Mr. Lionel Eersteling',
+        thumbnailStorageKey: 'reset_by_discipline/thumbnails/Welcome.jpg',
+        coverStorageKey: 'reset_by_discipline/thumbnails/Welcome.jpg',
+        priceMinor: 25000,
+        currency: 'usd',
+      })
+      .expect(201);
+    const courseId = courseRes.body.data.id;
+
+    const secRes = await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/sections`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ sectionKey: 'course-steps', title: 'Steps', sortOrder: 1 })
+      .expect(201);
+
+    const v0Res = await request(app)
+      .post(`/api/v1/admin/courses/sections/${secRes.body.data.id}/videos`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        videoKey: 'orientation',
+        title: 'Orientation',
+        providerVideoRef: 'reset_by_discipline/WELCOME VIDEO.mp4',
+        thumbnailStorageKey: 'reset_by_discipline/thumbnails/Welcome.jpg',
+        durationSeconds: 143,
+        sortOrder: 1,
+      })
+      .expect(201);
+    const v0Id = v0Res.body.data.id;
+
+    const v1Res = await request(app)
+      .post(`/api/v1/admin/courses/sections/${secRes.body.data.id}/videos`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        videoKey: 'stage-1',
+        title: 'Stage 1',
+        providerVideoRef: 'reset_by_discipline/STAGE-01.mp4',
+        thumbnailStorageKey: 'reset_by_discipline/thumbnails/Stage- 01.jpg',
+        durationSeconds: 228,
+        sortOrder: 2,
+      })
+      .expect(201);
+    const v1Id = v1Res.body.data.id;
+
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/publish`)
+      .set('x-staff-token', 'lionel-admin')
+      .expect(200);
+
+    // Public catalog details return proxy URLs and stream course thumbnail directly
+    const detailRes = await request(app).get('/api/v1/courses/reset-by-discipline').expect(200);
+    expect(detailRes.body.data.thumbnailUrl).toBe('/api/v1/courses/reset-by-discipline/thumbnail');
+    expect(detailRes.body.data.coverUrl).toBe('/api/v1/courses/reset-by-discipline/cover');
+    expect(JSON.stringify(detailRes.body)).not.toContain('supabase.co');
+
+    const pubThumb = await request(app).get('/api/v1/courses/reset-by-discipline/thumbnail').expect(200);
+    expect(pubThumb.headers['content-type']).toContain('image/jpeg');
+
+    // Unauthenticated stream/thumbnail requests rejected 401
+    await request(app).get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/stream`).expect(401);
+    await request(app).get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/thumbnail`).expect(401);
+
+    // Unenrolled user rejected 403
+    const outsiderEmail = 'outsider@company.com';
+    await request(app).post('/api/v1/courses/auth/request-otp').send({ email: outsiderEmail }).expect(200);
+    const outVerify = await request(app)
+      .post('/api/v1/courses/auth/verify-otp')
+      .send({ email: outsiderEmail, code: sentOtpCodes[sentOtpCodes.length - 1].code })
+      .expect(200);
+    await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/stream`)
+      .set('Authorization', `Bearer ${outVerify.body.sessionToken}`)
+      .expect(403);
+
+    // Enrolled participant streams open step video (200 & 206 Range) and thumbnail, while locked stage-1 is 403 STEP_LOCKED
+    const buyerEmail = 'stream-buyer@company.com';
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/enrollments/grant`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ email: buyerEmail, fullName: 'Stream Tester' })
+      .expect(201);
+
+    await request(app).post('/api/v1/courses/auth/request-otp').send({ email: buyerEmail }).expect(200);
+    const buyerVerify = await request(app)
+      .post('/api/v1/courses/auth/verify-otp')
+      .send({ email: buyerEmail, code: sentOtpCodes[sentOtpCodes.length - 1].code })
+      .expect(200);
+    const bearer = buyerVerify.body.sessionToken as string;
+    const cookieHeader = buyerVerify.headers['set-cookie'][0].split(';')[0];
+
+    const listVideosRes = await request(app)
+      .get('/api/v1/courses/reset-by-discipline/videos')
+      .set('Cookie', cookieHeader)
+      .expect(200);
+    expect(listVideosRes.body.videos[0].videoUrl).toBe(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/stream`);
+    expect(listVideosRes.body.videos[0].thumbnailUrl).toBe(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/thumbnail`);
+    expect(listVideosRes.body.videos[1].videoUrl).toBeNull();
+    expect(JSON.stringify(listVideosRes.body)).not.toContain('supabase.co');
+
+    const contentRes = await request(app)
+      .get('/api/v1/courses/reset-by-discipline/content')
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(200);
+    expect(contentRes.body.data.sections[0].videos[0].thumbnailUrl).toBe(
+      `/api/v1/courses/reset-by-discipline/videos/${v0Id}/thumbnail`
+    );
+    expect(contentRes.body.data.sections[0].videos[1].thumbnailUrl).toBeNull();
+
+    const fullStreamRes = await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/stream`)
+      .set('Cookie', cookieHeader)
+      .expect(200);
+    expect(fullStreamRes.headers['cache-control']).toBe('private, no-store');
+    expect(fullStreamRes.headers['accept-ranges']).toBe('bytes');
+    expect(fullStreamRes.headers['content-type']).toContain('video/mp4');
+
+    const rangeStreamRes = await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/stream`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .set('Range', 'bytes=0-7')
+      .expect(206);
+    expect(rangeStreamRes.headers['content-range']).toBe('bytes 0-7/16');
+    expect(rangeStreamRes.headers['accept-ranges']).toBe('bytes');
+    expect(rangeStreamRes.body.toString('utf8')).toBe('01234567');
+
+    const stepThumbRes = await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/thumbnail`)
+      .set('Cookie', cookieHeader)
+      .expect(200);
+    expect(stepThumbRes.headers['content-type']).toContain('image/jpeg');
+    expect(stepThumbRes.headers['cache-control']).toBe('private, no-store');
+
+    const lockedStreamRes = await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/videos/${v1Id}/stream`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(403);
+    expect(lockedStreamRes.body.error).toBe('STEP_LOCKED');
+
+    const lockedThumbRes = await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/videos/${v1Id}/thumbnail`)
+      .set('Authorization', `Bearer ${bearer}`)
+      .expect(403);
+    expect(lockedThumbRes.body.error).toBe('STEP_LOCKED');
   });
 });

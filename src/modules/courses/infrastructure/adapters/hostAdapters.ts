@@ -1,4 +1,6 @@
 import { createHash, randomInt } from 'crypto';
+import path from 'path';
+import { Readable } from 'stream';
 import {
   IEmailDeliveryAdapter,
   IGhlAdapter,
@@ -7,6 +9,7 @@ import {
   IStaffAuthAdapter,
   IStorageAdapter,
   IVideoProviderAdapter,
+  MediaStreamResult,
   ResetAvailableSlot,
 } from '../../application/adapters/interfaces';
 import { CoursesModuleConfig } from '../../config/courses.config';
@@ -104,6 +107,86 @@ export class SmtpEmailAdapter implements IEmailDeliveryAdapter {
   }
 }
 
+function inferMediaContentType(objectKey: string, upstreamType: string | null): string {
+  const cleanUpstream = (upstreamType || '').split(';')[0].trim().toLowerCase();
+  if (cleanUpstream && cleanUpstream !== 'application/octet-stream') {
+    return cleanUpstream;
+  }
+  const ext = path.extname(objectKey).toLowerCase();
+  switch (ext) {
+    case '.mp4':
+      return 'video/mp4';
+    case '.webm':
+      return 'video/webm';
+    case '.jpg':
+    case '.jpeg':
+      return 'image/jpeg';
+    case '.webp':
+      return 'image/webp';
+    case '.png':
+      return 'image/png';
+    case '.pdf':
+      return 'application/pdf';
+    default:
+      return cleanUpstream || 'application/octet-stream';
+  }
+}
+
+async function openSupabaseStorageStream(
+  bucket: string,
+  objectKey: string,
+  opts: { range?: string; method?: 'GET' | 'HEAD'; signal?: AbortSignal }
+): Promise<MediaStreamResult> {
+  const supabase = await getSupabaseClient();
+  const { data, error } = await supabase.storage.from(bucket).createSignedUrl(objectKey, 120);
+
+  if (error || !data?.signedUrl) {
+    throw new NotFoundError('Course media asset is currently unavailable.');
+  }
+
+  const method = opts.method || 'GET';
+  const upstream = await fetch(data.signedUrl, {
+    method,
+    headers: opts.range ? { Range: opts.range } : undefined,
+    signal: opts.signal,
+  });
+
+  if (upstream.status === 404) {
+    throw new NotFoundError('Course media asset is currently unavailable.');
+  }
+
+  if (upstream.status === 416) {
+    return {
+      status: 416,
+      contentType: 'application/octet-stream',
+      contentRange: upstream.headers.get('content-range'),
+      acceptRanges: 'bytes',
+      body: null,
+    };
+  }
+
+  if (!upstream.ok) {
+    throw new Error(`Storage stream failed with status ${upstream.status}`);
+  }
+
+  const contentType = inferMediaContentType(objectKey, upstream.headers.get('content-type'));
+  const body =
+    method === 'HEAD' || !upstream.body
+      ? null
+      : (Readable.fromWeb(upstream.body as any) as unknown as NodeJS.ReadableStream);
+
+  return {
+    status: upstream.status,
+    contentType,
+    contentLength: upstream.headers.get('content-length'),
+    contentRange: upstream.headers.get('content-range'),
+    acceptRanges: upstream.headers.get('accept-ranges') || 'bytes',
+    etag: upstream.headers.get('etag'),
+    lastModified: upstream.headers.get('last-modified'),
+    body,
+  };
+}
+
 export class SupabaseVideoAdapter implements IVideoProviderAdapter {
   public readonly providerName = 'supabase';
 
@@ -128,6 +211,15 @@ export class SupabaseVideoAdapter implements IVideoProviderAdapter {
       expiresAt: new Date(Date.now() + ttl * 1000),
     };
   }
+
+  async openVideoStream(input: {
+    providerVideoRef: string;
+    range?: string;
+    method?: 'GET' | 'HEAD';
+    signal?: AbortSignal;
+  }): Promise<MediaStreamResult> {
+    return openSupabaseStorageStream(this.config.storageBucket, input.providerVideoRef, input);
+  }
 }
 
 export class SupabaseStorageAdapter implements IStorageAdapter {
@@ -147,6 +239,18 @@ export class SupabaseStorageAdapter implements IStorageAdapter {
     } catch {
       return null;
     }
+  }
+
+  async openAssetStream(input: {
+    storageKey: string;
+    range?: string;
+    method?: 'GET' | 'HEAD';
+    signal?: AbortSignal;
+  }): Promise<MediaStreamResult> {
+    if (!input.storageKey) {
+      throw new NotFoundError('Course asset is unavailable.');
+    }
+    return openSupabaseStorageStream(this.config.storageBucket, input.storageKey, input);
   }
 
   async putAsset(storageKey: string, buffer: Buffer, contentType: string): Promise<void> {

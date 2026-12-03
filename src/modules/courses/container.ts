@@ -36,6 +36,10 @@ import {
   GetCourseVideosUseCase,
   GetMyCoursesUseCase,
   GetVideoPlaybackUseCase,
+  StreamCourseImageUseCase,
+  StreamCourseResourceUseCase,
+  StreamCourseVideoThumbnailUseCase,
+  StreamCourseVideoUseCase,
   UpdateVideoProgressUseCase,
 } from './application/use-cases/learningUseCases';
 import {
@@ -146,17 +150,21 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
       emailAdapter,
       ghlAdapter,
       config
-    )
+    ),
+    new StreamCourseImageUseCase(courseRepo, storageAdapter)
   );
 
   const learningController = new CourseLearningController(
     new GetMyCoursesUseCase(enrollmentRepo, progressRepo, storageAdapter, config),
-    new GetCourseContentUseCase(courseRepo, enrollmentRepo, progressRepo, storageAdapter, config),
+    new GetCourseContentUseCase(courseRepo, enrollmentRepo, progressRepo, storageAdapter, config, resetWorkbookRepo),
     new GetVideoPlaybackUseCase(courseRepo, enrollmentRepo, progressRepo, videoAdapter, config, resetWorkbookRepo),
     new GetCourseProgressUseCase(courseRepo, enrollmentRepo, progressRepo),
     new UpdateVideoProgressUseCase(courseRepo, enrollmentRepo, progressRepo),
     new CompleteVideoUseCase(courseRepo, enrollmentRepo, progressRepo),
     new GetCourseVideosUseCase(courseRepo, enrollmentRepo, videoAdapter, storageAdapter, config, resetWorkbookRepo),
+    new StreamCourseVideoUseCase(courseRepo, enrollmentRepo, videoAdapter, resetWorkbookRepo),
+    new StreamCourseVideoThumbnailUseCase(courseRepo, enrollmentRepo, storageAdapter, resetWorkbookRepo),
+    new StreamCourseResourceUseCase(courseRepo, enrollmentRepo, storageAdapter),
     new GetResetProgressUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
     new RecordResetProgressUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
     new SaveResetWorksheetUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),

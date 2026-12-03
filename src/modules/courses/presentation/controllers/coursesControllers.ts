@@ -1,5 +1,6 @@
 import { Request, Response } from 'express';
 import { ZodError } from 'zod';
+import { MediaStreamResult } from '../../application/adapters/interfaces';
 import { CoursesModuleConfig } from '../../config/courses.config';
 import { CourseDomainError, MissingRequiredFieldsError } from '../../domain/errors/CourseDomainError';
 import {
@@ -34,6 +35,10 @@ import {
   GetCourseVideosUseCase,
   GetMyCoursesUseCase,
   GetVideoPlaybackUseCase,
+  StreamCourseImageUseCase,
+  StreamCourseResourceUseCase,
+  StreamCourseVideoThumbnailUseCase,
+  StreamCourseVideoUseCase,
   UpdateVideoProgressUseCase,
 } from '../../application/use-cases/learningUseCases';
 import {
@@ -193,11 +198,102 @@ export class CourseAuthController {
   };
 }
 
+function pipeMediaStream(
+  req: Request,
+  res: Response,
+  streamResult: MediaStreamResult,
+  cacheControl: string
+): void {
+  res.setHeader('Cache-Control', cacheControl);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', 'inline');
+  res.setHeader('Content-Type', streamResult.contentType || 'application/octet-stream');
+  res.setHeader('Accept-Ranges', streamResult.acceptRanges || 'bytes');
+  if (streamResult.contentLength) res.setHeader('Content-Length', streamResult.contentLength);
+  if (streamResult.contentRange) res.setHeader('Content-Range', streamResult.contentRange);
+  if (streamResult.etag) res.setHeader('ETag', streamResult.etag);
+  if (streamResult.lastModified) res.setHeader('Last-Modified', streamResult.lastModified);
+
+  if (streamResult.status === 416) {
+    res.status(416).end();
+    return;
+  }
+
+  if (req.method === 'HEAD' || !streamResult.body) {
+    res.status(streamResult.status).end();
+    return;
+  }
+
+  const stream = streamResult.body as NodeJS.ReadableStream & { destroy?: () => void };
+  let cleanedUp = false;
+  const cleanup = () => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    if (typeof stream.destroy === 'function') {
+      stream.destroy();
+    }
+  };
+
+  stream.on('error', (err: any) => {
+    cleanup();
+    if (err?.name === 'AbortError' || res.writableEnded) return;
+    console.error('[Courses] Media stream error:', err instanceof Error ? err.message : String(err));
+    if (!res.headersSent) {
+      res.status(502).json({
+        success: false,
+        error: 'MEDIA_STREAM_ERROR',
+        message: 'Unable to stream media asset.',
+      });
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  });
+
+  res.on('close', () => {
+    if (!res.writableEnded) cleanup();
+  });
+
+  res.status(streamResult.status);
+  stream.pipe(res);
+}
+
+async function handleMediaStreamRequest(
+  req: Request,
+  res: Response,
+  cacheControl: string,
+  loader: (opts: {
+    range?: string;
+    method: 'GET' | 'HEAD';
+    signal: AbortSignal;
+  }) => Promise<MediaStreamResult>
+): Promise<void> {
+  const ac = new AbortController();
+  res.on('close', () => {
+    if (!res.writableEnded) ac.abort();
+  });
+
+  try {
+    const method = req.method === 'HEAD' ? 'HEAD' : 'GET';
+    const range = typeof req.headers.range === 'string' ? req.headers.range : undefined;
+    const streamResult = await loader({ range, method, signal: ac.signal });
+    if (ac.signal.aborted || res.headersSent) return;
+    pipeMediaStream(req, res, streamResult, cacheControl);
+  } catch (err) {
+    if (ac.signal.aborted && (err as any)?.name === 'AbortError') return;
+    if (!res.headersSent) {
+      handleCourseError(res, err);
+    } else if (!res.writableEnded) {
+      res.end();
+    }
+  }
+}
+
 export class CourseCatalogController {
   constructor(
     private readonly listPublicUC: ListPublicCoursesUseCase,
     private readonly getBySlugUC: GetPublicCourseBySlugUseCase,
-    private readonly checkoutUC: CreateCourseCheckoutUseCase
+    private readonly checkoutUC: CreateCourseCheckoutUseCase,
+    private readonly streamCourseImageUC: StreamCourseImageUseCase
   ) {}
 
   list = async (req: Request, res: Response) => {
@@ -205,7 +301,12 @@ export class CourseCatalogController {
       const page = Math.max(1, Number(req.query.page) || 1);
       const limit = Math.min(50, Math.max(1, Number(req.query.limit) || 20));
       const workspaceId = typeof req.query.workspace === 'string' ? req.query.workspace : undefined;
-      const result = await this.listPublicUC.execute({ workspaceId, page, limit });
+      const result = await this.listPublicUC.execute({
+        workspaceId,
+        page,
+        limit,
+        basePath: req.baseUrl || '/api/v1/courses',
+      });
       res.status(200).json({ success: true, data: result.items, meta: result.meta });
     } catch (err) {
       handleCourseError(res, err);
@@ -214,11 +315,34 @@ export class CourseCatalogController {
 
   getBySlug = async (req: Request, res: Response) => {
     try {
-      const course = await this.getBySlugUC.execute(paramStr(req, 'slug'));
+      const course = await this.getBySlugUC.execute(
+        paramStr(req, 'slug'),
+        req.baseUrl || '/api/v1/courses'
+      );
       res.status(200).json({ success: true, data: course });
     } catch (err) {
       handleCourseError(res, err);
     }
+  };
+
+  streamCourseThumbnail = async (req: Request, res: Response) => {
+    await handleMediaStreamRequest(req, res, 'private, max-age=300', (opts) =>
+      this.streamCourseImageUC.execute({
+        slugOrId: paramStr(req, 'slug'),
+        kind: 'thumbnail',
+        ...opts,
+      })
+    );
+  };
+
+  streamCourseCover = async (req: Request, res: Response) => {
+    await handleMediaStreamRequest(req, res, 'private, max-age=300', (opts) =>
+      this.streamCourseImageUC.execute({
+        slugOrId: paramStr(req, 'slug'),
+        kind: 'cover',
+        ...opts,
+      })
+    );
   };
 
   checkout = async (req: Request, res: Response) => {
@@ -252,6 +376,9 @@ export class CourseLearningController {
     private readonly updateProgressUC: UpdateVideoProgressUseCase,
     private readonly completeVideoUC: CompleteVideoUseCase,
     private readonly courseVideosUC: GetCourseVideosUseCase,
+    private readonly streamVideoUC: StreamCourseVideoUseCase,
+    private readonly streamVideoThumbnailUC: StreamCourseVideoThumbnailUseCase,
+    private readonly streamResourceUC: StreamCourseResourceUseCase,
     private readonly getResetProgressUC: GetResetProgressUseCase,
     private readonly recordResetProgressUC: RecordResetProgressUseCase,
     private readonly saveResetWorksheetUC: SaveResetWorksheetUseCase,
@@ -266,7 +393,10 @@ export class CourseLearningController {
 
   myCourses = async (req: Request, res: Response) => {
     try {
-      const data = await this.myCoursesUC.execute(req.courseSession!.email);
+      const data = await this.myCoursesUC.execute(
+        req.courseSession!.email,
+        req.baseUrl || '/api/v1/courses'
+      );
       res.status(200).json({ success: true, data });
     } catch (err) {
       handleCourseError(res, err);
@@ -278,6 +408,7 @@ export class CourseLearningController {
       const data = await this.contentUC.execute({
         courseId: paramStr(req, 'id'),
         email: req.courseSession!.email,
+        basePath: req.baseUrl || '/api/v1/courses',
       });
       res.status(200).json({ success: true, data });
     } catch (err) {
@@ -292,6 +423,7 @@ export class CourseLearningController {
         courseId: paramStr(req, 'id'),
         videoId: paramStr(req, 'videoId'),
         email: req.courseSession?.email ?? null,
+        basePath: req.baseUrl || '/api/v1/courses',
       });
       res.status(200).json({ success: true, data });
     } catch (err) {
@@ -308,11 +440,45 @@ export class CourseLearningController {
         slugOrId: paramStr(req, 'slug'),
         email: req.courseSession!.email,
         expiresInSeconds,
+        basePath: req.baseUrl || '/api/v1/courses',
       });
       res.status(200).json({ success: true, ...data });
     } catch (err) {
       handleCourseError(res, err);
     }
+  };
+
+  streamVideo = async (req: Request, res: Response) => {
+    await handleMediaStreamRequest(req, res, 'private, no-store', (opts) =>
+      this.streamVideoUC.execute({
+        courseIdOrSlug: paramStr(req, 'slug'),
+        videoId: paramStr(req, 'videoId'),
+        email: req.courseSession?.email ?? null,
+        ...opts,
+      })
+    );
+  };
+
+  streamVideoThumbnail = async (req: Request, res: Response) => {
+    await handleMediaStreamRequest(req, res, 'private, no-store', (opts) =>
+      this.streamVideoThumbnailUC.execute({
+        courseIdOrSlug: paramStr(req, 'slug'),
+        videoId: paramStr(req, 'videoId'),
+        email: req.courseSession?.email ?? null,
+        ...opts,
+      })
+    );
+  };
+
+  streamResource = async (req: Request, res: Response) => {
+    await handleMediaStreamRequest(req, res, 'private, no-store', (opts) =>
+      this.streamResourceUC.execute({
+        courseIdOrSlug: paramStr(req, 'slug'),
+        resourceId: paramStr(req, 'resourceId'),
+        email: req.courseSession!.email,
+        ...opts,
+      })
+    );
   };
 
   getProgress = async (req: Request, res: Response) => {

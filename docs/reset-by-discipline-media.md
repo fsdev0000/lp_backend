@@ -7,17 +7,18 @@ This note explains where the 6 **Reset by Discipline** videos and thumbnails liv
 ## 1. Storage Bucket & Folder Layout
 
 - **Supabase Storage bucket:** `masterclass` (private bucket; configurable via `COURSES_STORAGE_BUCKET`, defaults to `masterclass`).
-- **Folder prefix:** `reset-by-discipline/`
-- **Endpoint serving signed URLs:** `GET /api/courses/reset-by-discipline/videos` (and `/api/v1/courses/reset-by-discipline/videos`), requiring an active participant session (`lp_course_session` cookie or `Authorization: Bearer <token>`) and an active paid enrollment. Signed URLs expire in at most **6 hours** (`21600` seconds).
+- **Folder prefix:** `reset_by_discipline/`
+- **Authenticated listing endpoint:** `GET /api/v1/courses/reset-by-discipline/videos` (also mounted at `/api/courses/...`), requiring an active participant session (`lp_course_session` cookie or `Authorization: Bearer <token>`) and an active paid enrollment.
+- **Private delivery:** Locked steps return `locked: true, videoUrl: null, thumbnailUrl: null`. Open steps return backend proxy URLs (`/api/v1/courses/reset-by-discipline/videos/:videoId/stream` and `/api/v1/courses/reset-by-discipline/videos/:videoId/thumbnail`), so **direct Supabase URLs are never exposed to the frontend**.
 
 | Order | Step (`videoKey`) | Title | Duration | Private Video Object Key | Private Thumbnail Object Key |
 |---|---|---|---|---|---|
-| 1 | `orientation` | Orientation | `2:23` (`143`s) | `reset-by-discipline/orientation.mp4` | `reset-by-discipline/orientation.webp` |
-| 2 | `stage-1` | Stage 1 | `3:48` (`228`s) | `reset-by-discipline/stage-1.mp4` | `reset-by-discipline/stage-1.webp` |
-| 3 | `stage-2` | Stage 2 | `3:11` (`191`s) | `reset-by-discipline/stage-2.mp4` | `reset-by-discipline/stage-2.webp` |
-| 4 | `stage-3` | Stage 3 | `2:53` (`173`s) | `reset-by-discipline/stage-3.mp4` | `reset-by-discipline/stage-3.webp` |
-| 5 | `stage-4` | Stage 4 | `2:32` (`152`s) | `reset-by-discipline/stage-4.mp4` | `reset-by-discipline/stage-4.webp` |
-| 6 | `closing` | Closing | `2:19` (`139`s) | `reset-by-discipline/closing.mp4` | `reset-by-discipline/closing.webp` |
+| 1 | `orientation` | Orientation | `2:23` (`143`s) | `reset_by_discipline/WELCOME VIDEO.mp4` | `reset_by_discipline/thumbnails/Welcome.jpg` |
+| 2 | `stage-1` | Stage 1 | `3:48` (`228`s) | `reset_by_discipline/STAGE-01.mp4` | `reset_by_discipline/thumbnails/Stage- 01.jpg` |
+| 3 | `stage-2` | Stage 2 | `3:11` (`191`s) | `reset_by_discipline/STAGE-02.mp4` | `reset_by_discipline/thumbnails/Stage- 02.jpg` |
+| 4 | `stage-3` | Stage 3 | `2:53` (`173`s) | `reset_by_discipline/STAGE-03.mp4` | `reset_by_discipline/thumbnails/Stage- 03.jpg` |
+| 5 | `stage-4` | Stage 4 | `2:32` (`152`s) | `reset_by_discipline/STAGE-04.mp4` | `reset_by_discipline/thumbnails/Stage- 04.jpg` |
+| 6 | `closing` | Closing | `2:19` (`139`s) | `reset_by_discipline/CLOSING VIDEO.mp4` | `reset_by_discipline/thumbnails/Ending.jpg` |
 
 ---
 

@@ -99,7 +99,9 @@ const corsOptions: cors.CorsOptions = {
     'x-internal-key',
     'X-LE-Sync-Secret',
     'x-le-sync-secret',
+    'Range',
   ],
+  exposedHeaders: ['Content-Range', 'Accept-Ranges', 'Content-Length'],
   credentials: true,
 };
 
