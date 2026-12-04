@@ -12,7 +12,15 @@ export interface IEmailDeliveryAdapter {
     to: string;
     fullName?: string | null;
     courseTitle: string;
+    courseSlug?: string;
     courseUrl: string;
+    amountMinor?: number | null;
+    currency?: string | null;
+    paidAt?: Date | null;
+    transactionId?: string | null;
+    receiptNumber?: string | null;
+    receiptUrl?: string | null;
+    sendInternalCopy?: boolean;
   }): Promise<void>;
 }
 

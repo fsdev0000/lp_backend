@@ -17,7 +17,8 @@ import { StaffActor } from '../../domain/entities/types';
 import { NotFoundError, SlotTakenError, ValidationError } from '../../domain/errors/CourseDomainError';
 import { GeneratedResetPlan } from '../../domain/rules/resetPlanReviewRules';
 import { prisma } from '../../../../utils/prisma';
-import { escapeHtml } from '../../../../services/email';
+import { isLiveProduction } from '../../../../config/appEnv';
+import { escapeHtml, formatOperationalSubmissionDate } from '../../../../services/email';
 import { addContactTags, bookAppointment, sendEmail, upsertContact } from '../../../../services/ghl';
 import {
   getMasterclassNext7DaysSlots,
@@ -38,19 +39,240 @@ import {
 } from '../../../../middleware/crmRoleAuth';
 import { matchesSecret, verifyCrmSessionToken } from '../../../../utils/sessionToken';
 
+const LP_BRAND_LOGO_URL =
+  'https://tpyudbsbzrhhngulxyxp.supabase.co/storage/v1/object/public/avatars/branding/logo-gold.png';
+const INTERNAL_RECEIPT_EMAIL = 'info@leadersperformance.ae';
+
+export function formatCoursePaymentAmount(amountMinor?: number | null, currency?: string | null): string | null {
+  if (typeof amountMinor !== 'number' || !Number.isFinite(amountMinor)) return null;
+  const code = (currency || 'usd').trim().toUpperCase();
+  const value = (amountMinor / 100).toFixed(2);
+  if (code === 'USD') return `US $${value}`;
+  if (code === 'EUR') return `EUR €${value}`;
+  if (code === 'GBP') return `GBP £${value}`;
+  return `${code} ${value}`;
+}
+
+export function isOfficialStripeReceiptUrl(rawUrl?: string | null): rawUrl is string {
+  if (!rawUrl || typeof rawUrl !== 'string') return false;
+  try {
+    const parsed = new URL(rawUrl.trim());
+    if (parsed.protocol !== 'https:') return false;
+    const host = parsed.hostname.toLowerCase();
+    return host === 'stripe.com' || host.endsWith('.stripe.com');
+  } catch {
+    return false;
+  }
+}
+
+export function resolveCourseProductDisplayName(courseTitle: string, courseSlug?: string): string {
+  if (courseSlug === 'reset-by-discipline') {
+    return 'Reset by Discipline Masterclass';
+  }
+  const clean = (courseTitle || '').trim();
+  if (/^reset by discipline$/i.test(clean)) {
+    return 'Reset by Discipline Masterclass';
+  }
+  return clean || 'Reset by Discipline Masterclass';
+}
+
+export function buildCoursePurchaseReceiptEmailHtml(input: {
+  to: string;
+  fullName?: string | null;
+  courseTitle: string;
+  courseSlug?: string;
+  courseUrl: string;
+  amountMinor?: number | null;
+  currency?: string | null;
+  paidAt?: Date | null;
+  transactionId?: string | null;
+  receiptNumber?: string | null;
+  receiptUrl?: string | null;
+}): string {
+  const productName = resolveCourseProductDisplayName(input.courseTitle, input.courseSlug);
+  const safeProductName = escapeHtml(productName);
+  const cleanName = (input.fullName || '').trim();
+  const greeting = cleanName ? `Dear ${escapeHtml(cleanName)},` : 'Hello,';
+  const amountFormatted = formatCoursePaymentAmount(input.amountMinor, input.currency);
+  const purchaseDateFormatted = formatOperationalSubmissionDate(input.paidAt || new Date());
+  const safeReceiptUrl = isOfficialStripeReceiptUrl(input.receiptUrl)
+    ? escapeHtml(input.receiptUrl.trim())
+    : null;
+  const safeCourseUrl = escapeHtml(input.courseUrl);
+  const transactionRef = (input.receiptNumber || input.transactionId || '').trim();
+
+  const detailRows: string[] = [
+    `<tr>
+      <td style="padding: 10px 0; border-bottom: 1px solid #ebe4db; font-size: 13px; color: #6b7280; width: 42%;">Product</td>
+      <td style="padding: 10px 0; border-bottom: 1px solid #ebe4db; font-size: 14px; font-weight: 600; color: #010d20; text-align: right;">${safeProductName}</td>
+    </tr>`,
+  ];
+
+  if (cleanName) {
+    detailRows.push(
+      `<tr>
+        <td style="padding: 10px 0; border-bottom: 1px solid #ebe4db; font-size: 13px; color: #6b7280;">Customer</td>
+        <td style="padding: 10px 0; border-bottom: 1px solid #ebe4db; font-size: 14px; color: #1b2637; text-align: right;">${escapeHtml(cleanName)}</td>
+      </tr>`
+    );
+  }
+
+  detailRows.push(
+    `<tr>
+      <td style="padding: 10px 0; border-bottom: 1px solid #ebe4db; font-size: 13px; color: #6b7280;">Email</td>
+      <td style="padding: 10px 0; border-bottom: 1px solid #ebe4db; font-size: 14px; color: #1b2637; text-align: right;">${escapeHtml(input.to)}</td>
+    </tr>`
+  );
+
+  if (amountFormatted) {
+    detailRows.push(
+      `<tr>
+        <td style="padding: 10px 0; border-bottom: 1px solid #ebe4db; font-size: 13px; color: #6b7280;">Amount Paid</td>
+        <td style="padding: 10px 0; border-bottom: 1px solid #ebe4db; font-size: 15px; font-weight: 700; color: #010d20; text-align: right;">${escapeHtml(amountFormatted)}</td>
+      </tr>`
+    );
+  }
+
+  detailRows.push(
+    `<tr>
+      <td style="padding: 10px 0; border-bottom: 1px solid #ebe4db; font-size: 13px; color: #6b7280;">Payment Status</td>
+      <td style="padding: 10px 0; border-bottom: 1px solid #ebe4db; font-size: 13px; font-weight: 600; color: #15803d; text-align: right;">Confirmed &amp; Paid</td>
+    </tr>`
+  );
+
+  if (transactionRef) {
+    detailRows.push(
+      `<tr>
+        <td style="padding: 10px 0; border-bottom: 1px solid #ebe4db; font-size: 13px; color: #6b7280;">Transaction Reference</td>
+        <td style="padding: 10px 0; border-bottom: 1px solid #ebe4db; font-size: 12.5px; font-family: monospace; color: #1b2637; text-align: right;">${escapeHtml(transactionRef)}</td>
+      </tr>`
+    );
+  }
+
+  detailRows.push(
+    `<tr>
+      <td style="padding: 10px 0; font-size: 13px; color: #6b7280;">Purchase Date</td>
+      <td style="padding: 10px 0; font-size: 13.5px; color: #1b2637; text-align: right;">${escapeHtml(purchaseDateFormatted)}</td>
+    </tr>`
+  );
+
+  const ctaSectionHtml = safeReceiptUrl
+    ? `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin: 28px 0 18px 0;">
+        <tr>
+          <td style="padding-right: 12px; padding-bottom: 10px;">
+            <a href="${safeReceiptUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background-color: #d0a35a; border: 1px solid #d0a35a; color: #010d20; text-decoration: none; font-family: 'Inter', Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 20px; padding: 12px 24px; text-align: center; border-radius: 2px;">
+              Download Receipt&nbsp;&nbsp;&rarr;
+            </a>
+          </td>
+          <td style="padding-bottom: 10px;">
+            <a href="${safeCourseUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background-color: #021329; border: 1px solid #d0a35a; color: #d0a35a; text-decoration: none; font-family: 'Inter', Arial, sans-serif; font-size: 14px; font-weight: 500; line-height: 20px; padding: 12px 22px; text-align: center; border-radius: 2px;">
+              Open Masterclass
+            </a>
+          </td>
+        </tr>
+      </table>`
+    : `<table role="presentation" cellpadding="0" cellspacing="0" border="0" style="margin: 28px 0 18px 0;">
+        <tr>
+          <td>
+            <a href="${safeCourseUrl}" target="_blank" rel="noopener noreferrer" style="display: inline-block; background-color: #d0a35a; border: 1px solid #d0a35a; color: #010d20; text-decoration: none; font-family: 'Inter', Arial, sans-serif; font-size: 14px; font-weight: 600; line-height: 20px; padding: 12px 24px; text-align: center; border-radius: 2px;">
+              Open Masterclass&nbsp;&nbsp;&rarr;
+            </a>
+          </td>
+        </tr>
+      </table>
+      <p style="margin: 0 0 16px 0; font-size: 13px; line-height: 20px; color: #6b7280;">
+        Need a copy of your official Stripe payment receipt? Reply to <a href="mailto:${INTERNAL_RECEIPT_EMAIL}" style="color: #9f6511; text-decoration: underline;">${INTERNAL_RECEIPT_EMAIL}</a> with your transaction reference.
+      </p>`;
+
+  return `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
+<html lang="en" xmlns="http://www.w3.org/1999/xhtml">
+<head>
+  <meta charset="UTF-8">
+  <title>Payment Confirmed — ${safeProductName}</title>
+  <style type="text/css">
+    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Playfair+Display:wght@400;500&display=swap');
+    body { margin: 0; padding: 0; background-color: #f2ede3; font-family: 'Inter', Arial, sans-serif; -webkit-font-smoothing: antialiased; }
+  </style>
+</head>
+<body style="margin: 0; padding: 0; background-color: #f2ede3; font-family: 'Inter', Arial, sans-serif;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #f2ede3; width: 100%; margin: 0; padding: 32px 0;">
+    <tr>
+      <td align="center" style="padding: 0 12px;">
+        <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="max-width: 600px; width: 100%; background-color: #fbf8f2; border: 1px solid #ebe4db; border-collapse: separate; margin: 0 auto; text-align: left;">
+          <tr>
+            <td style="background-color: #021329; border-bottom: 1px solid #d0a35a; padding: 28px 40px;">
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
+                <tr>
+                  <td align="left" style="vertical-align: middle;">
+                    <a href="https://leadersperformance.ae" target="_blank" style="text-decoration: none; display: inline-block;">
+                      <img src="${LP_BRAND_LOGO_URL}" alt="Leaders Performance" width="146" height="58" style="display: block; width: 146px; height: auto; border: 0; outline: none;" />
+                    </a>
+                  </td>
+                  <td align="right" style="vertical-align: middle; font-family: 'Inter', Arial, sans-serif; font-size: 11px; font-weight: 600; letter-spacing: 1px; text-transform: uppercase; color: #d0a35a;">
+                    PAYMENT RECEIPT
+                  </td>
+                </tr>
+              </table>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding: 36px 40px;">
+              <div style="font-family: 'Inter', Arial, sans-serif; font-size: 12px; font-weight: 600; line-height: 17px; letter-spacing: 1.44px; text-transform: uppercase; color: #9f6511; padding-bottom: 10px;">
+                PURCHASE CONFIRMED · OFFICIAL RECEIPT
+              </div>
+              <h1 style="margin: 0 0 16px 0; font-family: 'Playfair Display', Georgia, serif; font-size: 28px; font-weight: 400; line-height: 34px; color: #010d20;">
+                Thank You for Your Purchase
+              </h1>
+              <p style="margin: 0 0 14px 0; font-size: 15px; line-height: 24px; color: #1b2637;">
+                ${greeting}
+              </p>
+              <p style="margin: 0 0 24px 0; font-size: 15px; line-height: 24px; color: #4a5568;">
+                Your payment for <strong>${safeProductName}</strong> has been confirmed by Stripe, and your access is now active. Below is a summary of your transaction for your records.
+              </p>
+              <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color: #ffffff; border: 1px solid #ebe4db; padding: 18px 22px; margin-bottom: 8px;">
+                ${detailRows.join('\n')}
+              </table>
+              ${ctaSectionHtml}
+              <p style="margin: 16px 0 0 0; font-size: 13px; line-height: 20px; color: #6b7280;">
+                You can sign in to your course anytime using your email address and a 6-digit verification code.
+              </p>
+            </td>
+          </tr>
+          <tr>
+            <td style="background-color: #f2ede3; border-top: 1px solid #ebe4db; padding: 20px 40px; font-family: 'Inter', Arial, sans-serif; font-size: 12px; line-height: 18px; color: #6b7280;">
+              <strong>Leaders Performance</strong> · Executive Advisory &amp; Leadership Programs<br />
+              Questions about your order? Contact <a href="mailto:${INTERNAL_RECEIPT_EMAIL}" style="color: #9f6511; text-decoration: none;">${INTERNAL_RECEIPT_EMAIL}</a>
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+}
+
 export class SmtpEmailAdapter implements IEmailDeliveryAdapter {
+  constructor(
+    private readonly ghlDeps: {
+      upsertContact: typeof upsertContact;
+      sendEmail: typeof sendEmail;
+    } = { upsertContact, sendEmail }
+  ) {}
+
   async sendOtpCodeEmail(input: {
     to: string;
     code: string;
     expiresInMinutes: number;
   }): Promise<void> {
-    if (process.env.ENABLE_OUTBOUND_EMAILS !== 'true') {
+    const canSend = isLiveProduction() || process.env.ENABLE_OUTBOUND_EMAILS === 'true';
+    if (!canSend) {
       // Never log raw OTP codes; log only confirmation that dev mode skipped external send.
       console.log('[Courses][Email] ENABLE_OUTBOUND_EMAILS != true: skipped OTP dispatch');
       return;
     }
 
-    const contactId = await upsertContact({ email: input.to });
+    const contactId = await this.ghlDeps.upsertContact({ email: input.to });
     if (!contactId) {
       throw new Error('Could not resolve CRM contact for OTP email delivery');
     }
@@ -68,42 +290,84 @@ export class SmtpEmailAdapter implements IEmailDeliveryAdapter {
       </div>
     `;
 
-    await sendEmail(contactId, 'Your Courses Verification Code — Leaders Performance', html);
+    await this.ghlDeps.sendEmail(contactId, 'Your Courses Verification Code — Leaders Performance', html);
   }
 
   async sendEnrollmentConfirmationEmail(input: {
     to: string;
     fullName?: string | null;
     courseTitle: string;
+    courseSlug?: string;
     courseUrl: string;
+    amountMinor?: number | null;
+    currency?: string | null;
+    paidAt?: Date | null;
+    transactionId?: string | null;
+    receiptNumber?: string | null;
+    receiptUrl?: string | null;
+    sendInternalCopy?: boolean;
   }): Promise<void> {
-    if (process.env.ENABLE_OUTBOUND_EMAILS !== 'true') {
-      console.log('[Courses][Email] ENABLE_OUTBOUND_EMAILS != true: skipped enrollment confirmation');
+    const canSend = isLiveProduction() || process.env.ENABLE_OUTBOUND_EMAILS === 'true';
+    if (!canSend) {
+      console.log('[Courses][Email] ENABLE_OUTBOUND_EMAILS != true: skipped enrollment confirmation & receipt');
       return;
     }
 
-    const contactId = await upsertContact({
-      email: input.to,
-      firstName: input.fullName?.split(' ')[0] || undefined,
-    });
-    if (!contactId) return;
+    const productName = resolveCourseProductDisplayName(input.courseTitle, input.courseSlug);
+    const amountFormatted = formatCoursePaymentAmount(input.amountMinor, input.currency);
+    const html = buildCoursePurchaseReceiptEmailHtml(input);
+    const customerSubject = amountFormatted
+      ? `${productName} — Purchase Confirmation & Receipt (${amountFormatted})`
+      : `Access Confirmed — ${productName}`;
 
-    const greeting = input.fullName ? `Hi ${escapeHtml(input.fullName)},` : 'Hello,';
-    const html = `
-      <div style="font-family: Arial, sans-serif; max-width: 560px; margin: 0 auto; padding: 24px; color: #111827;">
-        <h2 style="margin-top: 0; color: #0a1628;">Access Confirmed: ${escapeHtml(input.courseTitle)}</h2>
-        <p>${greeting}</p>
-        <p>Your access to <strong>${escapeHtml(input.courseTitle)}</strong> is now active.</p>
-        <p style="margin: 24px 0;">
-          <a href="${escapeHtml(input.courseUrl)}" style="background: #cfa25a; color: #0a1628; text-decoration: none; padding: 12px 22px; border-radius: 6px; font-weight: 700;">
-            Open Course
-          </a>
-        </p>
-        <p style="color: #4b5563; font-size: 13px;">Sign in anytime using your email and a 6-digit verification code.</p>
-      </div>
-    `;
+    // 1. Customer purchase confirmation & receipt email
+    try {
+      const nameParts = (input.fullName || '').trim().split(/\s+/).filter(Boolean);
+      const contactId = await this.ghlDeps.upsertContact({
+        email: input.to,
+        firstName: nameParts[0] || undefined,
+        lastName: nameParts.slice(1).join(' ') || undefined,
+        tags: ['Course Customer', productName, 'Receipt Sent'],
+      });
+      if (!contactId) {
+        console.error(`[Courses][Email] Could not resolve CRM contact for customer receipt (${input.to})`);
+      } else {
+        await this.ghlDeps.sendEmail(contactId, customerSubject, html);
+        console.log(`[Courses][Email] Purchase receipt email delivered to customer for ${productName}`);
+      }
+    } catch (err: any) {
+      console.error(
+        `[Courses][Email] Failed to send customer purchase receipt email (${input.to}):`,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
 
-    await sendEmail(contactId, `Access Confirmed — ${input.courseTitle}`, html);
+    // 2. Identical internal copy to info@leadersperformance.ae
+    if (input.sendInternalCopy && input.to.trim().toLowerCase() !== INTERNAL_RECEIPT_EMAIL) {
+      try {
+        const staffContactId = await this.ghlDeps.upsertContact({
+          email: INTERNAL_RECEIPT_EMAIL,
+          firstName: 'Leaders',
+          lastName: 'Performance',
+          tags: ['lp-staff', 'internal-notification', 'course-purchase-receipt'],
+        });
+        if (!staffContactId) {
+          console.error(`[Courses][Email] Could not resolve CRM contact for internal receipt copy (${INTERNAL_RECEIPT_EMAIL})`);
+        } else {
+          const customerLabel = (input.fullName || '').trim() || input.to;
+          const internalSubject = amountFormatted
+            ? `[Purchase Receipt Copy] ${productName} — ${customerLabel} — ${amountFormatted}`
+            : `[Purchase Receipt Copy] ${productName} — ${customerLabel}`;
+          await this.ghlDeps.sendEmail(staffContactId, internalSubject, html);
+          console.log(`[Courses][Email] Internal purchase receipt copy delivered to ${INTERNAL_RECEIPT_EMAIL}`);
+        }
+      } catch (err: any) {
+        console.error(
+          `[Courses][Email] Failed to send internal receipt copy to ${INTERNAL_RECEIPT_EMAIL}:`,
+          err instanceof Error ? err.message : String(err)
+        );
+      }
+    }
   }
 }
 

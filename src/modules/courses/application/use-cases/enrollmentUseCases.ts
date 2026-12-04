@@ -193,6 +193,11 @@ export class HandleCoursePaymentWebhookUseCase {
     metadataEnrollmentId?: string;
     metadataCourseId?: string;
     customerEmail?: string | null;
+    customerName?: string | null;
+    paidAt?: Date | null;
+    transactionId?: string | null;
+    receiptNumber?: string | null;
+    receiptUrl?: string | null;
   }): Promise<{ handled: boolean; message: string }> {
     const payment = await this.paymentRepo.findByProviderSessionId(input.providerSessionId);
     if (!payment && !input.metadataEnrollmentId) {
@@ -217,11 +222,14 @@ export class HandleCoursePaymentWebhookUseCase {
     }
 
     const now = new Date();
+    const paidAt = input.paidAt ?? now;
     const expiresAt = course.accessDurationDays
       ? new Date(now.getTime() + course.accessDurationDays * 86_400_000)
       : null;
 
     const videos = await this.courseRepo.listVideos(course.id, true);
+    const amountMinor = input.amountTotal ?? payment?.amountMinor ?? course.priceMinor;
+    const currency = input.currency || payment?.currency || course.currency;
     const activePayment =
       payment ||
       (await this.paymentRepo.createOrUpdatePending({
@@ -231,8 +239,8 @@ export class HandleCoursePaymentWebhookUseCase {
         provider: 'stripe',
         environment: this.config.isProduction ? 'production' : 'staging',
         providerSessionId: input.providerSessionId,
-        amountMinor: input.amountTotal ?? course.priceMinor,
-        currency: input.currency || course.currency,
+        amountMinor,
+        currency,
         livemode: input.livemode,
       }));
 
@@ -244,27 +252,45 @@ export class HandleCoursePaymentWebhookUseCase {
       courseId: course.id,
       email: enrollment.email,
       providerPaymentIntent: input.paymentIntentId,
-      amountMinor: input.amountTotal ?? activePayment.amountMinor,
-      currency: input.currency || activePayment.currency,
+      amountMinor,
+      currency,
       livemode: input.livemode,
-      paidAt: now,
+      paidAt,
       expiresAt,
       totalVideosCount: videos.length,
     });
 
     if (!wasAlreadyPaid) {
-      await this.emailAdapter.sendEnrollmentConfirmationEmail({
-        to: enrollment.email,
-        fullName: enrollment.fullName,
-        courseTitle: course.title,
-        courseUrl: `${this.config.frontendUrl}/courses/${course.slug}`,
-      }).catch(() => undefined);
+      const displayName = enrollment.fullName || input.customerName || null;
+      await this.emailAdapter
+        .sendEnrollmentConfirmationEmail({
+          to: enrollment.email,
+          fullName: displayName,
+          courseTitle: course.title,
+          courseSlug: course.slug,
+          courseUrl: `${this.config.frontendUrl}/courses/${course.slug}`,
+          amountMinor,
+          currency,
+          paidAt,
+          transactionId: input.transactionId || input.paymentIntentId || input.providerSessionId,
+          receiptNumber: input.receiptNumber ?? null,
+          receiptUrl: input.receiptUrl ?? null,
+          sendInternalCopy: true,
+        })
+        .catch((err: any) => {
+          console.error(
+            `[Courses][Email] Failed to deliver purchase confirmation/receipt for ${course.slug}:`,
+            err instanceof Error ? err.message : String(err)
+          );
+        });
 
-      await this.ghlAdapter.tagCoursePurchaser({
-        email: enrollment.email,
-        fullName: enrollment.fullName,
-        courseSlug: course.slug,
-      }).catch(() => undefined);
+      await this.ghlAdapter
+        .tagCoursePurchaser({
+          email: enrollment.email,
+          fullName: displayName,
+          courseSlug: course.slug,
+        })
+        .catch(() => undefined);
     }
 
     return { handled: true, message: 'Course checkout session activated' };

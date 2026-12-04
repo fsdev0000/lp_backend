@@ -367,6 +367,47 @@ async function handleCheckoutSessionSuccess(
         typeof session.payment_intent === 'string'
           ? session.payment_intent
           : session.payment_intent?.id || null;
+
+      let receiptUrl: string | null = null;
+      let receiptNumber: string | null = null;
+      let chargeId: string | null = null;
+      let paidAt: Date | null = null;
+
+      try {
+        if (paymentIntentId) {
+          const pi = await stripe.paymentIntents.retrieve(paymentIntentId, {
+            expand: ['latest_charge'],
+          });
+          const charge =
+            pi.latest_charge && typeof pi.latest_charge !== 'string'
+              ? (pi.latest_charge as Stripe.Charge)
+              : null;
+          if (charge) {
+            chargeId = charge.id || null;
+            receiptUrl = charge.receipt_url || null;
+            receiptNumber = charge.receipt_number || null;
+            if (charge.created) {
+              paidAt = new Date(charge.created * 1000);
+            }
+          }
+        }
+        if (!receiptUrl && session.invoice) {
+          const invObj =
+            typeof session.invoice === 'string'
+              ? await stripe.invoices.retrieve(session.invoice)
+              : (session.invoice as Stripe.Invoice);
+          if (invObj) {
+            receiptUrl = invObj.hosted_invoice_url || null;
+            receiptNumber = receiptNumber || invObj.number || null;
+          }
+        }
+      } catch (receiptErr: any) {
+        console.warn(
+          `[Stripe Webhook] Could not retrieve Stripe receipt URL for course session ${maskIdentifier(sessionId)}:`,
+          receiptErr?.message || receiptErr
+        );
+      }
+
       const courseRes = await coursePaymentWebhookUseCase.handleCheckoutCompleted({
         providerSessionId: sessionId,
         paymentIntentId,
@@ -376,12 +417,18 @@ async function handleCheckoutSessionSuccess(
         metadataEnrollmentId: session.metadata?.enrollmentId,
         metadataCourseId: session.metadata?.courseId,
         customerEmail: session.customer_details?.email || session.customer_email || null,
+        customerName: session.customer_details?.name || null,
+        paidAt: paidAt || (session.created ? new Date(session.created * 1000) : new Date()),
+        transactionId: chargeId || paymentIntentId || sessionId,
+        receiptNumber,
+        receiptUrl,
       });
       if (courseRes.handled) {
         await recordEventProcessed(eventId, 'checkout.session.completed', {
           sessionId,
           module: 'courses',
           courseId: session.metadata?.courseId,
+          hasReceiptUrl: Boolean(receiptUrl),
         });
         return { success: true, message: courseRes.message };
       }

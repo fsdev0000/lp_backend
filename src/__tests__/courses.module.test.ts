@@ -41,6 +41,12 @@ import { NotFoundError, SlotTakenError } from '../modules/courses/domain/errors/
 import { calculateCompletionPercent, normalizeEmail } from '../modules/courses/domain/rules/courseRules';
 import { renderWorksheetReviewHtml } from '../services/masterclassService';
 import { generateMasterclassWorksheetPdf } from '../services/masterclassPdfService';
+import {
+  buildCoursePurchaseReceiptEmailHtml,
+  formatCoursePaymentAmount,
+  isOfficialStripeReceiptUrl,
+  SmtpEmailAdapter,
+} from '../modules/courses/infrastructure/adapters/hostAdapters';
 
 function createInMemoryHarness() {
   const courses = new Map<string, CourseEntity>();
@@ -76,7 +82,20 @@ function createInMemoryHarness() {
   }> = [];
   const bookingEmails: Array<{ kind: 'participant' | 'lionel'; to: string; bookingRef: string; payload: any }> = [];
   const sentOtpCodes: Array<{ to: string; code: string }> = [];
-  const sentConfirmations: Array<{ to: string; courseTitle: string }> = [];
+  const sentConfirmations: Array<{
+    to: string;
+    fullName?: string | null;
+    courseTitle: string;
+    courseSlug?: string;
+    courseUrl?: string;
+    amountMinor?: number | null;
+    currency?: string | null;
+    paidAt?: Date | null;
+    transactionId?: string | null;
+    receiptNumber?: string | null;
+    receiptUrl?: string | null;
+    sendInternalCopy?: boolean;
+  }> = [];
 
   const courseRepo: ICourseRepository = {
     async listPublic({ workspaceId, page, limit }) {
@@ -568,8 +587,8 @@ function createInMemoryHarness() {
     async sendOtpCodeEmail({ to, code }) {
       sentOtpCodes.push({ to, code });
     },
-    async sendEnrollmentConfirmationEmail({ to, courseTitle }) {
-      sentConfirmations.push({ to, courseTitle });
+    async sendEnrollmentConfirmationEmail(payload) {
+      sentConfirmations.push(payload);
     },
   };
 
@@ -2215,5 +2234,209 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/stream`)
       .set('Authorization', `Bearer ${bearer}`)
       .expect(403);
+  });
+
+  it('sends branded LP Stripe receipt email to customer and identical copy to info@leadersperformance.ae with strict webhook idempotency', async () => {
+    const { app, mod, sentConfirmations } = createInMemoryHarness();
+
+    const courseRes = await request(app)
+      .post('/api/v1/admin/courses')
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        slug: 'reset-by-discipline',
+        title: 'Reset by Discipline',
+        description: 'Recorded masterclass',
+        priceMinor: 25000,
+        currency: 'usd',
+      })
+      .expect(201);
+    const courseId = courseRes.body.data.id;
+
+    const secRes = await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/sections`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ sectionKey: 'steps', title: 'Steps', sortOrder: 1 })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/sections/${secRes.body.data.id}/videos`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        videoKey: 'orientation',
+        title: 'Orientation',
+        providerVideoRef: 'reset_by_discipline/WELCOME VIDEO.mp4',
+        durationSeconds: 143,
+        sortOrder: 1,
+      })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/publish`)
+      .set('x-staff-token', 'lionel-admin')
+      .expect(200);
+
+    // Checkout creates pending enrollment
+    const checkoutRes = await request(app)
+      .post('/api/v1/courses/reset-by-discipline/checkout')
+      .send({
+        email: 'receipt-buyer@company.com',
+        fullName: 'Alex Leader',
+      })
+      .expect(200);
+    const providerSessionId = checkoutRes.body.checkoutUrl.split('/').pop()!;
+    const stripeReceiptUrl = 'https://pay.stripe.com/receipts/payment/rcpt_test_abc123';
+
+    // 1. First webhook confirmation sends receipt payload with sendInternalCopy: true
+    await mod.webhookUseCase.handleCheckoutCompleted({
+      providerSessionId,
+      paymentIntentId: 'pi_test_receipt_1',
+      amountTotal: 25000,
+      currency: 'usd',
+      livemode: false,
+      customerName: 'Alex Leader',
+      paidAt: new Date('2026-12-04T11:30:00.000Z'),
+      transactionId: 'ch_test_receipt_1',
+      receiptNumber: '2041-8891',
+      receiptUrl: stripeReceiptUrl,
+    });
+
+    expect(sentConfirmations).toHaveLength(1);
+    expect(sentConfirmations[0]).toMatchObject({
+      to: 'receipt-buyer@company.com',
+      fullName: 'Alex Leader',
+      courseSlug: 'reset-by-discipline',
+      amountMinor: 25000,
+      currency: 'usd',
+      transactionId: 'ch_test_receipt_1',
+      receiptNumber: '2041-8891',
+      receiptUrl: stripeReceiptUrl,
+      sendInternalCopy: true,
+    });
+
+    // 2. Webhook retry for the same paid session MUST NOT send duplicate emails
+    await mod.webhookUseCase.handleCheckoutCompleted({
+      providerSessionId,
+      paymentIntentId: 'pi_test_receipt_1',
+      amountTotal: 25000,
+      currency: 'usd',
+      livemode: false,
+      customerName: 'Alex Leader',
+      paidAt: new Date('2026-12-04T11:30:00.000Z'),
+      transactionId: 'ch_test_receipt_1',
+      receiptNumber: '2041-8891',
+      receiptUrl: stripeReceiptUrl,
+    });
+    expect(sentConfirmations).toHaveLength(1);
+
+    // 3. Branded HTML includes LP logo, product name, amount, date, transaction ref, and official Stripe receipt link
+    expect(formatCoursePaymentAmount(25000, 'usd')).toBe('US $250.00');
+    expect(isOfficialStripeReceiptUrl(stripeReceiptUrl)).toBe(true);
+    expect(isOfficialStripeReceiptUrl('https://evil.example.com/fake-receipt')).toBe(false);
+    expect(isOfficialStripeReceiptUrl('http://pay.stripe.com/insecure')).toBe(false);
+
+    const htmlWithReceipt = buildCoursePurchaseReceiptEmailHtml({
+      to: 'receipt-buyer@company.com',
+      fullName: 'Alex Leader',
+      courseTitle: 'Reset by Discipline',
+      courseSlug: 'reset-by-discipline',
+      courseUrl: 'https://leadersperformance.ae/courses/reset-by-discipline',
+      amountMinor: 25000,
+      currency: 'usd',
+      paidAt: new Date('2026-12-04T11:30:00.000Z'),
+      transactionId: 'ch_test_receipt_1',
+      receiptNumber: '2041-8891',
+      receiptUrl: stripeReceiptUrl,
+    });
+    expect(htmlWithReceipt).toContain('logo-gold.png');
+    expect(htmlWithReceipt).toContain('Reset by Discipline Masterclass');
+    expect(htmlWithReceipt).toContain('Dear Alex Leader,');
+    expect(htmlWithReceipt).toContain('US $250.00');
+    expect(htmlWithReceipt).toContain('2041-8891');
+    expect(htmlWithReceipt).toContain('Download Receipt');
+    expect(htmlWithReceipt).toContain(stripeReceiptUrl);
+
+    // 4. Graceful degradation when customer name or receiptUrl is missing (or non-Stripe)
+    const htmlMissingDetails = buildCoursePurchaseReceiptEmailHtml({
+      to: 'anon-buyer@company.com',
+      fullName: null,
+      courseTitle: 'Reset by Discipline',
+      courseSlug: 'reset-by-discipline',
+      courseUrl: 'https://leadersperformance.ae/courses/reset-by-discipline',
+      amountMinor: 25000,
+      currency: 'usd',
+      paidAt: new Date('2026-12-04T11:30:00.000Z'),
+      transactionId: 'pi_test_no_receipt',
+      receiptUrl: 'https://not-stripe.example.com/fake',
+    });
+    expect(htmlMissingDetails).toContain('Hello,');
+    expect(htmlMissingDetails).not.toContain('null');
+    expect(htmlMissingDetails).not.toContain('Download Receipt');
+    expect(htmlMissingDetails).not.toContain('not-stripe.example.com');
+
+    // 5. SmtpEmailAdapter sends identical HTML to customer AND info@leadersperformance.ae (and isolates failures)
+    const prevOutbound = process.env.ENABLE_OUTBOUND_EMAILS;
+    process.env.ENABLE_OUTBOUND_EMAILS = 'true';
+    const sentCalls: Array<{ contactId: string; subject: string; html: string }> = [];
+    try {
+      const adapter = new SmtpEmailAdapter({
+        upsertContact: async (p) => `cid_${p.email}`,
+        sendEmail: async (contactId, subject, html) => {
+          sentCalls.push({ contactId, subject, html });
+          return { success: true } as any;
+        },
+      });
+      await adapter.sendEnrollmentConfirmationEmail({
+        to: 'receipt-buyer@company.com',
+        fullName: 'Alex Leader',
+        courseTitle: 'Reset by Discipline',
+        courseSlug: 'reset-by-discipline',
+        courseUrl: 'https://leadersperformance.ae/courses/reset-by-discipline',
+        amountMinor: 25000,
+        currency: 'usd',
+        paidAt: new Date('2026-12-04T11:30:00.000Z'),
+        transactionId: 'ch_test_receipt_1',
+        receiptNumber: '2041-8891',
+        receiptUrl: stripeReceiptUrl,
+        sendInternalCopy: true,
+      });
+
+      expect(sentCalls).toHaveLength(2);
+      expect(sentCalls[0].contactId).toBe('cid_receipt-buyer@company.com');
+      expect(sentCalls[0].subject).toContain('Reset by Discipline Masterclass');
+      expect(sentCalls[1].contactId).toBe('cid_info@leadersperformance.ae');
+      expect(sentCalls[1].subject).toContain('[Purchase Receipt Copy]');
+      // Identical receipt HTML body for both customer and info@leadersperformance.ae
+      expect(sentCalls[1].html).toBe(sentCalls[0].html);
+      expect(sentCalls[1].html).toContain(stripeReceiptUrl);
+
+      // Failure on customer delivery must not block internal copy to info@leadersperformance.ae
+      const isolatedCalls: string[] = [];
+      const failingCustomerAdapter = new SmtpEmailAdapter({
+        upsertContact: async (p) => `cid_${p.email}`,
+        sendEmail: async (contactId) => {
+          if (contactId === 'cid_receipt-buyer@company.com') {
+            throw new Error('Transient SMTP error');
+          }
+          isolatedCalls.push(contactId);
+          return { success: true } as any;
+        },
+      });
+      await failingCustomerAdapter.sendEnrollmentConfirmationEmail({
+        to: 'receipt-buyer@company.com',
+        fullName: 'Alex Leader',
+        courseTitle: 'Reset by Discipline',
+        courseSlug: 'reset-by-discipline',
+        courseUrl: 'https://leadersperformance.ae/courses/reset-by-discipline',
+        amountMinor: 25000,
+        currency: 'usd',
+        receiptUrl: stripeReceiptUrl,
+        sendInternalCopy: true,
+      });
+      expect(isolatedCalls).toEqual(['cid_info@leadersperformance.ae']);
+    } finally {
+      if (prevOutbound === undefined) {
+        delete process.env.ENABLE_OUTBOUND_EMAILS;
+      } else {
+        process.env.ENABLE_OUTBOUND_EMAILS = prevOutbound;
+      }
+    }
   });
 });
