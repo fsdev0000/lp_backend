@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import { generateCoursesWelcomeVideoSignedUrl } from '../../../../services/supabaseStorageService';
 import { CoursesModuleConfig } from '../../config/courses.config';
 import { IStaffAuthAdapter } from '../../application/adapters/interfaces';
 import { ISessionRepository } from '../../domain/repositories/interfaces';
@@ -28,6 +29,7 @@ export function createCoursesRouters(deps: {
   learningController: CourseLearningController;
   adminController: CourseAdminController;
   mediaCache?: CourseMediaCache;
+  getWelcomeVideo?: () => Promise<{ videoUrl: string; posterUrl: string | null }>;
 }) {
   const requireCourseSession = createCourseSessionMiddleware(deps.sessionRepo, deps.config, true);
   const optionalCourseSession = createCourseSessionMiddleware(deps.sessionRepo, deps.config, false);
@@ -55,6 +57,25 @@ export function createCoursesRouters(deps: {
 
   // 2. Public Catalog + Static-prefix Authenticated Routes (MUST precede /:slug)
   coursesRouter.get('/', deps.catalogController.list);
+  coursesRouter.get('/welcome-video', async (_req, res) => {
+    try {
+      const resolver = deps.getWelcomeVideo ?? generateCoursesWelcomeVideoSignedUrl;
+      const result = await resolver();
+      res.status(200).json({
+        videoUrl: result.videoUrl,
+        posterUrl: result.posterUrl ?? null,
+      });
+    } catch (error: any) {
+      const status = Number(error?.status) || 500;
+      const errorCode = error?.code || 'STORAGE_ERROR';
+      console.error('[Courses] Welcome video signed URL error:', error?.message || error);
+      res.status(status).json({
+        success: false,
+        error: errorCode,
+        message: 'Failed to retrieve welcome video access URL.',
+      });
+    }
+  });
   coursesRouter.get('/my-courses', requireCourseSession, deps.learningController.myCourses);
   coursesRouter.post('/videos/:videoId/progress', requireCourseSession, deps.learningController.updateVideoProgress);
   coursesRouter.post('/videos/:videoId/complete', requireCourseSession, deps.learningController.completeVideo);

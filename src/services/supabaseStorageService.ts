@@ -9,6 +9,10 @@ import { randomUUID } from 'crypto';
 export const UNMASKED_BUCKET = 'unmasked-private';
 export const UNMASKED_VIDEO_OBJECT = 'unmasked-private.mp4';
 export const MASTERCLASS_BUCKET = 'masterclass';
+export const COURSES_WELCOME_VIDEO_OBJECT =
+  (process.env.COURSES_WELCOME_VIDEO_OBJECT || 'courses-landinding-page/LIONEL EERSTELING WEBSITE.mp4').trim();
+export const COURSES_WELCOME_POSTER_OBJECT =
+  (process.env.COURSES_WELCOME_POSTER_OBJECT || '').trim() || null;
 export const CONTENT_MEDIA_BUCKET = 'content-media';
 // Effectively permanent / long-lived (10 years)
 export const DEFAULT_EXPIRES_IN_SECONDS = 315360000;
@@ -183,6 +187,67 @@ export async function generateUnmaskedVideoSignedUrl(
   return {
     videoUrl: data.signedUrl,
   };
+}
+
+/**
+ * Generates a signed URL for the public /courses landing page welcome video
+ * (same pattern and expiry as generateUnmaskedVideoSignedUrl).
+ */
+export async function generateCoursesWelcomeVideoSignedUrl(
+  expiresInSeconds: number = DEFAULT_EXPIRES_IN_SECONDS
+): Promise<{ videoUrl: string; posterUrl: string | null }> {
+  const supabase = await getSupabaseClient();
+  const bucket = (process.env.COURSES_STORAGE_BUCKET || MASTERCLASS_BUCKET).trim();
+  const videoObject =
+    (process.env.COURSES_WELCOME_VIDEO_OBJECT || COURSES_WELCOME_VIDEO_OBJECT).trim();
+  const posterObject =
+    (process.env.COURSES_WELCOME_POSTER_OBJECT || COURSES_WELCOME_POSTER_OBJECT || '').trim() || null;
+
+  const { data, error } = await supabase.storage
+    .from(bucket)
+    .createSignedUrl(videoObject, expiresInSeconds);
+
+  if (error) {
+    const errorMsg = error.message || String(error);
+    console.error('[SupabaseStorage] Courses welcome video signed URL error:', errorMsg);
+
+    if (
+      errorMsg.toLowerCase().includes('not found') ||
+      (error as any).statusCode === '404' ||
+      (error as any).status === 404
+    ) {
+      const notFoundErr: any = new Error('The requested welcome video file does not exist in storage.');
+      notFoundErr.code = 'VIDEO_NOT_FOUND';
+      notFoundErr.status = 404;
+      throw notFoundErr;
+    }
+
+    const storageErr: any = new Error('Failed to generate signed welcome video URL.');
+    storageErr.code = 'STORAGE_ERROR';
+    storageErr.status = 502;
+    throw storageErr;
+  }
+
+  if (!data?.signedUrl) {
+    const emptyErr: any = new Error('Storage service returned an empty URL response.');
+    emptyErr.code = 'STORAGE_EMPTY_URL';
+    emptyErr.status = 502;
+    throw emptyErr;
+  }
+
+  let posterUrl: string | null = null;
+  if (posterObject) {
+    try {
+      const posterRes = await supabase.storage
+        .from(bucket)
+        .createSignedUrl(posterObject, expiresInSeconds);
+      posterUrl = posterRes.error ? null : posterRes.data?.signedUrl || null;
+    } catch {
+      posterUrl = null;
+    }
+  }
+
+  return { videoUrl: data.signedUrl, posterUrl };
 }
 
 /**

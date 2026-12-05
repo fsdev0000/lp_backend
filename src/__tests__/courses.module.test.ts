@@ -852,6 +852,11 @@ function createInMemoryHarness() {
     staffAuthAdapter,
     ghlAdapter,
     resetAfterCourseAdapter,
+    getWelcomeVideo: async () => ({
+      videoUrl:
+        'https://tpyudbsbzrhhngulxyxp.supabase.co/storage/v1/object/sign/masterclass/courses-landinding-page/LIONEL%20EERSTELING%20WEBSITE.mp4?token=mock',
+      posterUrl: null,
+    }),
   });
 
   const app = express();
@@ -886,6 +891,7 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     const res = await request(app).get('/api/v1/courses/openapi.json').expect(200);
     expect(res.body.openapi).toBe('3.0.0');
     expect(res.body.paths['/courses/auth/request-otp']).toBeDefined();
+    expect(res.body.paths['/courses/welcome-video']).toBeDefined();
     expect(res.body.paths['/courses/auth/verify-otp']).toBeDefined();
     expect(res.body.paths['/courses/{id}/videos/{videoId}/playback']).toBeDefined();
     expect(res.body.paths['/admin/courses/{id}/publish']).toBeDefined();
@@ -2438,5 +2444,20 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
         process.env.ENABLE_OUTBOUND_EMAILS = prevOutbound;
       }
     }
+  });
+
+  it('serves GET /api/v1/courses/welcome-video publicly before /:slug with { videoUrl, posterUrl }', async () => {
+    const { app } = createInMemoryHarness();
+
+    const resV1 = await request(app).get('/api/v1/courses/welcome-video').expect(200);
+    expect(resV1.body).toEqual({
+      videoUrl:
+        'https://tpyudbsbzrhhngulxyxp.supabase.co/storage/v1/object/sign/masterclass/courses-landinding-page/LIONEL%20EERSTELING%20WEBSITE.mp4?token=mock',
+      posterUrl: null,
+    });
+
+    const resLegacy = await request(app).get('/api/courses/welcome-video').expect(200);
+    expect(resLegacy.body.videoUrl).toContain('LIONEL%20EERSTELING%20WEBSITE.mp4');
+    expect(resLegacy.body.posterUrl).toBeNull();
   });
 });

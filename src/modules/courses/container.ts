@@ -109,6 +109,7 @@ export interface CoursesModuleDependencies {
   staffAuthAdapter?: IStaffAuthAdapter;
   ghlAdapter?: IGhlAdapter;
   resetAfterCourseAdapter?: IResetAfterCourseAdapter;
+  getWelcomeVideo?: () => Promise<{ videoUrl: string; posterUrl: string | null }>;
 }
 
 export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
@@ -229,6 +230,7 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
     learningController,
     adminController,
     mediaCache,
+    getWelcomeVideo: overrides.getWelcomeVideo,
   });
 
   return {

@@ -289,6 +289,32 @@ export const coursesSwaggerPaths: Record<string, any> = {
     },
   },
 
+  '/courses/welcome-video': {
+    get: {
+      tags: [TAG_CATALOG],
+      summary: 'Get signed URL for the public /courses landing page welcome video',
+      description:
+        'Public endpoint (no course session or login required). Returns a signed Supabase Storage URL for the courses landing page welcome video and optional posterUrl (null if none).',
+      security: [],
+      responses: {
+        200: {
+          description: 'Signed welcome video URL',
+          content: {
+            'application/json': {
+              example: {
+                videoUrl:
+                  'https://tpyudbsbzrhhngulxyxp.supabase.co/storage/v1/object/sign/masterclass/courses-landinding-page/LIONEL%20EERSTELING%20WEBSITE.mp4?token=...',
+                posterUrl: null,
+              },
+            },
+          },
+        },
+        404: errResp('Welcome video file does not exist in storage.', 'VIDEO_NOT_FOUND'),
+        502: errResp('Storage service error.', 'STORAGE_ERROR'),
+      },
+    },
+  },
+
   '/courses/{slug}/thumbnail': {
     get: {
       tags: [TAG_CATALOG],
