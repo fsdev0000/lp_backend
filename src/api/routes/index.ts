@@ -50,6 +50,8 @@ function requireLeadersPerformanceBrand(req: Request, res: Response, next: NextF
 const bookingRateLimiter = createRateLimiter({ limit: 10 });
 // Public calendar reads, which call GHL: 120 per IP per hour.
 const availabilityRateLimiter = createRateLimiter({ limit: 120 });
+// A review conversation needs preparation: it can be booked or moved to a time at least 24 hours away.
+const BOOKING_MIN_NOTICE_MS = 24 * 60 * 60 * 1000;
 
 function verifyBookingToken(key: string, token: string): boolean {
   const expected = signBookingToken(key);
@@ -1280,8 +1282,8 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
     const rawDateTimeStr = `${date}T${formattedTime}:00`;
     const dateTimeWithTz = `${rawDateTimeStr}+04:00`;
     const appointmentDate = new Date(dateTimeWithTz);
-    if (isNaN(appointmentDate.getTime()) || appointmentDate.getTime() <= Date.now()) {
-      return res.status(400).json({ error: 'Please choose a future time slot.' });
+    if (isNaN(appointmentDate.getTime()) || appointmentDate.getTime() < Date.now() + BOOKING_MIN_NOTICE_MS) {
+      return res.status(400).json({ error: 'Please choose a time at least 24 hours from now.' });
     }
 
     const scan = reference
@@ -1463,8 +1465,8 @@ apiRoutes.post('/booking/reschedule', bookingRateLimiter, async (req, res) => {
     const rawDateTimeStr = `${date}T${formattedTime}:00`;
     const dateTimeWithTz = `${rawDateTimeStr}+04:00`;
     const newAppointmentDate = new Date(dateTimeWithTz);
-    if (isNaN(newAppointmentDate.getTime()) || newAppointmentDate.getTime() <= Date.now()) {
-      return res.status(400).json({ error: 'Please choose a future time slot.' });
+    if (isNaN(newAppointmentDate.getTime()) || newAppointmentDate.getTime() < Date.now() + BOOKING_MIN_NOTICE_MS) {
+      return res.status(400).json({ error: 'Please choose a time at least 24 hours from now.' });
     }
 
     // Move the GHL appointment first: if the slot can't be had, nothing else changes.
@@ -1699,7 +1701,13 @@ apiRoutes.get('/bookings/availability/month', availabilityRateLimiter, async (re
     }
 
     const availability = await getMasterclassMonthAvailability(year, month);
-    res.status(200).json(availability);
+    // Only times at least 24 hours away (Dubai time). A new object: the month map is cached.
+    const earliest = Date.now() + BOOKING_MIN_NOTICE_MS;
+    const bookable: Record<string, string[]> = {};
+    for (const [dateStr, times] of Object.entries(availability)) {
+      bookable[dateStr] = times.filter((t) => new Date(`${dateStr}T${t}:00+04:00`).getTime() >= earliest);
+    }
+    res.status(200).json(bookable);
   } catch (error) {
     console.error('Failed to get month availability:', error);
     res.status(500).json({ error: 'Failed to fetch month availability' });
