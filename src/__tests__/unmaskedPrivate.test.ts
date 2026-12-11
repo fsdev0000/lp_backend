@@ -125,9 +125,9 @@ describe('UNMASKED PRIVATE API & Dynamic Questionnaire (/api/unmasked-private)',
 
       // Verify investment readiness options in Step 3
       const invQuestion = step3.questions.find((q: any) => q.id === 'investmentReadiness');
-      expect(invQuestion.options).toHaveLength(6);
-      expect(invQuestion.options[0].value).toBe('UP_TO_5K');
-      expect(invQuestion.options[5].value).toBe('VALUE_DEPENDENT');
+      expect(invQuestion.options).toHaveLength(5);
+      expect(invQuestion.options[0].value).toBe('BELOW_10K');
+      expect(invQuestion.options[4].value).toBe('OVER_50K');
     });
 
     it('should also be accessible via /api/v1/unmasked-private/questions', async () => {

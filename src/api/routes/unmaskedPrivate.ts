@@ -6,6 +6,7 @@ import { upsertContact } from '../../services/ghl';
 import { syncLeadAttribution } from '../../services/attributionService';
 import {
   evaluateInvestmentRouting,
+  investmentTag,
   generateUnmaskedReferenceNumber,
   checkRecentDuplicate,
   acquireInFlightLock,
@@ -182,7 +183,12 @@ const Step3Schema = z
     }
 
     const normalizedInv = normalizeInvestmentReadiness(data.investmentReadiness);
+    // The current options (11 Dec 2026), then the older ones a form opened before the change can still send.
     const validInv = [
+      'BELOW_10K',
+      'FROM_15K_TO_25K',
+      'FROM_25K_TO_50K',
+      'OVER_50K',
       'UP_TO_5K',
       'FROM_5K_TO_10K',
       'FROM_10K_TO_15K',
@@ -293,9 +299,6 @@ const UnmaskedApplySchema = z.object({
  *                         title:
  *                           type: string
  *                           example: "Your Readiness"
- *                         notice:
- *                           type: string
- *                           example: "UNMASKED PRIVATE engagements start at AED 10,000 excluding VAT."
  *                         questions:
  *                           type: array
  *                           items:
@@ -530,14 +533,14 @@ unmaskedPrivateRouter.get('/video-url', async (_req: Request, res: Response) => 
  *                     example: Yes
  *                   investmentReadiness:
  *                     type: string
+ *                     description: The key or the website's label. The older keys are still accepted.
  *                     enum:
- *                       - UP_TO_5K
- *                       - FROM_5K_TO_10K
+ *                       - BELOW_10K
  *                       - FROM_10K_TO_15K
- *                       - FROM_15K_TO_20K
- *                       - OVER_20K
- *                       - VALUE_DEPENDENT
- *                     example: FROM_15K_TO_20K
+ *                       - FROM_15K_TO_25K
+ *                       - FROM_25K_TO_50K
+ *                       - OVER_50K
+ *                     example: FROM_15K_TO_25K
  *                   availableForCall:
  *                     type: string
  *                     enum: [Yes, No]
@@ -734,6 +737,9 @@ async function handleApplicationSubmission(req: Request, res: Response) {
     } else {
       tags.push('unmasked-below-threshold');
     }
+    // The selected range too, for follow-up offers at every investment level.
+    const rangeTag = investmentTag(payload.step3.investmentReadiness);
+    if (rangeTag) tags.push(rangeTag);
 
     // 6a. Keep the application in the database before GHL, so a GHL outage loses nothing.
     const applicationRecord: Record<string, unknown> = {

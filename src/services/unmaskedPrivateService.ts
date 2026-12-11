@@ -4,7 +4,7 @@ import { prisma } from '../utils/prisma';
 import { getSecret } from './secrets';
 import { upsertContact, sendEmail } from './ghl';
 import { escapeHtml, formatOperationalSubmissionDate } from './email';
-import { INVESTMENT_LABELS, normalizeInvestmentReadiness } from './unmaskedInvestment';
+import { investmentLabel } from './unmaskedInvestment';
 import { isLiveProduction } from '../config/appEnv';
 
 export interface UnmaskedPrivatePayload {
@@ -31,6 +31,10 @@ export interface UnmaskedPrivatePayload {
     challengeView?: string;
     authorityToAct?: 'Yes' | 'Partly' | 'No' | string;
     investmentReadiness:
+      | 'BELOW_10K'
+      | 'FROM_15K_TO_25K'
+      | 'FROM_25K_TO_50K'
+      | 'OVER_50K'
       | 'UP_TO_5K'
       | 'FROM_5K_TO_10K'
       | 'FROM_10K_TO_15K'
@@ -56,7 +60,12 @@ export interface UnmaskedPrivatePayload {
 }
 
 // The investment brackets live in ./unmaskedInvestment (pure, unit-tested); re-exported for existing imports.
-export { INVESTMENT_LABELS, normalizeInvestmentReadiness, evaluateInvestmentRouting } from './unmaskedInvestment';
+export {
+  INVESTMENT_LABELS,
+  normalizeInvestmentReadiness,
+  evaluateInvestmentRouting,
+  investmentTag,
+} from './unmaskedInvestment';
 export type { RoutingResult } from './unmaskedInvestment';
 
 // Concise questionnaire definition stored in DB (SystemConfig key: unmasked_questionnaire)
@@ -91,7 +100,6 @@ export const DEFAULT_UNMASKED_QUESTIONNAIRE = {
   step3: {
     step: 3,
     title: 'Your Readiness',
-    notice: 'UNMASKED PRIVATE engagements start at AED 10,000 excluding VAT.',
     questions: [
       {
         id: 'decisionInfluence',
@@ -111,13 +119,13 @@ export const DEFAULT_UNMASKED_QUESTIONNAIRE = {
       },
       {
         id: 'investmentReadiness',
-        text: 'If there is a genuine fit, what level of investment are you currently prepared to make in accelerating this result?',
+        text: 'What are you currently willing to invest in accelerating your growth and taking your next step?',
         options: [
-          { label: 'Up to AED 5,000', value: 'UP_TO_5K' },
-          { label: 'AED 5,001–9,999', value: 'FROM_5K_TO_10K' },
-          { label: 'AED 10,000–14,999', value: 'FROM_10K_TO_15K' },
-          { label: 'AED 15,000–19,999', value: 'FROM_15K_TO_20K' },
-          { label: 'AED 20,000 or more', value: 'OVER_20K' },
+          { label: 'Below AED 10,000', value: 'BELOW_10K' },
+          { label: 'AED 10,000–15,000', value: 'FROM_10K_TO_15K' },
+          { label: 'AED 15,001–25,000', value: 'FROM_15K_TO_25K' },
+          { label: 'AED 25,001–50,000', value: 'FROM_25K_TO_50K' },
+          { label: 'Above AED 50,000', value: 'OVER_50K' },
         ],
         required: true,
       },
@@ -562,8 +570,7 @@ export function buildUnmaskedBriefingEmail(data: {
   }
 
   const atCompany = data.companyName ? `at ${escapeHtml(data.companyName)}` : '';
-  const normalizedInv = normalizeInvestmentReadiness(data.investmentReadiness);
-  const readableInvestment = INVESTMENT_LABELS[normalizedInv] || data.investmentReadiness;
+  const readableInvestment = investmentLabel(data.investmentReadiness);
   const companyWebsiteHtml = data.companyWebsite
     ? `<a href="${escapeHtml(data.companyWebsite)}" target="_blank" style="color:#8a5c18;text-decoration:underline;">${escapeHtml(data.companyWebsite)}</a>`
     : 'Not provided';
