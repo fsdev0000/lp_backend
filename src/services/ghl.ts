@@ -289,12 +289,14 @@ export async function getMonthAvailability(year: number, month: number) {
   const calendarId = await getSecret('GHL_CALENDAR_ID');
   if (!calendarId) throw new Error('GHL_CALENDAR_ID not configured in Vault or env');
 
-  // Create start and end date for the month
-  const startDateStr = `${year}-${String(month).padStart(2, '0')}-01T00:00:00+04:00`;
-  // Next month first day minus 1 ms
-  const nextMonthDate = new Date(year, month, 1);
-  const endMs = nextMonthDate.getTime() - 1;
+  // Create exact Dubai-timezone start and end timestamps for the requested month
+  const monthPrefix = `${year}-${String(month).padStart(2, '0')}-`;
+  const startDateStr = `${monthPrefix}01T00:00:00+04:00`;
+  const nextYear = month === 12 ? year + 1 : year;
+  const nextMonth = month === 12 ? 1 : month + 1;
+  const nextMonthStartStr = `${nextYear}-${String(nextMonth).padStart(2, '0')}-01T00:00:00+04:00`;
   const startMs = new Date(startDateStr).getTime();
+  const endMs = new Date(nextMonthStartStr).getTime() - 1;
 
   const url = `${GHL_BASE}/calendars/${calendarId}/free-slots?startDate=${startMs}&endDate=${endMs}&timezone=Asia/Dubai`;
   
@@ -309,7 +311,7 @@ export async function getMonthAvailability(year: number, month: number) {
   if (data) {
     const slotsObj = data.slots || data;
     for (const dateKey of Object.keys(slotsObj)) {
-      if (dateKey.match(/^\d{4}-\d{2}-\d{2}$/)) {
+      if (dateKey.match(/^\d{4}-\d{2}-\d{2}$/) && dateKey.startsWith(monthPrefix)) {
          let slots = [];
          if (Array.isArray(slotsObj[dateKey])) {
            slots = slotsObj[dateKey];

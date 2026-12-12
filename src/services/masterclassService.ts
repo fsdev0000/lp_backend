@@ -1566,14 +1566,25 @@ export async function getMasterclassMonthAvailability(
     console.warn('[Masterclass Calendar] Existing booking lookup notice:', err.message);
   }
 
-  // 2. Fetch GHL calendar free slots for Lionel if configured with fast 1500ms safety timeout
+  // 2. Fetch GHL calendar free slots for Lionel if configured (4s timeout).
+  // Track ghlFetched separately so a valid GHL response with NO slots on a blocked day
+  // is treated as unavailable rather than falling back to hardcoded canonical slots.
   let ghlMonthMap: Record<string, string[]> = {};
+  let ghlFetched = false;
   try {
-    const ghlPromise = getMonthAvailability(year, month);
-    const timeoutPromise = new Promise<Record<string, string[]>>((resolve) => setTimeout(() => resolve({}), 1500));
-    ghlMonthMap = await Promise.race([ghlPromise, timeoutPromise]);
+    const TIMEOUT_SENTINEL = Symbol('ghl_timeout');
+    const ghlResult = await Promise.race<Record<string, string[]> | typeof TIMEOUT_SENTINEL>([
+      getMonthAvailability(year, month),
+      new Promise<typeof TIMEOUT_SENTINEL>((resolve) => setTimeout(() => resolve(TIMEOUT_SENTINEL), 4000)),
+    ]);
+    if (ghlResult !== TIMEOUT_SENTINEL) {
+      ghlMonthMap = ghlResult;
+      ghlFetched = true;
+    } else {
+      console.warn(`[Masterclass Calendar] GHL getMonthAvailability(${year}, ${month}) timed out after 4000ms`);
+    }
   } catch (err: any) {
-    // If GHL is offline or times out, continue with database validation
+    // If GHL is unconfigured or offline, continue with database validation
   }
 
   const availabilityMap: Record<string, string[]> = {};
@@ -1616,9 +1627,10 @@ export async function getMasterclassMonthAvailability(
         continue;
       }
 
-      // Check GHL calendar collision if GHL data exists
-      if (ghlMonthMap[dateStr]) {
-        const ghlDaySlots = ghlMonthMap[dateStr];
+      // Check GHL calendar collision when GHL responded cleanly.
+      // If GHL returned no entry for dateStr, that day has zero free slots in GHL.
+      if (ghlFetched) {
+        const ghlDaySlots = ghlMonthMap[dateStr] || [];
         if (ghlDaySlots.length === 0) {
           continue;
         }

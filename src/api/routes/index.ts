@@ -7,7 +7,6 @@ import { sendCalendarBookingEmails } from '../../services/email';
 import { syncLeadAttribution, siteHostFromRequest } from '../../services/attributionService';
 import { consentRoutes } from './consent';
 import { assessmentRateLimiter, createRateLimiter } from '../../middleware/rateLimiter';
-import { getMasterclassMonthAvailability } from '../../services/masterclassService';
 import { sendNewsletterWelcomeEmail } from './newsletter';
 import { validateEmailBasic } from '../../services/emailValidation';
 import { generatePressureScanPdf } from '../../services/pressureScanPdfService';
@@ -1463,7 +1462,8 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
       roles: ['Approver', 'Advisor'],
     }).catch((err) => console.warn('[Booking] Inbox notify warning:', err?.message));
 
-    // Emit event to connected clients for real-time update
+    // Emit event to connected clients for real-time update & clear month availability cache
+    clearBookingMonthCache();
     const io = req.app.get('io');
     if (io) {
       io.emit('booking_updated', { date });
@@ -1602,6 +1602,8 @@ apiRoutes.post('/booking/reschedule', bookingRateLimiter, async (req, res) => {
       roles: ['Approver', 'Advisor'],
       }).catch((err) => console.warn('[Booking Reschedule] Inbox notify warning:', err?.message));
 
+    clearBookingMonthCache();
+
     return res.status(200).json({
       success: true,
       message: 'Appointment successfully rescheduled',
@@ -1679,6 +1681,8 @@ apiRoutes.post('/booking/cancel', bookingRateLimiter, async (req, res) => {
       dedupeKey: `BOOKING_CANCELLED:${bookingKey}:${previousReviewAt ? previousReviewAt.getTime() : 'none'}`,
       roles: ['Approver', 'Advisor'],
     }).catch((err) => console.warn('[Booking Cancel] Inbox notify warning:', err?.message));
+
+    clearBookingMonthCache();
 
     return res.status(200).json({
       success: true,
@@ -1769,6 +1773,16 @@ apiRoutes.get('/bookings/availability', availabilityRateLimiter, async (req, res
  *       200:
  *         description: Dictionary mapping date strings to arrays of available time slots
  */
+const bookingMonthCache: Record<string, { data: Record<string, string[]>; expiresAt: number }> = {};
+const BOOKING_MONTH_CACHE_TTL_MS = 60 * 1000;
+const BOOKING_MONTH_CACHE_MAX_KEYS = 36;
+
+function clearBookingMonthCache() {
+  for (const key of Object.keys(bookingMonthCache)) {
+    delete bookingMonthCache[key];
+  }
+}
+
 apiRoutes.get('/bookings/availability/month', availabilityRateLimiter, async (req, res) => {
   try {
     const year = parseInt(req.query.year as string);
@@ -1780,12 +1794,34 @@ apiRoutes.get('/bookings/availability/month', availabilityRateLimiter, async (re
       return res.status(400).json({ error: 'Year and month out of range' });
     }
 
-    const availability = await getMasterclassMonthAvailability(year, month);
+    const cacheKey = `${year}-${month}`;
+    const now = Date.now();
+    let availability: Record<string, string[]>;
+    if (bookingMonthCache[cacheKey] && bookingMonthCache[cacheKey].expiresAt > now) {
+      availability = bookingMonthCache[cacheKey].data;
+    } else {
+      availability = await getMonthAvailability(year, month);
+      for (const k of Object.keys(bookingMonthCache)) {
+        if (bookingMonthCache[k].expiresAt <= now) delete bookingMonthCache[k];
+      }
+      const keys = Object.keys(bookingMonthCache);
+      if (keys.length >= BOOKING_MONTH_CACHE_MAX_KEYS && !(cacheKey in bookingMonthCache)) {
+        delete bookingMonthCache[keys[0]];
+      }
+      bookingMonthCache[cacheKey] = {
+        data: availability,
+        expiresAt: now + BOOKING_MONTH_CACHE_TTL_MS,
+      };
+    }
+
     // Only times at least 24 hours away (Dubai time). A new object: the month map is cached.
     const earliest = Date.now() + BOOKING_MIN_NOTICE_MS;
     const bookable: Record<string, string[]> = {};
     for (const [dateStr, times] of Object.entries(availability)) {
-      bookable[dateStr] = times.filter((t) => new Date(`${dateStr}T${t}:00+04:00`).getTime() >= earliest);
+      const filtered = times.filter((t) => new Date(`${dateStr}T${t}:00+04:00`).getTime() >= earliest);
+      if (filtered.length > 0) {
+        bookable[dateStr] = filtered;
+      }
     }
     res.status(200).json(bookable);
   } catch (error) {
