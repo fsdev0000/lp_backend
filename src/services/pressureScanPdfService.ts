@@ -407,7 +407,7 @@ export function generateAdvisorBriefingPdf(data: PressureScanPdfData): Buffer {
 
   doc.addRect(leftX, doc.currentY, usableWidth, 34, { fillColor: navyBg });
   doc.addText('DOMAIN OPERATIONAL HYPOTHESES & SUPPORTING EVIDENCE', leftX + 14, doc.currentY + 21, { font: 'F2', size: 10, color: white });
-  doc.addText(`PAGE 2 OF 3`, leftX + usableWidth - 90, doc.currentY + 21, { font: 'F2', size: 9.5, color: goldAccent });
+  doc.addText(`PAGE 2 OF 2`, leftX + usableWidth - 90, doc.currentY + 21, { font: 'F2', size: 9.5, color: goldAccent });
 
   doc.currentY += 44;
 
@@ -504,91 +504,8 @@ export function generateAdvisorBriefingPdf(data: PressureScanPdfData): Buffer {
     doc.currentY = cardTopY + cardHeight + 8;
   });
 
-  // ─── PAGE 3: STRATEGIC CONVERSATION BLUEPRINT FOR LIONEL ──────────────────
-  doc.startNewPage();
-
-  doc.addRect(leftX, doc.currentY, usableWidth, 34, { fillColor: navyBg });
-  doc.addText('STRATEGIC CONVERSATION BLUEPRINT - PREPARED FOR LIONEL EERSTELING', leftX + 14, doc.currentY + 21, { font: 'F2', size: 10, color: white });
-  doc.addText(`PAGE 3 OF 3`, leftX + usableWidth - 90, doc.currentY + 21, { font: 'F2', size: 9.5, color: goldAccent });
-
-  doc.currentY += 44;
-
-  // Review Focus & Logical Flow Box (Point 5: describe 5 domains as equally strong signals, interaction framed as possibility to explore)
-  let flowFocusText = '';
-  if (analysis.isAllTied) {
-    flowFocusText = 'Scores are tied across all five domains (5.00 / 5.00 — Emerging Signals). RECOMMENDED REVIEW FLOW: Describe the five domains as equally strong reported signals. Frame any potential interaction or reinforcement between them as a possibility to explore in the review, not as an established finding. Anchor the opening question on immediate acute pain: "Which of these five friction areas caused you the most operational disruption this past week?" to identify the root domino.';
-  } else if (analysis.isTied && analysis.topTied.length > 0) {
-    flowFocusText = `Joint primary signals in ${analysis.topTied.map(d => d.domain).join(' & ')} (${getApprovedSignalBadge(analysis.topTied[0].mean)}). RECOMMENDED FLOW: Explore how these two areas relate before moving to secondary operational dimensions.`;
-  } else {
-    flowFocusText = `Primary standout signal in ${analysis.orderedDomains[0]?.domain} (${analysis.orderedDomains[0]?.mean.toFixed(2)}/5.00 — ${getApprovedSignalBadge(analysis.orderedDomains[0]?.mean)}). RECOMMENDED FLOW: Validate this primary friction point first, explore the conflicting answers in any divergent domains without drawing a firm conclusion, and co-design a directional inquiry with the founder.`;
-  }
-
-  const flowLines = wrapLines(flowFocusText, usableWidth - 28, 8, false);
-  const flowBoxHeight = 28 + flowLines.length * 11.5 + 10;
-  doc.addRect(leftX, doc.currentY, usableWidth, flowBoxHeight, { fillColor: [0.988, 0.980, 0.965], strokeColor: goldAccent, lineWidth: 1 });
-  doc.addText('RECOMMENDED CONVERSATION FLOW & STRATEGIC FOCUS', leftX + 14, doc.currentY + 16, { font: 'F2', size: 8, color: goldAccent });
-  
-  let curFlowY = doc.currentY + 28;
-  for (const line of flowLines) {
-    doc.addText(line, leftX + 14, curFlowY, { font: 'F1', size: 8, color: textDark });
-    curFlowY += 11.5;
-  }
-  doc.currentY += flowBoxHeight + 12;
-
-  doc.addText('CURATED EXPLORATION QUESTIONS FOR 1-ON-1 REVIEW', leftX, doc.currentY + 12, { font: 'F2', size: 9.5, color: navyBg });
-  doc.addText('Framed as collaborative exploration rather than confirmed clinical diagnoses:', leftX, doc.currentY + 23, { font: 'F1', size: 8, color: textMuted });
-  doc.addLine(leftX, doc.currentY + 27, leftX + usableWidth, doc.currentY + 27, goldAccent, 0.75);
-
-  doc.currentY += 34;
-
-  const curatedQuestions = [
-    {
-      theme: '1. UNHOOKING THE FOUNDER AS THE OPERATIONAL BOTTLENECK',
-      question: 'If you stepped away completely for 14 consecutive days with zero phone or message connectivity, which deliverable or customer commitment would fail first?'
-    },
-    {
-      theme: '2. DECENTRALIZING DECISION-MAKING & CODIFYING THRESHOLDS',
-      question: 'What recurring operational decision reached your desk this past week that your leadership team should have made with 100% autonomy?'
-    },
-    {
-      theme: '3. AUTONOMOUS LEADERSHIP & DEFERRAL OF CONSEQUENCE',
-      question: 'When unexpected operational challenges arise, do direct reports bring you fully thought-out solutions to approve, or open-ended problems to solve?'
-    },
-    {
-      theme: '4. ACCOUNTABILITY CADENCE VS. EMOTIONAL PROMPTING',
-      question: 'How many times do you find yourself following up on the same key strategic priority before your organization actually brings it to completion?'
-    },
-    {
-      theme: '5. ORGANIZATIONAL CAPACITY & FAILURE LIMITS',
-      question: 'If business volume surged by 50% next quarter, where would your organization\'s delivery consistency or team quality crack first?'
-    }
-  ];
-
-  curatedQuestions.forEach((qItem) => {
-    const qLines = wrapLines(`"${qItem.question}"`, usableWidth - 28, 8, false);
-    const qCardHeight = 25 + qLines.length * 10.5 + 8;
-    doc.addRect(leftX, doc.currentY, usableWidth, qCardHeight, { fillColor: cardBg, strokeColor: lineBorder, lineWidth: 0.75 });
-    doc.addText(qItem.theme, leftX + 14, doc.currentY + 13, { font: 'F2', size: 7.5, color: goldAccent });
-    let curQY = doc.currentY + 25;
-    for (const line of qLines) {
-      doc.addText(line, leftX + 14, curQY, { font: 'F3', size: 8, color: navyBg });
-      curQY += 10.5;
-    }
-    doc.currentY += qCardHeight + 6;
-  });
-
-  doc.currentY += 4;
-
-  // Structured Consultation Notes Box
-  doc.addRect(leftX, doc.currentY, usableWidth, 84, { fillColor: white, strokeColor: goldAccent, lineWidth: 1 });
-  doc.addText('MR. LIONEL EERSTELING - STRATEGIC SESSION NOTES & ACTION DISCOVERY', leftX + 14, doc.currentY + 16, { font: 'F2', size: 8, color: navyBg });
-  doc.addText('Record agreed decoupling actions, decision boundaries, or next roadmap priorities:', leftX + 14, doc.currentY + 27, { font: 'F1', size: 7.5, color: textMuted });
-
-  for (let i = 0; i < 3; i++) {
-    const lineY = doc.currentY + 41 + i * 15;
-    doc.addLine(leftX + 14, lineY, leftX + usableWidth - 14, lineY, [0.92, 0.90, 0.88], 0.5);
-  }
-
+  // Note (V1.1 Section 8): Conversation preparation was moved out of the fixed assessment PDF into
+  // dedicated interactive Module C — Session Preparation in the advisor dossier.
   return doc.compileBuffer();
 }
 

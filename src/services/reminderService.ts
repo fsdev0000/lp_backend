@@ -14,6 +14,7 @@ import {
 } from './email';
 import { sendEmail, upsertContact, watchEmailSends } from './ghl';
 import { checkParticipantHasBooked } from './scanFollowupService';
+import { isSafeToSendCommunication } from './fpsCommunicationService';
 import { retryUnmaskedGhlSyncs } from './unmaskedPrivateService';
 import { isLiveProduction } from '../config/appEnv';
 
@@ -561,15 +562,31 @@ export async function processScheduledEmails(): Promise<{
       console.warn(`[Reminder Service] Released ${released.count} stale processing claim(s).`);
     }
 
-    // 1. Fetch pending emails whose scheduled send time has arrived
+    // 1. Fetch pending/scheduled emails whose scheduled send time has arrived
+    // (draft & pending_approval are NEVER fetched for automatic sending — Test F)
     const candidateEmails = await prisma.scheduledEmail.findMany({
       where: {
-        status: 'pending',
+        status: { in: ['pending', 'scheduled'] },
         sendAt: { lte: now },
       },
       orderBy: { sendAt: 'asc' },
       take: 25,
     });
+
+    // 1b. Hold-and-alert check for overdue unapproved personalised FPS emails
+    const overdueUnapproved = await prisma.scheduledEmail.findMany({
+      where: {
+        requiresApproval: true,
+        status: 'pending_approval',
+        sendAt: { lte: now },
+      },
+      take: 10,
+    });
+    for (const held of overdueUnapproved) {
+      console.warn(
+        `[Reminder Service] Held unapproved personalised email ${held.id} (${held.emailType}, ref=${held.referenceNumber}) past sendAt=${held.sendAt.toISOString()}; advisor approval required.`
+      );
+    }
 
     if (candidateEmails.length === 0) {
       return { processed: 0, sent: 0, failed: 0, cancelled: 0 };
@@ -581,9 +598,20 @@ export async function processScheduledEmails(): Promise<{
       // Shutting down: leave the rest pending for the next process.
       if (isStopping) break;
 
+      // V1.1 Approval Gate (Test F & G): never send an unapproved or post-approval-edited email
+      const sendGate = isSafeToSendCommunication(emailRecord);
+      if (!sendGate.allowed) {
+        console.warn(`[Reminder Service] Blocked unapproved email ${emailRecord.id}: ${sendGate.reason}`);
+        await prisma.scheduledEmail.update({
+          where: { id: emailRecord.id },
+          data: { status: 'pending_approval', errorMessage: sendGate.reason || 'Approval required before sending.' },
+        });
+        continue;
+      }
+
       // 2. Concurrency Lock: Atomically claim row (with the claim time, see CLAIM_NOTE)
       const claimed = await prisma.scheduledEmail.updateMany({
-        where: { id: emailRecord.id, status: 'pending' },
+        where: { id: emailRecord.id, status: { in: ['pending', 'scheduled'] } },
         data: { status: 'processing', errorMessage: `${CLAIM_NOTE}${new Date().toISOString()}` },
       });
 

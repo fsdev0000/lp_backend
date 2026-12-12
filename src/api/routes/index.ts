@@ -12,6 +12,17 @@ import { sendNewsletterWelcomeEmail } from './newsletter';
 import { validateEmailBasic } from '../../services/emailValidation';
 import { generatePressureScanPdf } from '../../services/pressureScanPdfService';
 import { scheduleScanFollowups, cancelPendingScanFollowups } from '../../services/scanFollowupService';
+import { verifyQualificationToken } from '../../services/fpsQualificationService';
+import {
+  buildAdvisorDossierModules,
+  computeContextualDiagnostics,
+  parseAnswerScoreOrNa,
+} from '../../services/fpsDiagnosticsService';
+import {
+  cancelFpsAppointmentComms,
+  createPreSessionBriefingDraft,
+  rescheduleFpsAppointmentComms,
+} from '../../services/fpsCommunicationService';
 import {
   scheduleAppointmentReminders,
   updateRescheduledAppointmentReminders,
@@ -469,6 +480,20 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
   try {
     const { founder, answers } = req.body;
 
+    // V1.1 Qualification Access Control (Test J):
+    // Enforced whenever FPS_ENFORCE_QUALIFICATION=true OR when a qualificationToken is supplied.
+    const rawQualToken =
+      (typeof req.body.qualificationToken === 'string' ? req.body.qualificationToken : '') ||
+      (typeof req.headers['x-qualification-token'] === 'string' ? req.headers['x-qualification-token'] : '');
+    let verifiedQual = rawQualToken ? verifyQualificationToken(rawQualToken) : null;
+    if ((process.env.FPS_ENFORCE_QUALIFICATION === 'true' || rawQualToken) && !verifiedQual) {
+      return res.status(403).json({
+        success: false,
+        error: 'QUALIFICATION_REQUIRED',
+        message: 'A valid Founder Pressure Scan qualification is required before submitting the assessment.',
+      });
+    }
+
     if (!founder || typeof founder !== 'object') {
       return res.status(400).json({ error: 'Founder information is required.' });
     }
@@ -667,15 +692,38 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
     const participantName = (founder.founder || founder.name || 'Anonymous Founder').trim();
     const companyName = (founder.company || 'Confidential').trim();
 
+    // V1.1 Contextual Dossier Modules (B & C) when qualification record exists
+    let qualificationRecord: any = null;
+    if (verifiedQual) {
+      qualificationRecord = await prisma.pressureScanQualification
+        .findUnique({ where: { id: verifiedQual.qid } })
+        .catch(() => null);
+    }
+    const v11Diagnostics = computeContextualDiagnostics(validatedScores);
+    const v11Dossier = buildAdvisorDossierModules(v11Diagnostics, {
+      qualificationStatus: verifiedQual ? verifiedQual.status : 'LEGACY',
+      employeeBand: qualificationRecord?.employeeBand,
+      usesExternalContractors: qualificationRecord?.usesExternalContractors,
+      revenueBandEur: qualificationRecord?.revenueBandEur,
+      leadershipCount: qualificationRecord?.leadershipCount,
+      delegationYesNo: qualificationRecord?.delegationYesNo,
+      primaryObjective: qualificationRecord?.primaryObjective,
+      companyName,
+    });
+
     const submission = await prisma.pressureScanSubmission.create({
       data: {
         referenceNumber,
-        methodologyVersion: '1.0',
+        methodologyVersion: verifiedQual ? '1.1' : '1.0',
         questionSetVersion: '1.0',
         fullName: participantName,
         email: cleanEmail,
         companyName,
         phone: founder.phone || null,
+        qualificationId: verifiedQual?.qid || null,
+        qualificationStatus: verifiedQual ? verifiedQual.status : 'LEGACY',
+        advisorIntelligence: v11Dossier.advisorIntelligence as any,
+        sessionPreparation: v11Dossier.sessionPreparation as any,
         submittedContext: {
           revenue: founder.revenue || null,
           companyStage: founder.companyStage || founder.stage || null,
@@ -1289,7 +1337,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
     const scan = reference
       ? await prisma.pressureScanSubmission.findFirst({
           where: { referenceNumber: reference },
-          select: { id: true, referenceNumber: true, fullName: true, companyName: true, phone: true },
+          select: { id: true, referenceNumber: true, fullName: true, companyName: true, phone: true, primarySignalAreas: true },
         })
       : null;
 
@@ -1329,6 +1377,27 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
 
     // Cancel pending follow-ups (Day 2 & Day 5) because participant booked a call
     await cancelPendingScanFollowups(email, reference);
+
+    // V1.1 Email 03 — Generate personalised Pre-Session Briefing draft (PENDING_APPROVAL, 2h before session)
+    if (scan) {
+      const firstName = (finalName || 'Founder').trim().split(/\s+/)[0];
+      const primaryFindings =
+        Array.isArray(scan.primarySignalAreas) && scan.primarySignalAreas.length > 0
+          ? scan.primarySignalAreas.map((area: string) => `Elevated structural pressure signal in ${area}.`)
+          : ['Initial organisational pressure signals identified across your scan responses.'];
+      await createPreSessionBriefingDraft({
+        contactId,
+        contactEmail: email,
+        firstName,
+        companyName: finalCompany || scan.companyName || 'Your Organisation',
+        referenceNumber: scan.referenceNumber,
+        appointmentId,
+        appointmentAt: appointmentDate,
+        primaryFindings,
+        strategicQuestion: `What structural shift in ${scan.primarySignalAreas?.[0] || 'leadership and delegation'} would create the highest leverage over the next 90 days?`,
+        reflectionQuestion: 'Which single recurring decision or operational bottleneck are you ready to delegate permanently?',
+      }).catch((e: unknown) => console.warn('[Booking Scheduled] Non-fatal Email 03 draft warning:', e));
+    }
 
     // Record Immediate Booking Confirmation Email in scheduled_emails
     const bookingConfSubject = `[Confirmed] 1-on-1 Strategic Review with Lionel Eersteling (Ref: ${reference || 'FPS-2026-N/A'})`;
@@ -1501,6 +1570,12 @@ apiRoutes.post('/booking/reschedule', bookingRateLimiter, async (req, res) => {
       email: booking.email,
       newAppointmentDate,
     });
+    // V1.1 Test E: Reschedule Email 03 & flag content validity check
+    await rescheduleFpsAppointmentComms({
+      appointmentId: booking.appointmentId,
+      referenceNumber: booking.referenceNumber,
+      newAppointmentAt: newAppointmentDate,
+    }).catch((e: unknown) => console.warn('[Booking Reschedule] Email 03 reschedule warning:', e));
 
     // Send rescheduled booking confirmation (details from our records, not the request)
     sendCalendarBookingEmails({
@@ -1585,6 +1660,11 @@ apiRoutes.post('/booking/cancel', bookingRateLimiter, async (req, res) => {
       referenceNumber: booking.referenceNumber,
       reason: reason || 'Appointment cancelled by user request.',
     });
+    // V1.1 Test H: Cancel all pending appointment-related personalised communications
+    await cancelFpsAppointmentComms({
+      appointmentId: booking.appointmentId,
+      referenceNumber: booking.referenceNumber,
+    }).catch((e: unknown) => console.warn('[Booking Cancel] Email 02/03 cancel warning:', e));
 
     // CRM in-app notification feed (one per cancelled booking time)
     const bookingKey = booking.referenceNumber || booking.appointmentId || booking.email;
