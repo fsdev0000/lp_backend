@@ -290,15 +290,29 @@ export function buildAdvisorDossierModules(
     context.delegationYesNo || 'Yes'
   }, objective: ${context.primaryObjective || 'Growth'}).`;
 
-  const aiHypotheses: string[] = diagnostics.primarySignalAreas.map(
-    (area) =>
-      `AI Hypothesis (${area}): Elevated pressure in ${area} within a ${context.employeeBand}-employee organisation suggests decision rights or operating cadence have not scaled with revenue (${context.revenueBandEur}).`
-  );
+  const isLowOverall = diagnostics.overallRawMean < 2.5;
+  const isModerateOverall = diagnostics.overallRawMean >= 2.5 && diagnostics.overallRawMean < 3.5;
+
+  const aiHypotheses: string[] = diagnostics.primarySignalAreas.map((area) => {
+    const domain = diagnostics.domains.find((d) => d.name === area);
+    const domainMean = domain?.rawMean ?? diagnostics.overallRawMean;
+    if (domainMean < 2.5) {
+      return `AI Hypothesis (${area}): Reported pressure in ${area} is currently low (${domainMean}/5) within a ${context.employeeBand}-employee organisation. Confirm whether delegation and leadership structures are genuinely mature or whether responses reflect an optimistic self-assessment.`;
+    }
+    if (domainMean < 3.5) {
+      return `AI Hypothesis (${area}): Moderate pressure in ${area} (${domainMean}/5) within a ${context.employeeBand}-employee organisation suggests early structural friction as the company scales (${context.revenueBandEur}).`;
+    }
+    return `AI Hypothesis (${area}): Elevated pressure in ${area} (${domainMean}/5) within a ${context.employeeBand}-employee organisation suggests decision rights or operating cadence have not scaled with revenue (${context.revenueBandEur}).`;
+  });
 
   const crossDomainPatterns: string[] = [];
-  if (diagnostics.isJointPrimary) {
+  if (diagnostics.isJointPrimary && !isLowOverall) {
     crossDomainPatterns.push(
       `Coupled pressure between ${diagnostics.primarySignalAreas.join(' and ')} indicates structural bottlenecks reinforcing each other across leadership and execution.`
+    );
+  } else if (isLowOverall) {
+    crossDomainPatterns.push(
+      'Uniformly low pressure across domains suggests either strong operational stability or potential under-reporting of emerging growth constraints.'
     );
   }
   if (diagnostics.divergentDomains.length > 0) {
@@ -316,15 +330,21 @@ export function buildAdvisorDossierModules(
     aiHypotheses,
     crossDomainPatterns,
     alternativeExplanations: [
-      'Recent rapid growth, a key leadership vacancy, or a temporary major client transition may be elevating short-term pressure.',
+      isLowOverall
+        ? 'Current operations may be stable at present scale, with latent bottlenecks only surfacing during the next growth or expansion phase.'
+        : 'Recent rapid growth, a key leadership vacancy, or a temporary major client transition may be elevating short-term pressure.',
       context.usesExternalContractors
         ? 'Reliance on external contractors may be creating coordination overhead distinct from internal employee management.'
         : 'Internal role clarity and meeting cadence may not yet be formally documented.',
     ],
     businessImplications: [
-      `Sustained pressure in ${diagnostics.primarySignalAreas.join(' / ')} directly constrains the stated objective: "${
-        context.primaryObjective || 'scaling sustainably'
-      }".`,
+      isLowOverall
+        ? `Low current friction creates a favourable window to proactively strengthen ${diagnostics.primarySignalAreas.join(' / ')} ahead of "${
+            context.primaryObjective || 'future expansion'
+          }".`
+        : `${isModerateOverall ? 'Emerging' : 'Sustained'} pressure in ${diagnostics.primarySignalAreas.join(' / ')} directly impacts the stated objective: "${
+            context.primaryObjective || 'scaling sustainably'
+          }".`,
     ],
     missingInformation: [
       'Tenure and decision authority of the current leadership team',

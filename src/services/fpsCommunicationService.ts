@@ -48,9 +48,16 @@ export function isSafeToSendCommunication(record: {
   htmlBody: string;
   approvedAt?: Date | string | null;
   approvedContentHash?: string | null;
+  validityCheckNeeded?: boolean | null;
 }): { allowed: boolean; reason?: string } {
   if (!record.requiresApproval) {
     return { allowed: true };
+  }
+  if (record.validityCheckNeeded) {
+    return {
+      allowed: false,
+      reason: 'Appointment was rescheduled; advisor content validity check required before sending.',
+    };
   }
   if (record.status !== 'approved' && record.status !== 'scheduled') {
     return { allowed: false, reason: `Status is "${record.status}" (requires advisor approval).` };
@@ -253,9 +260,19 @@ export async function createPreSessionBriefingDraft(params: {
       }),
     },
     update: {
+      contactId: params.contactId,
+      subject,
+      htmlBody,
       sendAt,
       appointmentId: params.appointmentId || undefined,
       needsUrgentReview,
+      status: 'pending_approval',
+      approvedAt: null,
+      approvedBy: null,
+      approvedContentHash: null,
+      validityCheckNeeded: false,
+      errorMessage: null,
+      contentVersion: { increment: 1 },
     },
   });
 }

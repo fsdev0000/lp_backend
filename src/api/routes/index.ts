@@ -480,12 +480,12 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
     const { founder, answers } = req.body;
 
     // V1.1 Qualification Access Control (Test J):
-    // Enforced whenever FPS_ENFORCE_QUALIFICATION=true OR when a qualificationToken is supplied.
+    // Enforced by default (only disabled if explicitly set to FPS_ENFORCE_QUALIFICATION=false).
     const rawQualToken =
       (typeof req.body.qualificationToken === 'string' ? req.body.qualificationToken : '') ||
       (typeof req.headers['x-qualification-token'] === 'string' ? req.headers['x-qualification-token'] : '');
     let verifiedQual = rawQualToken ? verifyQualificationToken(rawQualToken) : null;
-    if ((process.env.FPS_ENFORCE_QUALIFICATION === 'true' || rawQualToken) && !verifiedQual) {
+    if ((process.env.FPS_ENFORCE_QUALIFICATION !== 'false' || rawQualToken) && !verifiedQual) {
       return res.status(403).json({
         success: false,
         error: 'QUALIFICATION_REQUIRED',
@@ -498,35 +498,39 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
     }
 
     // ─── Sub-Task 2: Strict Validation Engine ────────────────────────────────
-    // 2.1 Exactly 10 answers, integers between 1 and 5 (never drop or filter invalid answers)
+    // 2.1 Exactly 10 answers: integer 1..5 OR explicit "N/A" / "Not Applicable" (excluded from scoring)
     if (!answers || !Array.isArray(answers) || answers.length !== 10) {
       return res.status(400).json({ error: 'Answers array length MUST equal exactly 10 complete answers.' });
     }
 
-    const validatedScores: number[] = [];
+    const validatedScores: Array<number | null> = [];
     for (let i = 0; i < 10; i++) {
       const item = answers[i];
-      let val: any = null;
-      if (typeof item === 'number') {
-        val = item;
-      } else if (item && typeof item === 'object') {
-        val = item.score ?? item.value ?? item.rating ?? item.answer ?? item.val;
+      const rawVal =
+        item && typeof item === 'object'
+          ? (item.score ?? item.value ?? item.rating ?? item.answer ?? item.val)
+          : item;
+      const isExplicitNa =
+        rawVal === null ||
+        (typeof rawVal === 'string' && /^(n\/?a|not applicable|n\.v\.t\.?)$/i.test(rawVal.trim()));
+
+      if (isExplicitNa) {
+        validatedScores.push(null);
+        continue;
       }
 
-      if (
-        val === null ||
-        val === undefined ||
-        typeof val !== 'number' ||
-        isNaN(val) ||
-        !Number.isInteger(val) ||
-        val < 1 ||
-        val > 5
-      ) {
+      const parsedScore = parseAnswerScoreOrNa(item, i + 1);
+      if (parsedScore === null || !Number.isInteger(parsedScore) || parsedScore < 1 || parsedScore > 5) {
         return res.status(400).json({
-          error: `Question ${i + 1} score must be an integer between 1 and 5. Received: ${JSON.stringify(item)}`,
+          error: `Question ${i + 1} score must be an integer between 1 and 5, or "N/A".`,
         });
       }
-      validatedScores.push(val);
+      validatedScores.push(parsedScore);
+    }
+
+    const numericScores = validatedScores.filter((s): s is number => s !== null);
+    if (numericScores.length === 0) {
+      return res.status(400).json({ error: 'At least one question must be answered with a 1–5 rating.' });
     }
 
     // 2.2 Mandatory Consent & Disclosures (supporting both backend and frontend property conventions)
@@ -610,15 +614,19 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
       }
     }
 
-    // ─── Sub-Task 3: Deterministic Scoring & 5-Domain Engine ───────────────────
-    // Domain Means = (Q_a + Q_b) / 2
+    // ─── Sub-Task 3: Deterministic Scoring & 5-Domain Engine (N/A excluded) ──
     const domainScores: Array<{ domain: string; mean: number; normalised: number }> = [];
     let maxDomainMean = -1;
 
     OFFICIAL_DOMAINS.forEach((dGroup) => {
-      const s1 = validatedScores[dGroup.qNums[0] - 1];
-      const s2 = validatedScores[dGroup.qNums[1] - 1];
-      const mean = Number(((s1 + s2) / 2).toFixed(2));
+      const vals = [validatedScores[dGroup.qNums[0] - 1], validatedScores[dGroup.qNums[1] - 1]].filter(
+        (v): v is number => v !== null
+      );
+      if (vals.length === 0) {
+        domainScores.push({ domain: dGroup.domain, mean: 0, normalised: 0 });
+        return;
+      }
+      const mean = Number((vals.reduce((a, b) => a + b, 0) / vals.length).toFixed(2));
       const normalised = Number((((mean - 1) / 4) * 100).toFixed(2));
       domainScores.push({ domain: dGroup.domain, mean, normalised });
       if (mean > maxDomainMean) {
@@ -626,9 +634,9 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
       }
     });
 
-    // Overall Raw Mean = Sum(10) / 10
-    const rawSum = validatedScores.reduce((sum, s) => sum + s, 0);
-    const overallRawMean = Number((rawSum / 10).toFixed(2));
+    // Overall Raw Mean across answered questions only (N/A excluded)
+    const rawSum = numericScores.reduce((sum, s) => sum + s, 0);
+    const overallRawMean = Number((rawSum / numericScores.length).toFixed(2));
 
     // Normalised Score = ((Mean - 1) / 4) * 100
     const overallNormalised = Number((((overallRawMean - 1) / 4) * 100).toFixed(2));

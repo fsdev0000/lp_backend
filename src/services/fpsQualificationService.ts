@@ -378,12 +378,22 @@ export function evaluateFounderQualification(
  * Signed qualification access token (HMAC-SHA256) preventing direct-URL bypass (Test J).
  * Scoped to qualificationId + status + expiry (default 14 days).
  */
+const EPHEMERAL_TEST_SECRET =
+  process.env.NODE_ENV === 'test' ? crypto.randomBytes(32).toString('hex') : '';
+
 function getSigningSecret(): string {
-  return (
+  const secret =
     process.env.FPS_QUALIFICATION_SECRET ||
     process.env.JWT_SECRET ||
-    process.env.SESSION_SECRET ||
-    'lp-fps-v11-qualification-dev-secret'
+    process.env.SESSION_SECRET;
+  if (secret && secret.trim().length >= 16) {
+    return secret.trim();
+  }
+  if (process.env.NODE_ENV === 'test' && EPHEMERAL_TEST_SECRET) {
+    return EPHEMERAL_TEST_SECRET;
+  }
+  throw new Error(
+    'FPS_QUALIFICATION_SECRET (or JWT_SECRET / SESSION_SECRET, >= 16 chars) must be configured to sign/verify qualification tokens.'
   );
 }
 

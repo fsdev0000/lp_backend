@@ -2,6 +2,9 @@ import { Router, Request, Response } from 'express';
 import { z } from 'zod';
 import { prisma } from '../../utils/prisma';
 import { requireCmsAdmin } from '../../middleware/cmsAuth';
+import { createRateLimiter } from '../../middleware/rateLimiter';
+import { inboxService } from '../../modules/automation/notifications/inbox.service';
+import { sendEmail, upsertContact } from '../../services/ghl';
 import {
   evaluateFounderQualification,
   signQualificationToken,
@@ -20,6 +23,12 @@ import {
 } from '../../services/fpsCommunicationService';
 
 export const pressureScanV11Router = Router();
+
+const qualifyRateLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 25,
+  message: 'Too many eligibility checks from this network. Please wait a few minutes and try again.',
+});
 
 const QualifySchema = z.object({
   email: z.string().trim().email().max(254).optional(),
@@ -41,7 +50,7 @@ const QualifySchema = z.object({
  * POST /api/v1/pressure-scan/qualify
  * Evaluates Founder Pressure Scan V1.1 eligibility and issues a signed token ONLY for Status A & B.
  */
-pressureScanV11Router.post('/qualify', async (req: Request, res: Response) => {
+pressureScanV11Router.post('/qualify', qualifyRateLimiter, async (req: Request, res: Response) => {
   try {
     const parsed = QualifySchema.safeParse(req.body);
     if (!parsed.success) {
@@ -83,6 +92,22 @@ pressureScanV11Router.post('/qualify', async (req: Request, res: Response) => {
         ? signQualificationToken(record.id, evaluation.status)
         : null;
 
+    if (evaluation.status === 'MANUAL_REVIEW') {
+      inboxService
+        .notify({
+          category: 'LEAD',
+          type: 'FPS_MANUAL_REVIEW_REQUESTED',
+          title: 'Founder Pressure Scan — Manual Review Requested',
+          message: `${data.companyName || data.email || 'A founder'} (${evaluation.normalized.employeeBand} employees, ${evaluation.normalized.revenueBandEur}) requires manual advisor qualification.`,
+          link: '/leads',
+          workspace: 'leaders_performance',
+          entityId: record.id,
+          dedupeKey: `FPS_MANUAL_REVIEW:${record.id}`,
+          roles: ['Approver', 'Advisor'],
+        })
+        .catch(() => {});
+    }
+
     return res.status(200).json({
       success: true,
       qualificationId: record.id,
@@ -95,9 +120,11 @@ pressureScanV11Router.post('/qualify', async (req: Request, res: Response) => {
       qualificationToken,
     });
   } catch (err: any) {
+    console.error('[FPS V1.1 /qualify] Error:', err?.message || err);
     return res.status(400).json({
       success: false,
-      error: err?.message || 'Unable to evaluate qualification.',
+      error: 'QUALIFICATION_EVALUATION_FAILED',
+      message: 'Unable to verify eligibility right now. Please check your responses and try again.',
     });
   }
 });
@@ -195,10 +222,33 @@ advisorRouter.post('/qualifications/:id/override', async (req: Request, res: Res
         ? signQualificationToken(updated.id, 'MANUAL_APPROVED')
         : null;
 
+    // Email the personal ?qt= access link to the founder on manual approval
+    let accessLinkEmailSent = false;
+    if (parsed.data.decision === 'APPROVE' && qualificationToken && updated.email) {
+      const siteBase = (process.env.FRONTEND_URL || 'https://leadersperformance.ae').replace(/\/$/, '');
+      const accessUrl = `${siteBase}/diagnostics?qt=${encodeURIComponent(qualificationToken)}`;
+      try {
+        const contactId = await upsertContact({
+          email: updated.email,
+          firstName: updated.fullName || 'Founder',
+          tags: ['Founder Pressure Scan', 'Manual Approved'],
+        });
+        await sendEmail(
+          contactId,
+          'Your Founder Pressure Scan Access Link — Leaders Performance',
+          `<p>Hi ${(updated.fullName || 'Founder').split(/\s+/)[0]},</p><p>Thank you for your interest in the Founder Pressure Scan. Following our advisor review, your organisation has been approved to complete the assessment.</p><p><a href="${accessUrl}" style="display:inline-block;padding:12px 24px;background:#010D20;color:#ffffff;text-decoration:none;font-weight:600;">Begin Your Founder Pressure Scan</a></p><p>Or copy this link: ${accessUrl}</p><p>Lionel Eersteling<br/>Strategic Growth Partner · Leaders Performance</p>`
+        );
+        accessLinkEmailSent = true;
+      } catch (emailErr: any) {
+        console.warn('[FPS V1.1 Override] Could not email access link to founder:', emailErr?.message || emailErr);
+      }
+    }
+
     return res.status(200).json({
       success: true,
       data: updated,
       qualificationToken,
+      accessLinkEmailSent,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Override failed.' });
@@ -383,8 +433,27 @@ advisorRouter.post('/dossier/:reference/complete-review', async (req: Request, r
         ? req.body.recommendedNextStep.trim()
         : 'Schedule a follow-up strategy conversation to align on the next phase of execution.';
 
+    // Resolve real GHL contactId (never pass Prisma submission.id UUID to GHL)
+    let ghlContactId = '';
+    try {
+      const priorEmail = await prisma.scheduledEmail.findFirst({
+        where: { referenceNumber: submission.referenceNumber, contactId: { not: '' } },
+        select: { contactId: true },
+      });
+      ghlContactId =
+        priorEmail?.contactId ||
+        (await upsertContact({
+          email: submission.email,
+          firstName: submission.fullName || 'Founder',
+          phone: submission.phone || undefined,
+          tags: ['Founder Pressure Scan'],
+        }));
+    } catch (ghlErr: any) {
+      console.warn('[FPS V1.1 Email 04] GHL contact lookup warning:', ghlErr?.message || ghlErr);
+    }
+
     const email04Draft = await createPostSessionSummaryDraft({
-      contactId: submission.id,
+      contactId: ghlContactId,
       contactEmail: submission.email,
       firstName,
       referenceNumber: submission.referenceNumber,

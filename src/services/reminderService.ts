@@ -15,6 +15,7 @@ import {
 import { sendEmail, upsertContact, watchEmailSends } from './ghl';
 import { checkParticipantHasBooked } from './scanFollowupService';
 import { isSafeToSendCommunication } from './fpsCommunicationService';
+import { inboxService } from '../modules/automation/notifications/inbox.service';
 import { retryUnmaskedGhlSyncs } from './unmaskedPrivateService';
 import { isLiveProduction } from '../config/appEnv';
 
@@ -586,6 +587,19 @@ export async function processScheduledEmails(): Promise<{
       console.warn(
         `[Reminder Service] Held unapproved personalised email ${held.id} (${held.emailType}, ref=${held.referenceNumber}) past sendAt=${held.sendAt.toISOString()}; advisor approval required.`
       );
+      inboxService
+        .notify({
+          category: 'LEAD',
+          type: 'FPS_EMAIL_HELD_UNAPPROVED',
+          title: 'Personalised Email Held — Advisor Approval Required',
+          message: `${held.emailType} for ${held.contactEmail} (Ref: ${held.referenceNumber || 'N/A'}) reached its scheduled time and is held awaiting approval.`,
+          link: '/leads',
+          workspace: 'leaders_performance',
+          entityId: held.referenceNumber || held.id,
+          dedupeKey: `FPS_HELD:${held.id}:v${held.contentVersion}`,
+          roles: ['Approver', 'Advisor'],
+        })
+        .catch(() => {});
     }
 
     if (candidateEmails.length === 0) {
