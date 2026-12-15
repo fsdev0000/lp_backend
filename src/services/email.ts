@@ -1,6 +1,10 @@
 import fs from 'fs';
 import path from 'path';
 import { sendEmail, upsertContact } from './ghl';
+import {
+  buildFpsEmail01Completion,
+  buildFpsEmail02BookingConfirmation,
+} from './fpsCommunicationService';
 import { getSecret } from './secrets';
 import { prisma } from '../utils/prisma';
 import { generatePressureScanPdf } from './pressureScanPdfService';
@@ -531,9 +535,14 @@ export async function sendParticipantScanResultsEmail(data: ParticipantScanResul
     }
 
     if (contactId) {
-      // Results and PDF are reviewed in consultation; no PDF attached to founder email
-      await sendEmail(contactId, subject, html, undefined, undefined);
-      console.log(`[SUCCESS] Participant Assessment Received Email Sent (No PDF attached) to: ${data.email} (Ref: ${data.referenceNumber})`);
+      // V1.1 Email 01 — Official Assessment Completion template (Section 9)
+      const firstName = (data.participantName || 'Founder').trim().split(/\s+/)[0];
+      const email01 = buildFpsEmail01Completion({
+        firstName,
+        bookingLink: scheduleUrl,
+      });
+      await sendEmail(contactId, email01.subject, email01.htmlBody, undefined, undefined);
+      console.log(`[SUCCESS] V1.1 Email 01 (Assessment Completion) Sent to: ${data.email} (Ref: ${data.referenceNumber})`);
     }
   } catch (err: any) {
     console.error('[ERROR] Failed to send Participant Results email:', err.message || err);
@@ -711,9 +720,27 @@ export async function sendCalendarBookingEmails(data: CalendarBookingEmailData) 
     });
 
     if (founderContactId) {
-      // Results are reviewed live in consultation; no PDF attached to founder confirmation
-      await sendEmail(founderContactId, founderSubject, founderHtml, undefined, undefined);
-      console.log(`[SUCCESS] Calendar Booking Email Sent to Founder (No PDF attached): ${data.email} (Ref: ${data.referenceNumber})`);
+      // V1.1 Email 02 — Official Appointment Confirmation template (Section 9)
+      const firstName = (data.participantName || 'Founder').trim().split(/\s+/)[0];
+      const strWithTz =
+        data.dateTimeStr.includes('+') || data.dateTimeStr.endsWith('Z')
+          ? data.dateTimeStr
+          : `${data.dateTimeStr}+04:00`;
+      const parsedDate = new Date(strWithTz);
+      const apptDateOnly = !isNaN(parsedDate.getTime())
+        ? parsedDate.toLocaleDateString('en-GB', { dateStyle: 'full', timeZone: 'Asia/Dubai' })
+        : formattedDate;
+      const apptTimeOnly = !isNaN(parsedDate.getTime())
+        ? `${parsedDate.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Dubai' })} (Dubai GST)`
+        : 'Dubai GST';
+      const email02 = buildFpsEmail02BookingConfirmation({
+        firstName,
+        appointmentDate: apptDateOnly,
+        appointmentTimeAndTimezone: apptTimeOnly,
+        meetingDetails: zoomUrl,
+      });
+      await sendEmail(founderContactId, email02.subject, email02.htmlBody, undefined, undefined);
+      console.log(`[SUCCESS] V1.1 Email 02 (Appointment Confirmation) Sent to Founder: ${data.email} (Ref: ${data.referenceNumber})`);
     }
   } catch (err: any) {
     console.error('[ERROR] Failed to send Calendar booking email to founder:', err.message);

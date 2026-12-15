@@ -519,7 +519,14 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
         continue;
       }
 
-      const parsedScore = parseAnswerScoreOrNa(item, i + 1);
+      let parsedScore: number | null = null;
+      try {
+        parsedScore = parseAnswerScoreOrNa(item, i + 1);
+      } catch {
+        return res.status(400).json({
+          error: `Question ${i + 1} score must be an integer between 1 and 5, or "N/A".`,
+        });
+      }
       if (parsedScore === null || !Number.isInteger(parsedScore) || parsedScore < 1 || parsedScore > 5) {
         return res.status(400).json({
           error: `Question ${i + 1} score must be an integer between 1 and 5, or "N/A".`,
@@ -901,7 +908,7 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
 
       // 2. Participant-Facing Results Email to Founder, and 3. its row in the scheduled_emails ledger: 'sent', or
       //    queued for a retry when GHL didn't accept it.
-      const resultsSubject = `[Founder Pressure Scan] Next Steps: Schedule Your Executive Review (Ref: ${referenceNumber})`;
+      const resultsSubject = 'Your Founder Pressure Scan — Next Step';
       if (await sendScanResultsEmail(submission, contactId)) {
         await prisma.scheduledEmail.upsert({
           where: { idempotencyKey: `results:${referenceNumber}` },
@@ -1407,7 +1414,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
     }
 
     // Record Immediate Booking Confirmation Email in scheduled_emails
-    const bookingConfSubject = `[Confirmed] 1-on-1 Strategic Review with Lionel Eersteling (Ref: ${reference || 'FPS-2026-N/A'})`;
+    const bookingConfSubject = 'Your Strategic Review Is Confirmed';
     const bookingConfKey = `booking_confirmation:${reference || email}:${appointmentDate.getTime()}`;
     await prisma.scheduledEmail.upsert({
       where: { idempotencyKey: bookingConfKey },

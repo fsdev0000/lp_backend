@@ -222,11 +222,15 @@ advisorRouter.post('/qualifications/:id/override', async (req: Request, res: Res
         ? signQualificationToken(updated.id, 'MANUAL_APPROVED')
         : null;
 
+    const siteBase = (process.env.FRONTEND_URL || 'https://leadersperformance.ae').replace(/\/$/, '');
+    const accessUrl =
+      parsed.data.decision === 'APPROVE' && qualificationToken
+        ? `${siteBase}/diagnostics?qt=${encodeURIComponent(qualificationToken)}`
+        : null;
+
     // Email the personal ?qt= access link to the founder on manual approval
     let accessLinkEmailSent = false;
-    if (parsed.data.decision === 'APPROVE' && qualificationToken && updated.email) {
-      const siteBase = (process.env.FRONTEND_URL || 'https://leadersperformance.ae').replace(/\/$/, '');
-      const accessUrl = `${siteBase}/diagnostics?qt=${encodeURIComponent(qualificationToken)}`;
+    if (accessUrl && updated.email) {
       try {
         const contactId = await upsertContact({
           email: updated.email,
@@ -248,10 +252,59 @@ advisorRouter.post('/qualifications/:id/override', async (req: Request, res: Res
       success: true,
       data: updated,
       qualificationToken,
+      accessUrl,
       accessLinkEmailSent,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Override failed.' });
+  }
+});
+
+/**
+ * GET /api/v1/pressure-scan/crm/dossiers
+ * Lists recent Founder Pressure Scan submissions with pending-approval communication counts so advisors
+ * can open any dossier directly without manually typing a reference number.
+ */
+advisorRouter.get('/dossiers', async (_req: Request, res: Response) => {
+  try {
+    const submissions = await prisma.pressureScanSubmission.findMany({
+      orderBy: { createdAt: 'desc' },
+      take: 50,
+      select: {
+        id: true,
+        referenceNumber: true,
+        fullName: true,
+        companyName: true,
+        email: true,
+        qualificationStatus: true,
+        reviewStatus: true,
+        scheduledReviewAt: true,
+        createdAt: true,
+      },
+    });
+
+    const refs = submissions.map((s) => s.referenceNumber);
+    const pendingCounts = refs.length
+      ? await prisma.scheduledEmail.groupBy({
+          by: ['referenceNumber'],
+          where: {
+            referenceNumber: { in: refs },
+            status: 'pending_approval',
+          },
+          _count: { id: true },
+        })
+      : [];
+    const pendingMap = new Map(pendingCounts.map((p) => [p.referenceNumber, p._count.id]));
+
+    return res.status(200).json({
+      success: true,
+      data: submissions.map((s) => ({
+        ...s,
+        pendingApprovalCount: pendingMap.get(s.referenceNumber) || 0,
+      })),
+    });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load dossiers.' });
   }
 });
 
