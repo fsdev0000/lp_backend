@@ -19,9 +19,10 @@ export const VerifyOtpSchema = z.object({
 });
 
 export const CreateCheckoutSchema = z.object({
-  email: emailSchema,
+  email: emailSchema.optional(),
   fullName: z.string().trim().min(1).max(200).optional(),
   company: z.string().trim().max(200).optional(),
+  locale: z.enum(['en', 'nl']).optional().default('en'),
   privacyConsent: z.boolean().optional().default(true),
   how_did_you_hear: z.string().trim().max(200).optional(),
   how_did_you_hear_other: z.string().trim().max(300).optional(),

@@ -566,6 +566,22 @@ function createInMemoryHarness() {
         }
       }
     },
+    async createSession(input) {
+      const sess: CourseSessionEntity = {
+        id: randomUUID(),
+        email: normalizeEmail(input.email),
+        tokenHash: input.tokenHash,
+        expiresAt: input.expiresAt,
+        revokedAt: null,
+        revokedReason: null,
+        ipHash: input.ipHash,
+        userAgentHash: input.userAgentHash,
+        lastSeenAt: new Date(),
+        createdAt: new Date(),
+      };
+      sessions.set(sess.tokenHash, sess);
+      return sess;
+    },
   };
 
   const config: CoursesModuleConfig = {
@@ -670,17 +686,22 @@ function createInMemoryHarness() {
 
   const checkoutCalls: Array<Record<string, unknown>> = [];
   const ghlTagCalls: Array<Record<string, unknown>> = [];
+  const mockRetrievedSessions = new Map<string, any>();
 
   const paymentAdapter: IPaymentAdapter = {
     isLiveMode: () => false,
     isPurchaseLivemodeAllowed: () => true,
     async createCheckoutSession(input) {
       checkoutCalls.push(input as unknown as Record<string, unknown>);
+      const suffix = input.enrollmentId || `guest_${checkoutCalls.length}`;
       return {
-        providerSessionId: `cs_test_${input.enrollmentId}`,
-        checkoutUrl: `https://checkout.stripe.com/pay/cs_test_${input.enrollmentId}`,
+        providerSessionId: `cs_test_${suffix}`,
+        checkoutUrl: `https://checkout.stripe.com/pay/cs_test_${suffix}`,
         livemode: false,
       };
+    },
+    async retrieveCheckoutSession(sessionId) {
+      return mockRetrievedSessions.get(sessionId) ?? null;
     },
   };
 
@@ -882,6 +903,7 @@ function createInMemoryHarness() {
     sentOtpCodes,
     sentConfirmations,
     enrollments,
+    mockRetrievedSessions,
   };
 }
 
@@ -2242,7 +2264,7 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .expect(403);
   });
 
-  it('sends branded LP Stripe receipt email to customer and identical copy to info@leadersperformance.ae with strict webhook idempotency', async () => {
+  it('sends branded LP Stripe receipt email to customer and lean internal ops notice (without receipt_url) to info@leadersperformance.ae with strict webhook idempotency', async () => {
     const { app, mod, sentConfirmations } = createInMemoryHarness();
 
     const courseRes = await request(app)
@@ -2407,11 +2429,18 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       expect(sentCalls).toHaveLength(2);
       expect(sentCalls[0].contactId).toBe('cid_receipt-buyer@company.com');
       expect(sentCalls[0].subject).toContain('Reset by Discipline Masterclass');
+      expect(sentCalls[0].html).toContain(stripeReceiptUrl);
       expect(sentCalls[1].contactId).toBe('cid_info@leadersperformance.ae');
-      expect(sentCalls[1].subject).toContain('[Purchase Receipt Copy]');
-      // Identical receipt HTML body for both customer and info@leadersperformance.ae
-      expect(sentCalls[1].html).toBe(sentCalls[0].html);
-      expect(sentCalls[1].html).toContain(stripeReceiptUrl);
+      expect(sentCalls[1].subject).toContain('[Internal Purchase Notice]');
+      // Lionel's 15 Dec 2026 privacy adjustment: info@leadersperformance.ae gets ONLY an internal ops notice,
+      // NEVER the buyer's full Stripe receipt or receipt_url.
+      expect(sentCalls[1].html).toContain('INTERNAL OPERATIONS NOTICE');
+      expect(sentCalls[1].html).toContain('Reset by Discipline Masterclass');
+      expect(sentCalls[1].html).toContain('Alex Leader (receipt-buyer@company.com)');
+      expect(sentCalls[1].html).toContain('US $250.00');
+      expect(sentCalls[1].html).toContain('ch_test_receipt_1');
+      expect(sentCalls[1].html).not.toContain(stripeReceiptUrl);
+      expect(sentCalls[1].html).not.toContain('Download Receipt');
 
       // Failure on customer delivery must not block internal copy to info@leadersperformance.ae
       const isolatedCalls: string[] = [];
@@ -2459,5 +2488,185 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     const resLegacy = await request(app).get('/api/courses/welcome-video').expect(200);
     expect(resLegacy.body.videoUrl).toContain('LIONEL%20EERSTELING%20WEBSITE.mp4');
     expect(resLegacy.body.posterUrl).toBeNull();
+  });
+
+  it('supports guest-first direct Stripe Checkout, race-safe /checkout/confirm with 24h auto-session cookie, wrong-product rejection & webhook idempotency', async () => {
+    const { app, mod, checkoutCalls, enrollments, sentConfirmations, mockRetrievedSessions } =
+      createInMemoryHarness();
+
+    // Publish Reset by Discipline Masterclass at US$250
+    const created = await request(app)
+      .post('/api/v1/admin/courses')
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        slug: 'reset-by-discipline',
+        title: 'Reset by Discipline Masterclass',
+        description: 'Recorded executive masterclass by Lionel Eersteling',
+        priceMinor: 25000,
+        currency: 'usd',
+        accessType: 'PAID',
+      })
+      .expect(201);
+    const courseId = created.body.data.id;
+    const sec = await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/sections`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ sectionKey: 'orientation', title: 'Orientation', sortOrder: 1 })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/sections/${sec.body.data.id}/videos`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        videoKey: 'welcome',
+        title: 'Welcome',
+        providerVideoRef: 'courses/reset/welcome.mp4',
+        durationSeconds: 180,
+        sortOrder: 1,
+        isPreview: false,
+      })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/publish`)
+      .set('x-staff-token', 'lionel-admin')
+      .expect(200);
+
+    // 1. Guest-first checkout (NO email, NO pre-payment form, Dutch locale + UTM attribution)
+    const guestCheckout = await request(app)
+      .post('/api/v1/courses/reset-by-discipline/checkout')
+      .send({
+        locale: 'nl',
+        attribution: { utm_source: 'linkedin', utm_campaign: 'q4_launch' },
+      })
+      .expect(200);
+
+    expect(guestCheckout.body.checkoutUrl).toContain('https://checkout.stripe.com/pay/cs_test_guest_');
+    expect(enrollments.size).toBe(0); // Zero unpaid PENDING rows created on abandoned checkout!
+    expect(checkoutCalls[0].locale).toBe('nl');
+    expect(checkoutCalls[0].successUrl).toContain('/nl/courses/reset-by-discipline?session_id={CHECKOUT_SESSION_ID}&success=true');
+    expect(checkoutCalls[0].cancelUrl).toContain('/nl/courses/reset-by-discipline?cancelled=true');
+
+    // 2. Reject invalid session_id format
+    await request(app)
+      .get('/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=not_a_stripe_session')
+      .expect(400);
+
+    // 3. Reject wrong-product session_id (e.g. a book purchase)
+    mockRetrievedSessions.set('cs_test_book_order_1', {
+      providerSessionId: 'cs_test_book_order_1',
+      paymentStatus: 'paid',
+      paymentIntentId: 'pi_book_1',
+      amountTotal: 4900,
+      currency: 'usd',
+      livemode: false,
+      metadataCourseId: null,
+      metadataCourseSlug: 'the-founders-next-move-book',
+      metadataEnrollmentId: null,
+      metadataLocale: 'en',
+      attribution: null,
+      customerEmail: 'bookbuyer@example.com',
+      customerName: 'Book Buyer',
+      paidAt: new Date(),
+      transactionId: 'ch_book_1',
+      receiptNumber: null,
+      receiptUrl: 'https://pay.stripe.com/receipts/book_1',
+    });
+    await request(app)
+      .get('/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=cs_test_book_order_1')
+      .expect(400);
+
+    // 4. Paid guest session arrives at /checkout/confirm BEFORE Stripe webhook (race condition)
+    const freshSessionId = 'cs_test_reset_guest_paid_1';
+    const stripeReceiptUrl = 'https://pay.stripe.com/receipts/payment/CAcaFwoTEST_GUEST';
+    mockRetrievedSessions.set(freshSessionId, {
+      providerSessionId: freshSessionId,
+      paymentStatus: 'paid',
+      paymentIntentId: 'pi_reset_guest_1',
+      amountTotal: 25000,
+      currency: 'usd',
+      livemode: false,
+      metadataCourseId: courseId,
+      metadataCourseSlug: 'reset-by-discipline',
+      metadataEnrollmentId: null,
+      metadataLocale: 'en',
+      attribution: { utm_source: 'linkedin' },
+      customerEmail: 'Founder.Guest@Example.com',
+      customerName: 'Guest Founder',
+      paidAt: new Date(),
+      transactionId: 'ch_reset_guest_1',
+      receiptNumber: '5511-2233',
+      receiptUrl: stripeReceiptUrl,
+    });
+
+    const confirmRes = await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=${freshSessionId}`)
+      .expect(200);
+
+    expect(confirmRes.body.confirmed).toBe(true);
+    expect(confirmRes.body.headline).toBe('Payment confirmed — your Reset by Discipline course is ready.');
+    expect(confirmRes.body.productName).toBe('Reset by Discipline Masterclass');
+    expect(confirmRes.body.customerEmail).toBe('founder.guest@example.com');
+    expect(confirmRes.body.amountMinor).toBe(25000);
+    expect(confirmRes.body.currency).toBe('USD');
+    expect(confirmRes.body.receiptUrl).toBe(stripeReceiptUrl);
+    expect(confirmRes.body.courseUrl).toBe('/courses/reset-by-discipline/learn');
+    expect(confirmRes.body.sessionCreated).toBe(true);
+    expect(confirmRes.body.autoSession).toBeUndefined(); // Never leak raw token in JSON
+
+    const setCookieHeader = String(confirmRes.headers['set-cookie'] || '');
+    expect(setCookieHeader).toContain('lp_course_session=');
+    expect(setCookieHeader).toContain('HttpOnly');
+    expect(setCookieHeader).toContain('SameSite=Lax');
+
+    expect(enrollments.size).toBe(1);
+    expect(sentConfirmations).toHaveLength(1);
+
+    // 5. Refreshing /checkout/confirm AND receiving Stripe webhook afterwards must be strictly idempotent
+    await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=${freshSessionId}`)
+      .expect(200);
+    await mod.webhookUseCase.handleCheckoutCompleted({
+      providerSessionId: freshSessionId,
+      paymentIntentId: 'pi_reset_guest_1',
+      amountTotal: 25000,
+      currency: 'usd',
+      livemode: false,
+      metadataCourseId: courseId,
+      metadataCourseSlug: 'reset-by-discipline',
+      paymentStatus: 'paid',
+      customerEmail: 'Founder.Guest@Example.com',
+      customerName: 'Guest Founder',
+      paidAt: new Date(),
+      transactionId: 'ch_reset_guest_1',
+      receiptUrl: stripeReceiptUrl,
+    });
+    expect(sentConfirmations).toHaveLength(1); // Exactly-once email!
+
+    // 6. Stale (>24h) paid session returns receipt details WITHOUT issuing a new auto-session cookie
+    const staleSessionId = 'cs_test_reset_guest_stale_48h';
+    mockRetrievedSessions.set(staleSessionId, {
+      providerSessionId: staleSessionId,
+      paymentStatus: 'paid',
+      paymentIntentId: 'pi_reset_stale_1',
+      amountTotal: 25000,
+      currency: 'usd',
+      livemode: false,
+      metadataCourseId: courseId,
+      metadataCourseSlug: 'reset-by-discipline',
+      metadataEnrollmentId: null,
+      metadataLocale: 'en',
+      attribution: null,
+      customerEmail: 'stale.buyer@example.com',
+      customerName: 'Stale Buyer',
+      paidAt: new Date(Date.now() - 48 * 60 * 60 * 1000),
+      transactionId: 'ch_reset_stale_1',
+      receiptNumber: null,
+      receiptUrl: stripeReceiptUrl,
+    });
+    const staleRes = await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=${staleSessionId}`)
+      .expect(200);
+    expect(staleRes.body.confirmed).toBe(true);
+    expect(staleRes.body.sessionCreated).toBe(false);
+    expect(staleRes.headers['set-cookie']).toBeUndefined();
   });
 });

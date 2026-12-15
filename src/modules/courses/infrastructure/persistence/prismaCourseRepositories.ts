@@ -679,6 +679,26 @@ export class PrismaSessionRepository implements ISessionRepository {
       data: { revokedAt: now, revokedReason: reason },
     });
   }
+
+  async createSession(input: {
+    email: string;
+    tokenHash: string;
+    expiresAt: Date;
+    ipHash: string | null;
+    userAgentHash: string | null;
+  }): Promise<CourseSessionEntity> {
+    const now = new Date();
+    return this.prisma.courseSession.create({
+      data: {
+        email: normalizeEmail(input.email),
+        tokenHash: input.tokenHash,
+        expiresAt: input.expiresAt,
+        ipHash: input.ipHash,
+        userAgentHash: input.userAgentHash,
+        lastSeenAt: now,
+      },
+    });
+  }
 }
 
 function safeParseJsonRecord(raw: string | null | undefined): Record<string, unknown> {

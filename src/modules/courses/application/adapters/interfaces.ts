@@ -60,24 +60,47 @@ export interface IStorageAdapter {
   putAsset(storageKey: string, buffer: Buffer, contentType: string): Promise<void>;
 }
 
+export interface RetrievedCourseCheckoutSession {
+  providerSessionId: string;
+  paymentStatus: string;
+  paymentIntentId: string | null;
+  amountTotal: number | null;
+  currency: string | null;
+  livemode: boolean;
+  metadataCourseId?: string | null;
+  metadataCourseSlug?: string | null;
+  metadataEnrollmentId?: string | null;
+  metadataLocale?: 'en' | 'nl' | null;
+  attribution?: Record<string, string> | null;
+  customerEmail: string | null;
+  customerName: string | null;
+  paidAt: Date | null;
+  transactionId: string | null;
+  receiptNumber: string | null;
+  receiptUrl: string | null;
+}
+
 export interface IPaymentAdapter {
   isLiveMode?(): boolean;
   isPurchaseLivemodeAllowed(livemode: boolean, sessionId: string): boolean;
   createCheckoutSession(input: {
     courseId: string;
-    enrollmentId: string;
+    enrollmentId?: string | null;
     courseSlug: string;
     courseTitle: string;
     priceMinor: number;
     currency: string;
     stripePriceId?: string | null;
-    customerEmail: string;
+    customerEmail?: string | null;
+    locale?: 'en' | 'nl';
     privacyConsent?: boolean;
     howDidYouHear?: string | null;
     leadSource?: string | null;
+    attribution?: Record<string, unknown> | null;
     successUrl: string;
     cancelUrl: string;
   }): Promise<{ providerSessionId: string; checkoutUrl: string; livemode: boolean }>;
+  retrieveCheckoutSession?(sessionId: string): Promise<RetrievedCourseCheckoutSession | null>;
 }
 
 export interface IStaffAuthAdapter {

@@ -24,6 +24,7 @@ import {
 import { LogoutUseCase, RequestOtpUseCase, VerifyOtpUseCase } from './application/use-cases/authUseCases';
 import { GetPublicCourseBySlugUseCase, ListPublicCoursesUseCase } from './application/use-cases/catalogUseCases';
 import {
+  ConfirmCourseCheckoutUseCase,
   CreateCourseCheckoutUseCase,
   HandleCoursePaymentWebhookUseCase,
   ManualGrantEnrollmentUseCase,
@@ -141,6 +142,25 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
     config
   );
 
+  const webhookUseCase = new HandleCoursePaymentWebhookUseCase(
+    courseRepo,
+    enrollmentRepo,
+    paymentRepo,
+    paymentAdapter,
+    emailAdapter,
+    ghlAdapter,
+    config,
+    mediaCache
+  );
+
+  const confirmCheckoutUseCase = new ConfirmCourseCheckoutUseCase(
+    courseRepo,
+    paymentAdapter,
+    webhookUseCase,
+    sessionRepo,
+    config
+  );
+
   const catalogController = new CourseCatalogController(
     new ListPublicCoursesUseCase(courseRepo, storageAdapter, config),
     new GetPublicCourseBySlugUseCase(courseRepo, storageAdapter, config),
@@ -154,7 +174,9 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
       ghlAdapter,
       config
     ),
-    new StreamCourseImageUseCase(courseRepo, storageAdapter)
+    confirmCheckoutUseCase,
+    new StreamCourseImageUseCase(courseRepo, storageAdapter),
+    config
   );
 
   const learningController = new CourseLearningController(
@@ -208,17 +230,6 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
     new CreateResourceUseCase(courseRepo),
     new ManualGrantEnrollmentUseCase(courseRepo, enrollmentRepo, progressRepo, emailAdapter, config),
     new RevokeEnrollmentUseCase(courseRepo, enrollmentRepo, mediaCache)
-  );
-
-  const webhookUseCase = new HandleCoursePaymentWebhookUseCase(
-    courseRepo,
-    enrollmentRepo,
-    paymentRepo,
-    paymentAdapter,
-    emailAdapter,
-    ghlAdapter,
-    config,
-    mediaCache
   );
 
   const { coursesRouter, coursesAdminRouter } = createCoursesRouters({

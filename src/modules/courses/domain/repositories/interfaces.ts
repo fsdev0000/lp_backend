@@ -237,6 +237,13 @@ export interface ISessionRepository {
   findByTokenHash(tokenHash: string): Promise<CourseSessionEntity | null>;
   touchLastSeen(sessionId: string, now: Date): Promise<void>;
   revokeSession(sessionId: string, reason: string, now: Date): Promise<void>;
+  createSession?(input: {
+    email: string;
+    tokenHash: string;
+    expiresAt: Date;
+    ipHash: string | null;
+    userAgentHash: string | null;
+  }): Promise<CourseSessionEntity>;
 }
 
 export interface ResetWorkbookState {

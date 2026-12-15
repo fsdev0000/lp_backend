@@ -342,33 +342,95 @@ export class SmtpEmailAdapter implements IEmailDeliveryAdapter {
       );
     }
 
-    // 2. Identical internal copy to info@leadersperformance.ae
+    // 2. Internal Operations Notification ONLY to info@leadersperformance.ae
+    // (Never forward buyer's full Stripe receipt, receipt_url, or unnecessary payment/personal details)
     if (input.sendInternalCopy && input.to.trim().toLowerCase() !== INTERNAL_RECEIPT_EMAIL) {
       try {
         const staffContactId = await this.ghlDeps.upsertContact({
           email: INTERNAL_RECEIPT_EMAIL,
           firstName: 'Leaders',
           lastName: 'Performance',
-          tags: ['lp-staff', 'internal-notification', 'course-purchase-receipt'],
+          tags: ['lp-staff', 'internal-notification', 'course-purchase-ops'],
         });
         if (!staffContactId) {
-          console.error(`[Courses][Email] Could not resolve CRM contact for internal receipt copy (${INTERNAL_RECEIPT_EMAIL})`);
+          console.error(`[Courses][Email] Could not resolve CRM contact for internal ops notice (${INTERNAL_RECEIPT_EMAIL})`);
         } else {
           const customerLabel = (input.fullName || '').trim() || input.to;
           const internalSubject = amountFormatted
-            ? `[Purchase Receipt Copy] ${productName} — ${customerLabel} — ${amountFormatted}`
-            : `[Purchase Receipt Copy] ${productName} — ${customerLabel}`;
-          await this.ghlDeps.sendEmail(staffContactId, internalSubject, html);
-          console.log(`[Courses][Email] Internal purchase receipt copy delivered to ${INTERNAL_RECEIPT_EMAIL}`);
+            ? `[Internal Purchase Notice] ${productName} — ${customerLabel} — ${amountFormatted}`
+            : `[Internal Purchase Notice] ${productName} — ${customerLabel}`;
+          const internalHtml = buildInternalCoursePurchaseNotificationHtml(input);
+          await this.ghlDeps.sendEmail(staffContactId, internalSubject, internalHtml);
+          console.log(`[Courses][Email] Internal operations notification delivered to ${INTERNAL_RECEIPT_EMAIL}`);
         }
       } catch (err: any) {
         console.error(
-          `[Courses][Email] Failed to send internal receipt copy to ${INTERNAL_RECEIPT_EMAIL}:`,
+          `[Courses][Email] Failed to send internal ops notice to ${INTERNAL_RECEIPT_EMAIL}:`,
           err instanceof Error ? err.message : String(err)
         );
       }
     }
   }
+}
+
+/**
+ * Lean Internal Operations Notification for info@leadersperformance.ae (Lionel's 15 Dec 2026 adjustment).
+ * Contains ONLY operational fields needed for support/accounting — never forwards the buyer's
+ * full Stripe receipt, receipt_url, or unnecessary personal/payment details.
+ */
+export function buildInternalCoursePurchaseNotificationHtml(input: {
+  to: string;
+  fullName?: string | null;
+  courseTitle: string;
+  courseSlug?: string;
+  amountMinor?: number | null;
+  currency?: string | null;
+  paidAt?: Date | null;
+  transactionId?: string | null;
+}): string {
+  const productName = resolveCourseProductDisplayName(input.courseTitle, input.courseSlug);
+  const amountFormatted = formatCoursePaymentAmount(input.amountMinor, input.currency) || 'Confirmed';
+  const purchaseDate = (input.paidAt || new Date()).toLocaleString('en-GB', {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+    timeZone: 'Asia/Dubai',
+  }) + ' (Dubai GST)';
+  const safeName = (input.fullName || '').trim() || 'Not provided';
+  const safeRef = (input.transactionId || '').trim() || 'Recorded in Stripe';
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<body style="margin:0;padding:24px;background:#f8f4ed;font-family:Inter,Segoe UI,Arial,sans-serif;color:#010d20;">
+  <table role="presentation" width="100%" cellspacing="0" cellpadding="0" style="max-width:560px;margin:0 auto;background:#ffffff;border:1px solid rgba(1,13,32,0.12);">
+    <tr>
+      <td style="background:#010d20;padding:18px 24px;border-bottom:2px solid #cfa25a;">
+        <p style="margin:0;font-size:11px;font-weight:700;letter-spacing:1.4px;text-transform:uppercase;color:#cfa25a;">
+          LEADERS PERFORMANCE · INTERNAL OPERATIONS NOTICE
+        </p>
+      </td>
+    </tr>
+    <tr>
+      <td style="padding:24px;">
+        <h2 style="margin:0 0 12px;font-family:Georgia,serif;font-size:20px;color:#010d20;">
+          Course Purchase Confirmed
+        </h2>
+        <p style="margin:0 0 16px;font-size:13px;line-height:1.5;color:#334155;">
+          A new course enrollment has been automatically activated via Stripe webhook.
+        </p>
+        <table role="presentation" width="100%" cellspacing="0" cellpadding="6" style="font-size:13px;border-collapse:collapse;border-top:1px solid #e2e8f0;">
+          <tr><td style="color:#64748b;width:40%;">Product</td><td style="font-weight:600;">${productName}</td></tr>
+          <tr><td style="color:#64748b;">Participant</td><td>${safeName} (${input.to})</td></tr>
+          <tr><td style="color:#64748b;">Amount</td><td style="font-weight:600;">${amountFormatted}</td></tr>
+          <tr><td style="color:#64748b;">Payment Status</td><td style="color:#166534;font-weight:600;">Paid</td></tr>
+          <tr><td style="color:#64748b;">Transaction Ref</td><td style="font-family:monospace;font-size:12px;">${safeRef}</td></tr>
+          <tr><td style="color:#64748b;">Purchase Date</td><td>${purchaseDate}</td></tr>
+          <tr><td style="color:#64748b;">Course Access</td><td>Active (Granted automatically)</td></tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
 }
 
 function inferMediaContentType(objectKey: string, upstreamType: string | null): string {
@@ -584,16 +646,18 @@ export class StripePaymentAdapter implements IPaymentAdapter {
 
   async createCheckoutSession(input: {
     courseId: string;
-    enrollmentId: string;
+    enrollmentId?: string | null;
     courseSlug: string;
     courseTitle: string;
     priceMinor: number;
     currency: string;
     stripePriceId?: string | null;
-    customerEmail: string;
+    customerEmail?: string | null;
+    locale?: 'en' | 'nl';
     privacyConsent?: boolean;
     howDidYouHear?: string | null;
     leadSource?: string | null;
+    attribution?: Record<string, unknown> | null;
     successUrl: string;
     cancelUrl: string;
   }): Promise<{ providerSessionId: string; checkoutUrl: string; livemode: boolean }> {
@@ -604,6 +668,7 @@ export class StripePaymentAdapter implements IPaymentAdapter {
         ? (isLive ? process.env.STRIPE_RESET_PRICE_ID_LIVE : process.env.STRIPE_RESET_PRICE_ID_TEST)
         : null;
     const effectivePriceId = input.stripePriceId || fallbackPriceId || null;
+    const displayProductName = resolveCourseProductDisplayName(input.courseTitle, input.courseSlug);
 
     const lineItem = effectivePriceId
       ? { price: effectivePriceId, quantity: 1 }
@@ -611,14 +676,26 @@ export class StripePaymentAdapter implements IPaymentAdapter {
           price_data: {
             currency: input.currency,
             unit_amount: input.priceMinor,
-            product_data: { name: input.courseTitle },
+            product_data: { name: displayProductName },
           },
           quantity: 1,
         };
 
+    // Safely pack attribution strings into Stripe metadata (max 500 chars per value)
+    const attributionMeta: Record<string, string> = {};
+    if (input.attribution && typeof input.attribution === 'object') {
+      for (const key of ['utm_source', 'utm_medium', 'utm_campaign', 'utm_term', 'utm_content', 'referrer']) {
+        const val = input.attribution[key];
+        if (typeof val === 'string' && val.trim()) {
+          attributionMeta[key] = val.trim().slice(0, 450);
+        }
+      }
+    }
+
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
-      customer_email: input.customerEmail,
+      ...(input.customerEmail ? { customer_email: input.customerEmail } : { customer_creation: 'always' }),
+      locale: input.locale === 'nl' ? 'nl' : 'en',
       line_items: [lineItem],
       success_url: input.successUrl,
       cancel_url: input.cancelUrl,
@@ -627,10 +704,12 @@ export class StripePaymentAdapter implements IPaymentAdapter {
         module: 'courses',
         courseId: input.courseId,
         courseSlug: input.courseSlug,
-        enrollmentId: input.enrollmentId,
+        locale: input.locale === 'nl' ? 'nl' : 'en',
+        ...(input.enrollmentId ? { enrollmentId: input.enrollmentId } : {}),
         ...(input.leadSource ? { source: input.leadSource } : {}),
         ...(input.howDidYouHear ? { howDidYouHear: input.howDidYouHear } : {}),
         ...(input.privacyConsent !== undefined ? { privacyConsent: String(input.privacyConsent) } : {}),
+        ...attributionMeta,
       },
     });
 
@@ -642,6 +721,68 @@ export class StripePaymentAdapter implements IPaymentAdapter {
       providerSessionId: session.id,
       checkoutUrl: session.url,
       livemode: Boolean(session.livemode ?? isLiveStripeEnvironment()),
+    };
+  }
+
+  async retrieveCheckoutSession(sessionId: string) {
+    const stripe = createEnvStripeClient();
+    const session = await stripe.checkout.sessions.retrieve(sessionId, {
+      expand: ['payment_intent.latest_charge', 'line_items'],
+    });
+
+    let paymentIntentId: string | null = null;
+    let chargeId: string | null = null;
+    let receiptUrl: string | null = null;
+    let receiptNumber: string | null = null;
+    let paidAt: Date | null = session.created ? new Date(session.created * 1000) : null;
+
+    if (session.payment_intent) {
+      if (typeof session.payment_intent === 'string') {
+        paymentIntentId = session.payment_intent;
+      } else {
+        paymentIntentId = session.payment_intent.id;
+        const charge =
+          session.payment_intent.latest_charge && typeof session.payment_intent.latest_charge !== 'string'
+            ? session.payment_intent.latest_charge
+            : null;
+        if (charge) {
+          chargeId = charge.id || null;
+          receiptUrl = charge.receipt_url || null;
+          receiptNumber = charge.receipt_number || null;
+          if (charge.created) {
+            paidAt = new Date(charge.created * 1000);
+          }
+        }
+      }
+    }
+
+    const utmAttribution: Record<string, string> = {};
+    if (session.metadata) {
+      for (const [k, v] of Object.entries(session.metadata)) {
+        if (k.startsWith('utm_') && v) {
+          utmAttribution[k] = v;
+        }
+      }
+    }
+
+    return {
+      providerSessionId: session.id,
+      paymentStatus: session.payment_status || 'unpaid',
+      paymentIntentId,
+      amountTotal: session.amount_total ?? null,
+      currency: session.currency ?? null,
+      livemode: Boolean(session.livemode),
+      metadataCourseId: session.metadata?.courseId || null,
+      metadataCourseSlug: session.metadata?.courseSlug || null,
+      metadataEnrollmentId: session.metadata?.enrollmentId || null,
+      metadataLocale: (session.metadata?.locale === 'nl' ? 'nl' : 'en') as 'en' | 'nl',
+      attribution: Object.keys(utmAttribution).length > 0 ? utmAttribution : null,
+      customerEmail: session.customer_details?.email || session.customer_email || null,
+      customerName: session.customer_details?.name || null,
+      paidAt,
+      transactionId: chargeId || paymentIntentId || session.id,
+      receiptNumber,
+      receiptUrl,
     };
   }
 }

@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
 import { generateCoursesWelcomeVideoSignedUrl } from '../../../../services/supabaseStorageService';
 import { CoursesModuleConfig } from '../../config/courses.config';
 import { IStaffAuthAdapter } from '../../application/adapters/interfaces';
@@ -98,7 +99,20 @@ export function createCoursesRouters(deps: {
   coursesRouter.get('/:slug/resources/:resourceId/download', requireCourseSession, deps.learningController.streamResource);
   coursesRouter.get('/:slug', deps.catalogController.getBySlug);
   coursesRouter.get('/:slug/videos', requireCourseSession, deps.learningController.getCourseVideos);
+  const checkoutConfirmIpLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 60,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: {
+      success: false,
+      error: 'RATE_LIMITED',
+      message: 'Too many confirmation requests. Please try again shortly.',
+    },
+  });
+
   coursesRouter.post('/:id/checkout', deps.catalogController.checkout);
+  coursesRouter.get('/:id/checkout/confirm', checkoutConfirmIpLimiter, deps.catalogController.confirmCheckout);
   coursesRouter.get('/:id/content', requireCourseSession, deps.learningController.getContent);
   coursesRouter.get('/:id/progress', requireCourseSession, deps.learningController.getProgress);
   coursesRouter.get('/:id/videos/:videoId/playback', optionalCourseSession, deps.learningController.getVideoPlayback);

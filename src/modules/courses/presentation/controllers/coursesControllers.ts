@@ -24,10 +24,15 @@ import {
 import { LogoutUseCase, RequestOtpUseCase, VerifyOtpUseCase } from '../../application/use-cases/authUseCases';
 import { GetPublicCourseBySlugUseCase, ListPublicCoursesUseCase } from '../../application/use-cases/catalogUseCases';
 import {
+  ConfirmCourseCheckoutUseCase,
   CreateCourseCheckoutUseCase,
   ManualGrantEnrollmentUseCase,
   RevokeEnrollmentUseCase,
 } from '../../application/use-cases/enrollmentUseCases';
+import {
+  isCheckoutSessionId,
+  takeCheckoutSessionLookup,
+} from '../../../../services/stripeWebhookEnv';
 import {
   CompleteVideoUseCase,
   GetCourseContentUseCase,
@@ -296,7 +301,9 @@ export class CourseCatalogController {
     private readonly listPublicUC: ListPublicCoursesUseCase,
     private readonly getBySlugUC: GetPublicCourseBySlugUseCase,
     private readonly checkoutUC: CreateCourseCheckoutUseCase,
-    private readonly streamCourseImageUC: StreamCourseImageUseCase
+    private readonly confirmCheckoutUC: ConfirmCourseCheckoutUseCase,
+    private readonly streamCourseImageUC: StreamCourseImageUseCase,
+    private readonly config: CoursesModuleConfig
   ) {}
 
   list = async (req: Request, res: Response) => {
@@ -362,8 +369,49 @@ export class CourseCatalogController {
         attribution: body.attribution,
         source: body.source,
         returnUrl: body.returnUrl,
+        locale: body.locale,
       });
       res.status(200).json({ success: true, ...result });
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
+
+  confirmCheckout = async (req: Request, res: Response) => {
+    try {
+      const rawSessionId =
+        typeof req.query.session_id === 'string' ? req.query.session_id.trim() : '';
+      if (!isCheckoutSessionId(rawSessionId)) {
+        res.status(400).json({
+          success: false,
+          error: 'INVALID_SESSION_ID',
+          message: 'A valid Stripe checkout session_id is required.',
+        });
+        return;
+      }
+
+      if (!takeCheckoutSessionLookup(rawSessionId)) {
+        res.status(429).json({
+          success: false,
+          error: 'RATE_LIMITED',
+          message: 'Too many confirmation attempts for this session. Please try again shortly.',
+        });
+        return;
+      }
+
+      const result = await this.confirmCheckoutUC.execute({
+        courseId: paramStr(req, 'id'),
+        sessionId: rawSessionId,
+        ipAddress: req.ip,
+        userAgent: req.get('user-agent'),
+      });
+
+      if (result.autoSession) {
+        setSessionCookie(res, this.config, result.autoSession.rawToken, result.autoSession.expiresAt);
+      }
+
+      const { autoSession: _omitted, ...publicPayload } = result;
+      res.status(200).json({ success: true, ...publicPayload });
     } catch (err) {
       handleCourseError(res, err);
     }

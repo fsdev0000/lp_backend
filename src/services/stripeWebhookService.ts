@@ -408,6 +408,15 @@ async function handleCheckoutSessionSuccess(
         );
       }
 
+      const utmAttribution: Record<string, string> = {};
+      if (session.metadata) {
+        for (const [k, v] of Object.entries(session.metadata)) {
+          if (k.startsWith('utm_') && v) {
+            utmAttribution[k] = v;
+          }
+        }
+      }
+
       const courseRes = await coursePaymentWebhookUseCase.handleCheckoutCompleted({
         providerSessionId: sessionId,
         paymentIntentId,
@@ -416,8 +425,11 @@ async function handleCheckoutSessionSuccess(
         livemode: Boolean(session.livemode),
         metadataEnrollmentId: session.metadata?.enrollmentId,
         metadataCourseId: session.metadata?.courseId,
+        metadataCourseSlug: session.metadata?.courseSlug,
+        paymentStatus: session.payment_status ?? null,
         customerEmail: session.customer_details?.email || session.customer_email || null,
         customerName: session.customer_details?.name || null,
+        attribution: Object.keys(utmAttribution).length > 0 ? utmAttribution : null,
         paidAt: paidAt || (session.created ? new Date(session.created * 1000) : new Date()),
         transactionId: chargeId || paymentIntentId || sessionId,
         receiptNumber,
