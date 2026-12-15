@@ -1,6 +1,10 @@
 import { z } from 'zod';
 
 const emailSchema = z.string().trim().toLowerCase().max(254).email('Please enter a valid email address.');
+const optionalEmailSchema = z.preprocess(
+  (v) => (v === null || (typeof v === 'string' && v.trim() === '') ? undefined : v),
+  emailSchema.optional()
+);
 const slugSchema = z
   .string()
   .trim()
@@ -19,7 +23,7 @@ export const VerifyOtpSchema = z.object({
 });
 
 export const CreateCheckoutSchema = z.object({
-  email: emailSchema.optional(),
+  email: optionalEmailSchema,
   fullName: z.string().trim().min(1).max(200).optional(),
   company: z.string().trim().max(200).optional(),
   locale: z.enum(['en', 'nl']).optional().default('en'),
