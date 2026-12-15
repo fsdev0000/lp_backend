@@ -64,6 +64,14 @@ pressureScanV11Router.post('/qualify', qualifyRateLimiter, async (req: Request, 
     const data = parsed.data;
     const evaluation = evaluateFounderQualification(data);
 
+    if (evaluation.status === 'MANUAL_REVIEW' && !data.email) {
+      return res.status(400).json({
+        success: false,
+        error: 'EMAIL_REQUIRED_FOR_MANUAL_REVIEW',
+        message: 'Email is required for advisor review.',
+      });
+    }
+
     const record = await prisma.pressureScanQualification.create({
       data: {
         email: data.email ? data.email.toLowerCase() : null,
