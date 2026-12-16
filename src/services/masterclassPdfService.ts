@@ -890,6 +890,7 @@ export interface Reset30DayPlanPdfData {
 export function generateReset30DayPlanPdf(data: Reset30DayPlanPdfData): Buffer {
   const isNl = data.locale === 'nl';
   const doc = new SimplePdfDocument();
+  doc.footerLabel = 'Reset by Discipline';
   const width = doc.getUsableWidth();
 
   const NAVY: [number, number, number] = [0.008, 0.075, 0.161];

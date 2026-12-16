@@ -652,6 +652,40 @@ export async function processScheduledEmails(): Promise<{
         }
       }
 
+      // 3b. Authoritative verification for Reset by Discipline Day 30 Reminder:
+      // If participant already submitted their Day 30 review, cancel instead of sending.
+      if (emailRecord.emailType === 'reset_day30_reminder') {
+        const workbookRow = await prisma.masterclassWorkbookSubmission.findFirst({
+          where: {
+            courseKey: 'reset-by-discipline',
+            email: { equals: emailRecord.contactEmail.trim().toLowerCase(), mode: 'insensitive' },
+          },
+          orderBy: { updatedAt: 'desc' },
+          select: { formData: true },
+        });
+        let reviewSubmitted = false;
+        if (workbookRow?.formData) {
+          try {
+            const parsed = JSON.parse(workbookRow.formData);
+            reviewSubmitted = parsed?._review?.status === 'submitted';
+          } catch {
+            reviewSubmitted = false;
+          }
+        }
+        if (reviewSubmitted) {
+          console.log(`[Reminder Service] Participant ${emailRecord.contactEmail} already submitted Day 30 review. Cancelling reset_day30_reminder.`);
+          await prisma.scheduledEmail.update({
+            where: { id: emailRecord.id },
+            data: {
+              status: 'cancelled',
+              errorMessage: 'Cancelled: Day 30 review already submitted by participant.',
+            },
+          });
+          cancelled++;
+          continue;
+        }
+      }
+
       // 4. Resolve Contact ID & Details
       let contactId = emailRecord.contactId;
       let submission: any = null;

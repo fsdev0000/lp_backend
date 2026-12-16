@@ -236,16 +236,48 @@ export function buildRuleBased30DayPlan(
 
   const fourWeekRhythm = isNl
     ? [
-        { week: 'Week 1', title: 'Start & Ritme', focus: 'Voer je dagelijkse routine elke dag uit zonder uitzonderingen te zoeken.' },
-        { week: 'Week 2', title: 'Stabiliseren', focus: 'Gebruik op drukke dagen bewust je minimale haalbare versie om de reeks vast te houden.' },
-        { week: 'Week 3', title: 'Herstellen & Bijsturen', focus: 'Pas je als-dan plan direct toe zodra een obstakel of afleiding zich voordoet.' },
-        { week: 'Week 4', title: 'Borgen & Evalueren', focus: 'Veranker de nieuwe standaard in je weekritme en bereid je Dag 30 evaluatie voor.' },
+        {
+          week: 'Week 1',
+          title: 'Begin',
+          focus: 'oefen de actie met de routine die je in de masterclass koos en noteer elke poging.',
+        },
+        {
+          week: 'Week 2',
+          title: 'Herhaal',
+          focus: 'ga door in de geplande frequentie en gebruik de kleinste versie wanneer dat nodig is.',
+        },
+        {
+          week: 'Week 3',
+          title: 'Blijf consequent',
+          focus: 'merk triggers op, gebruik je eigen reactie op obstakels en keer na een tegenslag terug naar de routine.',
+        },
+        {
+          week: 'Week 4',
+          title: 'Evalueer',
+          focus: 'blijf oefenen en bereid je voor om op dag 30 het bewijs te beoordelen.',
+        },
       ]
     : [
-        { week: 'Week 1', title: 'Anchor the Routine', focus: 'Execute your daily routine consistently at your chosen time and place.' },
-        { week: 'Week 2', title: 'Protect the Chain', focus: 'On high-pressure days, fall back immediately to your minimum manageable version.' },
-        { week: 'Week 3', title: 'Trigger & Recovery', focus: 'Apply your if-then response the same day whenever your obstacle appears.' },
-        { week: 'Week 4', title: 'Lock the Standard', focus: 'Consolidate your 30-day execution track record and prepare your Day 30 review.' },
+        {
+          week: 'Week 1',
+          title: 'Start',
+          focus: 'practise the action using the routine chosen in the masterclass and record each attempt.',
+        },
+        {
+          week: 'Week 2',
+          title: 'Repeat',
+          focus: 'continue at the planned frequency and use the minimum version when needed.',
+        },
+        {
+          week: 'Week 3',
+          title: 'Stay consistent',
+          focus: 'notice triggers, use your own obstacle response and return to the routine after a setback.',
+        },
+        {
+          week: 'Week 4',
+          title: 'Review',
+          focus: 'continue practising and prepare to assess the evidence at Day 30.',
+        },
       ];
 
   const tracker = Array.from({ length: 30 }, (_, idx) => ({ day: idx + 1, completed: false }));

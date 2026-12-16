@@ -157,6 +157,8 @@ export interface IResetAfterCourseAdapter {
     submissionRef?: string | null;
   }): Promise<{ scheduledEmailId: string; sendAt: Date; reviewUrl: string }>;
 
+  cancelPendingDay30Reminders?(email: string): Promise<number>;
+
   getNext7DaysSlots(timezone?: string): Promise<ResetAvailableSlot[]>;
 
   bookBusinessSession(input: {

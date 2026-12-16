@@ -767,6 +767,17 @@ function createInMemoryHarness() {
       });
       return { scheduledEmailId: id, sendAt, reviewUrl };
     },
+    async cancelPendingDay30Reminders(email) {
+      const clean = normalizeEmail(email);
+      let count = 0;
+      for (const r of scheduledReminders) {
+        if (r.email === clean && r.status === 'pending') {
+          r.status = 'cancelled';
+          count += 1;
+        }
+      }
+      return count;
+    },
     async getNext7DaysSlots() {
       const tomorrow = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000);
       const ymd = tomorrow.toISOString().slice(0, 10);
@@ -1647,6 +1658,42 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
         .expect(200)
     ).body.sessionToken as string;
 
+    // 0. Before completing 'closing', both PUT /plan/draft and POST /plan MUST return 403 COURSE_NOT_COMPLETED
+    const draftBlocked = await request(app)
+      .put('/api/courses/reset-by-discipline/plan/draft')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({ locale: 'en', answers: { q1: 'Too early' } })
+      .expect(403);
+    expect(draftBlocked.body.error).toBe('COURSE_NOT_COMPLETED');
+
+    const genBlocked = await request(app)
+      .post('/api/courses/reset-by-discipline/plan')
+      .set('Authorization', `Bearer ${aliceToken}`)
+      .send({ locale: 'en', consent: true, answers: {} })
+      .expect(403);
+    expect(genBlocked.body.error).toBe('COURSE_NOT_COMPLETED');
+
+    // Mark masterclass steps (including 'closing') completed for Alice
+    resetWorkbooks.set(`reset-by-discipline:${aliceEmail}`, {
+      id: randomUUID(),
+      courseKey: 'reset-by-discipline',
+      submissionRef: 'RBD-2026-9999',
+      email: aliceEmail,
+      fullName: 'Alice Reset',
+      company: 'Alice Co',
+      status: 'draft',
+      currentStage: 4,
+      formData: {
+        _progress: {
+          lastStep: 'closing',
+          completedSteps: ['orientation', 'stage-1', 'stage-2', 'stage-3', 'stage-4', 'closing'],
+        },
+      },
+      personalNotes: {},
+      lastSavedAt: new Date(),
+      submittedAt: null,
+    });
+
     // 1. Autosave partial plan draft q1-q10
     await request(app)
       .put('/api/courses/reset-by-discipline/plan/draft')
@@ -1699,6 +1746,12 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     expect(validPlanRes.body.plan.ifThen).toBe('If Tiredness happens, I will Do the 25-minute version.');
     expect(validPlanRes.body.plan.whereApplied).toBe('Daily life');
     expect(validPlanRes.body.plan.fourWeekRhythm).toHaveLength(4);
+    expect(validPlanRes.body.plan.fourWeekRhythm.map((w: any) => w.title)).toEqual([
+      'Start',
+      'Repeat',
+      'Stay consistent',
+      'Review',
+    ]);
     expect(validPlanRes.body.plan.tracker).toHaveLength(30);
     expect(consentAuditLogs).toHaveLength(1);
     expect(consentAuditLogs[0].consentTextVersion).toBe('Not reviewed by Lionel v1');
@@ -1708,7 +1761,7 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     expect(scheduledReminders[0].reviewUrl).toContain('/courses/reset-by-discipline/30-day-plan/day-30-review');
 
     // 4. Re-generating plan in NL moves the SAME reminder (still only 1 pending) and uses NL path
-    await request(app)
+    const nlPlanRes = await request(app)
       .post('/api/courses/reset-by-discipline/plan')
       .set('Authorization', `Bearer ${aliceToken}`)
       .send({
@@ -1717,6 +1770,12 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
         answers: { q1: 'Nieuw commitment' },
       })
       .expect(200);
+    expect(nlPlanRes.body.plan.fourWeekRhythm.map((w: any) => w.title)).toEqual([
+      'Begin',
+      'Herhaal',
+      'Blijf consequent',
+      'Evalueer',
+    ]);
     expect(scheduledReminders.filter((r) => r.status === 'pending')).toHaveLength(1);
     expect(scheduledReminders[0].reviewUrl).toContain('/nl/courses/reset-by-discipline/30-day-plan/day-30-review');
     expect(planEmails[1].locale).toBe('nl');
@@ -1733,7 +1792,10 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .set('Authorization', `Bearer ${aliceToken}`)
       .expect(200);
     expect(pdfRes.headers['content-type']).toContain('application/pdf');
-    expect(pdfRes.body.toString('utf8').startsWith('%PDF-1.4')).toBe(true);
+    const pdfText = pdfRes.body.toString('utf8');
+    expect(pdfText.startsWith('%PDF-1.4')).toBe(true);
+    expect(pdfText).toContain('Reset by Discipline');
+    expect(pdfText).not.toContain("The Founder's Next Move");
 
     const aliceRow = resetWorkbooks.get(`reset-by-discipline:${aliceEmail}`)!;
     const lionelHtml = renderWorksheetReviewHtml(aliceRow.submissionRef, {
@@ -1774,6 +1836,8 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       })
       .expect(200);
     expect(noBookRes.body.booked).toBe(false);
+    // Submitting Day 30 review cancels the pending Day 30 reminder
+    expect(scheduledReminders.filter((r) => r.email === aliceEmail && r.status === 'pending')).toHaveLength(0);
     expect(resetBookings).toHaveLength(0);
 
     // Read-only after submission

@@ -1053,6 +1053,22 @@ export class HostResetAfterCourseAdapter implements IResetAfterCourseAdapter {
     return { scheduledEmailId: created.id, sendAt: created.sendAt, reviewUrl };
   }
 
+  async cancelPendingDay30Reminders(email: string): Promise<number> {
+    const cleanEmail = email.trim().toLowerCase();
+    const res = await prisma.scheduledEmail.updateMany({
+      where: {
+        contactEmail: cleanEmail,
+        emailType: 'reset_day30_reminder',
+        status: 'pending',
+      },
+      data: {
+        status: 'cancelled',
+        errorMessage: 'Day 30 review already submitted by participant.',
+      },
+    });
+    return res.count;
+  }
+
   async getNext7DaysSlots(timezone?: string): Promise<ResetAvailableSlot[]> {
     return getMasterclassNext7DaysSlots(timezone);
   }

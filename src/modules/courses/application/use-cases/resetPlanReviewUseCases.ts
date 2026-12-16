@@ -1,5 +1,9 @@
 import { IResetAfterCourseAdapter } from '../adapters/interfaces';
-import { NotFoundError, ReviewAlreadySubmittedError } from '../../domain/errors/CourseDomainError';
+import {
+  CourseNotCompletedError,
+  NotFoundError,
+  ReviewAlreadySubmittedError,
+} from '../../domain/errors/CourseDomainError';
 import {
   ICourseRepository,
   IEnrollmentRepository,
@@ -16,7 +20,7 @@ import {
   validatePlanForGeneration,
   validateReviewForSubmission,
 } from '../../domain/rules/resetPlanReviewRules';
-import { RESET_COURSE_KEY } from '../../domain/rules/resetWorksheetRules';
+import { normalizeCompletedSteps, RESET_COURSE_KEY } from '../../domain/rules/resetWorksheetRules';
 import { resolveEntitledParticipant } from './resetProgressUseCases';
 import { generateReset30DayPlanPdf } from '../../../../services/masterclassPdfService';
 
@@ -46,6 +50,17 @@ function mergePlanAnswers(
   return { ...(existing || {}), ...incoming };
 }
 
+function assertClosingStepCompleted(formData: Record<string, unknown>): void {
+  const rawProgress =
+    formData._progress && typeof formData._progress === 'object'
+      ? (formData._progress as { completedSteps?: unknown })
+      : {};
+  const completedSteps = normalizeCompletedSteps(rawProgress.completedSteps);
+  if (!completedSteps.includes('closing')) {
+    throw new CourseNotCompletedError();
+  }
+}
+
 export class SaveResetPlanDraftUseCase {
   constructor(
     private readonly courseRepo: ICourseRepository,
@@ -61,6 +76,7 @@ export class SaveResetPlanDraftUseCase {
     );
     const existing = await this.resetWorkbookRepo.findByEmail(RESET_COURSE_KEY, email);
     const formData: Record<string, unknown> = { ...(existing?.formData || {}) };
+    assertClosingStepCompleted(formData);
     const existingPlan = ((formData._plan && typeof formData._plan === 'object' ? formData._plan : {}) ||
       {}) as StoredPlanMeta;
 
@@ -121,6 +137,7 @@ export class GenerateResetPlanUseCase {
 
     const existing = await this.resetWorkbookRepo.findByEmail(RESET_COURSE_KEY, email);
     const formData: Record<string, unknown> = { ...(existing?.formData || {}) };
+    assertClosingStepCompleted(formData);
     const existingPlan = ((formData._plan && typeof formData._plan === 'object' ? formData._plan : {}) ||
       {}) as StoredPlanMeta;
 
@@ -407,6 +424,15 @@ export class SubmitResetReviewUseCase {
       personalNotes: existing?.personalNotes || {},
       submittedAt: existing?.submittedAt ?? new Date(submittedAt),
     });
+
+    if (this.afterCourseAdapter.cancelPendingDay30Reminders) {
+      await this.afterCourseAdapter.cancelPendingDay30Reminders(email).catch((err: any) => {
+        console.warn(
+          '[Courses][Reset] Failed to cancel pending Day 30 reminder after review submission:',
+          err instanceof Error ? err.message : String(err)
+        );
+      });
+    }
 
     return {
       status: 'submitted',

@@ -74,6 +74,14 @@ export class StepLockedError extends CourseDomainError {
   }
 }
 
+export class CourseNotCompletedError extends CourseDomainError {
+  constructor(
+    message = 'Complete the Reset by Discipline masterclass (including the closing step) before creating your 30-Day Plan.'
+  ) {
+    super(403, 'COURSE_NOT_COMPLETED', message);
+  }
+}
+
 export class NotFoundError extends CourseDomainError {
   constructor(message = 'Requested resource was not found.') {
     super(404, 'NOT_FOUND', message);
