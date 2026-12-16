@@ -141,8 +141,8 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
   const myLearningAdapter = overrides.myLearningAdapter ?? new HostMyLearningDataAdapter();
 
   const authController = new CourseAuthController(
-    new RequestOtpUseCase(otpRepo, emailAdapter, config),
-    new VerifyOtpUseCase(otpRepo, config),
+    new RequestOtpUseCase(otpRepo, emailAdapter, config, enrollmentRepo, myLearningAdapter),
+    new VerifyOtpUseCase(otpRepo, config, enrollmentRepo, myLearningAdapter),
     new LogoutUseCase(sessionRepo, mediaCache),
     config
   );

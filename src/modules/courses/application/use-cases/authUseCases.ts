@@ -1,5 +1,9 @@
 import { CoursesModuleConfig } from '../../config/courses.config';
-import { IOtpRepository, ISessionRepository } from '../../domain/repositories/interfaces';
+import {
+  IEnrollmentRepository,
+  IOtpRepository,
+  ISessionRepository,
+} from '../../domain/repositories/interfaces';
 import {
   canVerifyOtp,
   generateSalt,
@@ -11,15 +15,41 @@ import {
   normalizeEmail,
   verifyOtpCode,
 } from '../../domain/rules/courseRules';
-import { OtpCooldownError, OtpInvalidError } from '../../domain/errors/CourseDomainError';
+import {
+  CourseNotEntitledError,
+  OtpCooldownError,
+  OtpInvalidError,
+} from '../../domain/errors/CourseDomainError';
 import { CourseMediaCache } from '../../infrastructure/cache/courseMediaCache';
-import { IEmailDeliveryAdapter } from '../adapters/interfaces';
+import { IEmailDeliveryAdapter, IMyLearningDataAdapter } from '../adapters/interfaces';
+
+async function assertHasAnyActiveCoursePurchase(
+  email: string,
+  enrollmentRepo?: IEnrollmentRepository,
+  myLearningAdapter?: IMyLearningDataAdapter
+): Promise<void> {
+  if (!enrollmentRepo) return;
+  const activeCourses = await enrollmentRepo.listActiveByEmail(email);
+  if (activeCourses.length > 0) return;
+
+  // Also allow buyers of The Founder's Next Move (stored in masterclass_enrollments)
+  if (myLearningAdapter) {
+    const snapshot = await myLearningAdapter.loadParticipantLearningSnapshot(email);
+    if (snapshot.foundersNextMove) return;
+  }
+
+  throw new CourseNotEntitledError(
+    "We couldn't find a course purchase for this email address."
+  );
+}
 
 export class RequestOtpUseCase {
   constructor(
     private readonly otpRepo: IOtpRepository,
     private readonly emailAdapter: IEmailDeliveryAdapter,
-    private readonly config: CoursesModuleConfig
+    private readonly config: CoursesModuleConfig,
+    private readonly enrollmentRepo?: IEnrollmentRepository,
+    private readonly myLearningAdapter?: IMyLearningDataAdapter
   ) {}
 
   async execute(input: { email: string; ipAddress?: string }): Promise<{
@@ -27,6 +57,8 @@ export class RequestOtpUseCase {
     resendCooldownSeconds: number;
   }> {
     const email = normalizeEmail(input.email);
+    await assertHasAnyActiveCoursePurchase(email, this.enrollmentRepo, this.myLearningAdapter);
+
     const now = new Date();
     const existing = await this.otpRepo.findLatestByEmail(email);
 
@@ -66,7 +98,9 @@ export class RequestOtpUseCase {
 export class VerifyOtpUseCase {
   constructor(
     private readonly otpRepo: IOtpRepository,
-    private readonly config: CoursesModuleConfig
+    private readonly config: CoursesModuleConfig,
+    private readonly enrollmentRepo?: IEnrollmentRepository,
+    private readonly myLearningAdapter?: IMyLearningDataAdapter
   ) {}
 
   async execute(input: {
@@ -80,6 +114,8 @@ export class VerifyOtpUseCase {
     expiresAt: Date;
   }> {
     const email = normalizeEmail(input.email);
+    await assertHasAnyActiveCoursePurchase(email, this.enrollmentRepo, this.myLearningAdapter);
+
     const now = new Date();
     const otp = await this.otpRepo.findLatestByEmail(email);
 

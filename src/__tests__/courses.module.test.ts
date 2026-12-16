@@ -1014,8 +1014,31 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     await request(app).get(`/api/v1/courses/${courseId}/videos/${previewVideoId}/playback`).expect(200);
     await request(app).get(`/api/v1/courses/${courseId}/videos/${video1Id}/playback`).expect(403);
 
-    // 3. Anti-enumeration & OTP security
+    // 3. OTP entitlement guard: un-enrolled email gets 403 COURSE_NOT_ENTITLED and zero emails sent
     const email = 'buyer@company.com';
+    const unentitledOtpRes = await request(app)
+      .post('/api/v1/courses/auth/request-otp')
+      .send({ email })
+      .expect(403);
+    expect(unentitledOtpRes.body.error).toBe('COURSE_NOT_ENTITLED');
+    expect(sentOtpCodes).toHaveLength(0);
+
+    // 4. Stripe checkout + webhook activates entitlement
+    const checkoutRes = await request(app)
+      .post(`/api/v1/courses/${courseId}/checkout`)
+      .send({ email, fullName: 'Buyer Name', returnUrl: 'https://leadersperformance.ae/courses/reset-by-discipline' })
+      .expect(200);
+    const providerSessionId = checkoutRes.body.checkoutUrl.split('/').pop()!;
+
+    await mod.webhookUseCase.handleCheckoutCompleted({
+      providerSessionId,
+      paymentIntentId: 'pi_test_123',
+      amountTotal: 25000,
+      currency: 'usd',
+      livemode: false,
+    });
+
+    // 5. Now entitled buyer can request OTP, cooldown & single-use enforced
     const otpReqRes = await request(app)
       .post('/api/v1/courses/auth/request-otp')
       .send({ email })
@@ -1050,26 +1073,6 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .post('/api/v1/courses/auth/verify-otp')
       .send({ email, code: realCode })
       .expect(401);
-
-    // 4. Auth alone does NOT unlock unpaid course (strict separation)
-    const myUnpaid = await request(app).get('/api/v1/courses/my-courses').set('Cookie', cookieHeader).expect(200);
-    expect(myUnpaid.body.data).toEqual([]);
-    await request(app).get(`/api/v1/courses/${courseId}/content`).set('Cookie', cookieHeader).expect(403);
-
-    // 5. Stripe checkout + webhook activates entitlement
-    const checkoutRes = await request(app)
-      .post(`/api/v1/courses/${courseId}/checkout`)
-      .send({ email, fullName: 'Buyer Name', returnUrl: 'https://leadersperformance.ae/courses/reset-by-discipline' })
-      .expect(200);
-    const providerSessionId = checkoutRes.body.checkoutUrl.split('/').pop()!;
-
-    await mod.webhookUseCase.handleCheckoutCompleted({
-      providerSessionId,
-      paymentIntentId: 'pi_test_123',
-      amountTotal: 25000,
-      currency: 'usd',
-      livemode: false,
-    });
 
     // Now entitled customer views content, gets signed playback URL, saves position & completes video
     await request(app).get(`/api/v1/courses/${courseId}/content`).set('Cookie', cookieHeader).expect(200);
@@ -1188,8 +1191,21 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     expect(unauthRes.body.error).toBe('SESSION_REQUIRED');
     expect(unauthRes.body.videos).toBeUndefined();
 
-    // 3. Authenticate buyer via OTP (not enrolled yet) -> 403 COURSE_NOT_ENTITLED
+    // 3. Un-enrolled buyer rejected 403 COURSE_NOT_ENTITLED at request-otp (zero OTP emails sent)
     const buyerEmail = 'paid-reset@company.com';
+    const unpaidOtpRes = await request(app)
+      .post('/api/courses/auth/request-otp')
+      .send({ email: buyerEmail })
+      .expect(403);
+    expect(unpaidOtpRes.body.error).toBe('COURSE_NOT_ENTITLED');
+
+    // 4. Grant paid access -> authenticate via OTP -> returns 200 with Cache-Control: private, no-store, 6 steps in order
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/enrollments/grant`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ email: buyerEmail, fullName: 'Paid Participant' })
+      .expect(201);
+
     await request(app).post('/api/courses/auth/request-otp').send({ email: buyerEmail }).expect(200);
     const otpCode = sentOtpCodes[sentOtpCodes.length - 1].code;
     const verifyRes = await request(app)
@@ -1198,20 +1214,6 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .expect(200);
     const sessionToken = verifyRes.body.sessionToken as string;
     const cookieHeader = verifyRes.headers['set-cookie'][0].split(';')[0];
-
-    const unpaidRes = await request(app)
-      .get('/api/courses/reset-by-discipline/videos')
-      .set('Authorization', `Bearer ${sessionToken}`)
-      .expect(403);
-    expect(unpaidRes.body.error).toBe('COURSE_NOT_ENTITLED');
-    expect(unpaidRes.body.videos).toBeUndefined();
-
-    // 4. Grant paid access -> returns 200 with Cache-Control: private, no-store, 6 steps in order, signed <= 6h
-    await request(app)
-      .post(`/api/v1/admin/courses/${courseId}/enrollments/grant`)
-      .set('x-staff-token', 'lionel-admin')
-      .send({ email: buyerEmail, fullName: 'Paid Participant' })
-      .expect(201);
 
     const clampedRes = await request(app)
       .get('/api/courses/reset-by-discipline/videos?expiresIn=99999')
@@ -1346,21 +1348,11 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .set('x-staff-token', 'lionel-admin')
       .expect(200);
 
-    // 1. Unauthenticated -> 401; Authenticated unpaid -> 403 COURSE_NOT_ENTITLED
+    // 1. Unauthenticated -> 401; Un-enrolled OTP -> 403 COURSE_NOT_ENTITLED; Grant access -> OTP succeeds
     await request(app).get('/api/courses/reset-by-discipline/progress').expect(401);
 
     const email = 'reset-learner@company.com';
-    await request(app).post('/api/courses/auth/request-otp').send({ email }).expect(200);
-    const verify1 = await request(app)
-      .post('/api/courses/auth/verify-otp')
-      .send({ email, code: sentOtpCodes[sentOtpCodes.length - 1].code })
-      .expect(200);
-    const tokenBrowserA = verify1.body.sessionToken as string;
-
-    await request(app)
-      .get('/api/courses/reset-by-discipline/progress')
-      .set('Authorization', `Bearer ${tokenBrowserA}`)
-      .expect(403);
+    await request(app).post('/api/courses/auth/request-otp').send({ email }).expect(403);
 
     // Grant access
     await request(app)
@@ -1368,6 +1360,13 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
       .set('x-staff-token', 'lionel-admin')
       .send({ email, fullName: 'Sander Founder', company: 'Founder Co' })
       .expect(201);
+
+    await request(app).post('/api/courses/auth/request-otp').send({ email }).expect(200);
+    const verify1 = await request(app)
+      .post('/api/courses/auth/verify-otp')
+      .send({ email, code: sentOtpCodes[sentOtpCodes.length - 1].code })
+      .expect(200);
+    const tokenBrowserA = verify1.body.sessionToken as string;
 
     // 2. Initial progress: orientation open only, percent 0
     const initProg = await request(app)
@@ -2115,17 +2114,13 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     await request(app).get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/stream`).expect(401);
     await request(app).get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/thumbnail`).expect(401);
 
-    // Unenrolled user rejected 403
+    // Unenrolled user rejected 403 COURSE_NOT_ENTITLED at request-otp
     const outsiderEmail = 'outsider@company.com';
-    await request(app).post('/api/v1/courses/auth/request-otp').send({ email: outsiderEmail }).expect(200);
-    const outVerify = await request(app)
-      .post('/api/v1/courses/auth/verify-otp')
-      .send({ email: outsiderEmail, code: sentOtpCodes[sentOtpCodes.length - 1].code })
-      .expect(200);
-    await request(app)
-      .get(`/api/v1/courses/reset-by-discipline/videos/${v0Id}/stream`)
-      .set('Authorization', `Bearer ${outVerify.body.sessionToken}`)
+    const outOtpRes = await request(app)
+      .post('/api/v1/courses/auth/request-otp')
+      .send({ email: outsiderEmail })
       .expect(403);
+    expect(outOtpRes.body.error).toBe('COURSE_NOT_ENTITLED');
 
     // Enrolled participant streams open step video (200 & 206 Range) and thumbnail, while locked stage-1 is 403 STEP_LOCKED
     const buyerEmail = 'stream-buyer@company.com';
@@ -2755,14 +2750,7 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     await request(app).get('/api/v1/courses/my-learning').expect(401);
 
     const johnEmail = 'john@example.com';
-    await request(app).post('/api/v1/courses/auth/request-otp').send({ email: johnEmail }).expect(200);
-    const johnToken = (
-      await request(app)
-        .post('/api/v1/courses/auth/verify-otp')
-        .send({ email: johnEmail, code: sentOtpCodes[sentOtpCodes.length - 1].code })
-        .expect(200)
-    ).body.sessionToken as string;
-
+    // Buyer of ONLY The Founder's Next Move is still entitled to request & verify OTP
     mockMyLearningSnapshots.set(johnEmail, {
       fullName: 'John Doe',
       foundersNextMove: {
@@ -2803,6 +2791,14 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
         },
       ],
     });
+
+    await request(app).post('/api/v1/courses/auth/request-otp').send({ email: johnEmail }).expect(200);
+    const johnToken = (
+      await request(app)
+        .post('/api/v1/courses/auth/verify-otp')
+        .send({ email: johnEmail, code: sentOtpCodes[sentOtpCodes.length - 1].code })
+        .expect(200)
+    ).body.sessionToken as string;
 
     const res = await request(app)
       .get('/api/v1/courses/my-learning')
