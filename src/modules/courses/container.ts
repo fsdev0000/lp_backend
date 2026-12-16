@@ -2,6 +2,7 @@ import { prisma as defaultPrisma } from '../../utils/prisma';
 import {
   IEmailDeliveryAdapter,
   IGhlAdapter,
+  IMyLearningDataAdapter,
   IPaymentAdapter,
   IResetAfterCourseAdapter,
   IStaffAuthAdapter,
@@ -43,6 +44,7 @@ import {
   StreamCourseVideoUseCase,
   UpdateVideoProgressUseCase,
 } from './application/use-cases/learningUseCases';
+import { GetMyLearningUseCase } from './application/use-cases/myLearningUseCase';
 import {
   GetResetProgressUseCase,
   RecordResetProgressUseCase,
@@ -68,6 +70,7 @@ import {
   ISessionRepository,
 } from './domain/repositories/interfaces';
 import {
+  HostMyLearningDataAdapter,
   HostResetAfterCourseAdapter,
   HostStaffAuthAdapter,
   OptionalGhlAdapter,
@@ -110,6 +113,7 @@ export interface CoursesModuleDependencies {
   staffAuthAdapter?: IStaffAuthAdapter;
   ghlAdapter?: IGhlAdapter;
   resetAfterCourseAdapter?: IResetAfterCourseAdapter;
+  myLearningAdapter?: IMyLearningDataAdapter;
   getWelcomeVideo?: () => Promise<{ videoUrl: string; posterUrl: string | null }>;
 }
 
@@ -134,6 +138,7 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
   const ghlAdapter = overrides.ghlAdapter ?? new OptionalGhlAdapter(config);
   const resetAfterCourseAdapter =
     overrides.resetAfterCourseAdapter ?? new HostResetAfterCourseAdapter(storageAdapter, config);
+  const myLearningAdapter = overrides.myLearningAdapter ?? new HostMyLearningDataAdapter();
 
   const authController = new CourseAuthController(
     new RequestOtpUseCase(otpRepo, emailAdapter, config),
@@ -213,7 +218,8 @@ export function createCoursesModule(overrides: CoursesModuleDependencies = {}) {
     new GetResetPlanPdfUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
     new SaveResetReviewDraftUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo),
     new GetResetReviewSlotsUseCase(courseRepo, enrollmentRepo, resetAfterCourseAdapter),
-    new SubmitResetReviewUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo, resetAfterCourseAdapter)
+    new SubmitResetReviewUseCase(courseRepo, enrollmentRepo, resetWorkbookRepo, resetAfterCourseAdapter),
+    new GetMyLearningUseCase(myLearningAdapter)
   );
 
   const adminController = new CourseAdminController(

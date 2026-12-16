@@ -78,6 +78,7 @@ export function createCoursesRouters(deps: {
     }
   });
   coursesRouter.get('/my-courses', requireCourseSession, deps.learningController.myCourses);
+  coursesRouter.get('/my-learning', requireCourseSession, deps.learningController.myLearning);
   coursesRouter.post('/videos/:videoId/progress', requireCourseSession, deps.learningController.updateVideoProgress);
   coursesRouter.post('/videos/:videoId/complete', requireCourseSession, deps.learningController.completeVideo);
   coursesRouter.get('/reset-by-discipline/progress', requireCourseSession, deps.learningController.getResetProgress);

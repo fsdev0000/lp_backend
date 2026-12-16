@@ -46,6 +46,7 @@ import {
   StreamCourseVideoUseCase,
   UpdateVideoProgressUseCase,
 } from '../../application/use-cases/learningUseCases';
+import { GetMyLearningUseCase } from '../../application/use-cases/myLearningUseCase';
 import {
   GetResetProgressUseCase,
   RecordResetProgressUseCase,
@@ -439,8 +440,18 @@ export class CourseLearningController {
     private readonly getResetPlanPdfUC: GetResetPlanPdfUseCase,
     private readonly saveResetReviewDraftUC: SaveResetReviewDraftUseCase,
     private readonly getResetReviewSlotsUC: GetResetReviewSlotsUseCase,
-    private readonly submitResetReviewUC: SubmitResetReviewUseCase
+    private readonly submitResetReviewUC: SubmitResetReviewUseCase,
+    private readonly getMyLearningUC: GetMyLearningUseCase
   ) {}
+
+  myLearning = async (req: Request, res: Response) => {
+    try {
+      const data = await this.getMyLearningUC.execute(req.courseSession!.email);
+      res.status(200).json({ success: true, data });
+    } catch (err) {
+      handleCourseError(res, err);
+    }
+  };
 
   myCourses = async (req: Request, res: Response) => {
     try {

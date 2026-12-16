@@ -868,6 +868,8 @@ function createInMemoryHarness() {
     },
   };
 
+  const mockMyLearningSnapshots = new Map<string, any>();
+
   const mod = createCoursesModule({
     config,
     courseRepo,
@@ -884,6 +886,17 @@ function createInMemoryHarness() {
     staffAuthAdapter,
     ghlAdapter,
     resetAfterCourseAdapter,
+    myLearningAdapter: {
+      async loadParticipantLearningSnapshot(email) {
+        return (
+          mockMyLearningSnapshots.get(normalizeEmail(email)) ?? {
+            fullName: null,
+            foundersNextMove: null,
+            payments: [],
+          }
+        );
+      },
+    },
     getWelcomeVideo: async () => ({
       videoUrl:
         'https://tpyudbsbzrhhngulxyxp.supabase.co/storage/v1/object/sign/masterclass/courses-landinding-page/LIONEL%20EERSTELING%20WEBSITE.mp4?token=mock',
@@ -915,6 +928,7 @@ function createInMemoryHarness() {
     sentConfirmations,
     enrollments,
     mockRetrievedSessions,
+    mockMyLearningSnapshots,
   };
 }
 
@@ -2732,5 +2746,110 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     expect(staleRes.body.confirmed).toBe(true);
     expect(staleRes.body.sessionCreated).toBe(false);
     expect(staleRes.headers['set-cookie']).toBeUndefined();
+  });
+
+  it('serves GET /api/v1/courses/my-learning with strict 401 guard, Founder’s Next Move progress, PAID/REFUNDED payments & per-currency totalPaid', async () => {
+    const { app, sentOtpCodes, mockMyLearningSnapshots } = createInMemoryHarness();
+
+    // 1. 401 without session cookie/token
+    await request(app).get('/api/v1/courses/my-learning').expect(401);
+
+    const johnEmail = 'john@example.com';
+    await request(app).post('/api/v1/courses/auth/request-otp').send({ email: johnEmail }).expect(200);
+    const johnToken = (
+      await request(app)
+        .post('/api/v1/courses/auth/verify-otp')
+        .send({ email: johnEmail, code: sentOtpCodes[sentOtpCodes.length - 1].code })
+        .expect(200)
+    ).body.sessionToken as string;
+
+    mockMyLearningSnapshots.set(johnEmail, {
+      fullName: 'John Doe',
+      foundersNextMove: {
+        courseProgress: 50,
+        currentStage: 3,
+        submissionStatus: 'draft',
+      },
+      payments: [
+        {
+          id: 'pay_reset_1',
+          courseSlug: 'reset-by-discipline',
+          status: 'PAID',
+          amountMinor: 25000,
+          currency: 'usd',
+          paidAt: new Date('2026-12-01T10:15:00.000Z'),
+          receiptUrl: 'https://pay.stripe.com/receipts/reset_1',
+          invoiceUrl: null,
+        },
+        {
+          id: 'pay_fnm_1',
+          courseSlug: 'founders-next-move',
+          status: 'PAID',
+          amountMinor: 75000,
+          currency: 'USD',
+          paidAt: new Date('2026-12-10T12:00:00.000Z'),
+          receiptUrl: 'https://pay.stripe.com/receipts/fnm_1',
+          invoiceUrl: null,
+        },
+        {
+          id: 'pay_refunded_1',
+          courseSlug: 'reset-by-discipline',
+          status: 'REFUNDED',
+          amountMinor: 25000,
+          currency: 'usd',
+          paidAt: new Date('2026-11-20T09:00:00.000Z'),
+          receiptUrl: null,
+          invoiceUrl: null,
+        },
+      ],
+    });
+
+    const res = await request(app)
+      .get('/api/v1/courses/my-learning')
+      .set('Authorization', `Bearer ${johnToken}`)
+      .expect(200);
+
+    expect(res.body.success).toBe(true);
+    expect(res.body.data.participant).toEqual({
+      email: 'john@example.com',
+      fullName: 'John Doe',
+    });
+    expect(res.body.data.courses).toEqual([
+      {
+        slug: 'founders-next-move',
+        lessonsCompleted: 2,
+        lessonsTotal: 4,
+        percent: 50,
+        nextLesson: { key: 'stage-3', title: 'Prepare for Performance' },
+        continueUrl: '/masterclass',
+      },
+    ]);
+    // Sorted newest-first; includes PAID & REFUNDED
+    expect(res.body.data.payments).toHaveLength(3);
+    expect(res.body.data.payments[0].id).toBe('pay_fnm_1');
+    expect(res.body.data.payments[1].id).toBe('pay_reset_1');
+    expect(res.body.data.payments[2].status).toBe('REFUNDED');
+    // totalPaid excludes REFUNDED (25000 + 75000 = 100000)
+    expect(res.body.data.totalPaid).toEqual([{ currency: 'usd', amountMinor: 100000 }]);
+
+    // Completed Founder's Next Move -> nextLesson is null & empty fullName -> null
+    mockMyLearningSnapshots.set(johnEmail, {
+      fullName: '   ',
+      foundersNextMove: {
+        courseProgress: 100,
+        currentStage: 4,
+        submissionStatus: 'submitted',
+      },
+      payments: [],
+    });
+    const doneRes = await request(app)
+      .get('/api/v1/courses/my-learning')
+      .set('Authorization', `Bearer ${johnToken}`)
+      .expect(200);
+    expect(doneRes.body.data.participant.fullName).toBeNull();
+    expect(doneRes.body.data.courses[0].lessonsCompleted).toBe(4);
+    expect(doneRes.body.data.courses[0].percent).toBe(100);
+    expect(doneRes.body.data.courses[0].nextLesson).toBeNull();
+    expect(doneRes.body.data.totalPaid).toEqual([]);
   });
 });

@@ -1,15 +1,18 @@
 import { createHash, randomInt } from 'crypto';
 import path from 'path';
 import { Readable } from 'stream';
+import Stripe from 'stripe';
 import {
   IEmailDeliveryAdapter,
   IGhlAdapter,
+  IMyLearningDataAdapter,
   IPaymentAdapter,
   IResetAfterCourseAdapter,
   IStaffAuthAdapter,
   IStorageAdapter,
   IVideoProviderAdapter,
   MediaStreamResult,
+  MyLearningSnapshot,
   ResetAvailableSlot,
 } from '../../application/adapters/interfaces';
 import { CoursesModuleConfig } from '../../config/courses.config';
@@ -28,6 +31,7 @@ import {
   createEnvStripeClient,
   isLiveStripeEnvironment,
   isPurchaseModeAccepted,
+  retrieveCheckoutSessionCached,
 } from '../../../../services/stripeWebhookEnv';
 import { getSupabaseClient } from '../../../../services/supabaseStorageService';
 import {
@@ -1222,6 +1226,155 @@ export class HostResetAfterCourseAdapter implements IResetAfterCourseAdapter {
       slotStart: startDate.toISOString(),
       slotTime,
       meetingLink,
+    };
+  }
+}
+
+async function resolveStripeReceiptAndInvoiceCached(
+  stripeSessionId: string | null | undefined
+): Promise<{ receiptUrl: string | null; invoiceUrl: string | null }> {
+  if (!stripeSessionId || !/^cs_(test|live)_/.test(stripeSessionId)) {
+    return { receiptUrl: null, invoiceUrl: null };
+  }
+  try {
+    const stripe = createEnvStripeClient();
+    const session = await Promise.race([
+      retrieveCheckoutSessionCached(stripe, stripeSessionId, ['payment_intent.latest_charge', 'invoice']),
+      new Promise<null>((resolve) => setTimeout(() => resolve(null), 2500)),
+    ]);
+    if (!session) return { receiptUrl: null, invoiceUrl: null };
+
+    let receiptUrl: string | null = null;
+    let invoiceUrl: string | null = null;
+    if (session.payment_intent && typeof session.payment_intent !== 'string') {
+      const pi = session.payment_intent as Stripe.PaymentIntent;
+      if (pi.latest_charge && typeof pi.latest_charge !== 'string') {
+        receiptUrl = (pi.latest_charge as Stripe.Charge).receipt_url || null;
+      }
+    }
+    if (session.invoice && typeof session.invoice !== 'string') {
+      invoiceUrl = (session.invoice as Stripe.Invoice).hosted_invoice_url || null;
+    }
+    return { receiptUrl, invoiceUrl };
+  } catch {
+    return { receiptUrl: null, invoiceUrl: null };
+  }
+}
+
+export class HostMyLearningDataAdapter implements IMyLearningDataAdapter {
+  async loadParticipantLearningSnapshot(email: string): Promise<MyLearningSnapshot> {
+    const cleanEmail = email.trim().toLowerCase();
+
+    const [courseEnrollments, coursePayments, masterclassEnrollments, fnmSubmission] = await Promise.all([
+      prisma.courseEnrollment.findMany({
+        where: { email: { equals: cleanEmail, mode: 'insensitive' } },
+        orderBy: { updatedAt: 'desc' },
+        select: { fullName: true },
+      }),
+      prisma.coursePayment.findMany({
+        where: {
+          email: { equals: cleanEmail, mode: 'insensitive' },
+          status: { in: ['PAID', 'REFUNDED'] },
+        },
+        include: { course: { select: { slug: true } } },
+        orderBy: { paidAt: 'desc' },
+      }),
+      prisma.masterclassEnrollment.findMany({
+        where: {
+          email: { equals: cleanEmail, mode: 'insensitive' },
+          courseKey: 'founders-next-move',
+        },
+        orderBy: { createdAt: 'desc' },
+      }),
+      prisma.masterclassWorkbookSubmission.findFirst({
+        where: {
+          email: { equals: cleanEmail, mode: 'insensitive' },
+          courseKey: 'founders-next-move',
+        },
+        orderBy: { updatedAt: 'desc' },
+        select: { status: true, currentStage: true },
+      }),
+    ]);
+
+    const acceptedCoursePayments = coursePayments.filter((p) =>
+      isPurchaseModeAccepted(p.livemode, p.providerSessionId)
+    );
+
+    const acceptedMasterclass = masterclassEnrollments.filter((m) => {
+      let livemode: unknown = undefined;
+      if (m.metadata) {
+        try {
+          livemode = JSON.parse(m.metadata)?.livemode;
+        } catch {
+          livemode = undefined;
+        }
+      }
+      return isPurchaseModeAccepted(livemode, m.stripeSessionId);
+    });
+
+    const fullName =
+      courseEnrollments.find((e) => e.fullName && e.fullName.trim())?.fullName?.trim() ||
+      acceptedMasterclass.find((m) => m.fullName && m.fullName.trim())?.fullName?.trim() ||
+      null;
+
+    const activeFnm = acceptedMasterclass.find(
+      (m) => m.accessGranted && m.paymentStatus?.toLowerCase() === 'paid'
+    );
+
+    const foundersNextMove = activeFnm
+      ? {
+          courseProgress: activeFnm.courseProgress ?? 0,
+          currentStage: activeFnm.currentStage ?? 1,
+          submissionStatus: fnmSubmission?.status ?? null,
+        }
+      : null;
+
+    const coursePaymentItems = await Promise.all(
+      acceptedCoursePayments.map(async (p) => {
+        const { receiptUrl, invoiceUrl } = await resolveStripeReceiptAndInvoiceCached(
+          p.providerSessionId
+        );
+        return {
+          id: p.id,
+          courseSlug: p.course?.slug || 'reset-by-discipline',
+          status: (p.status === 'REFUNDED' ? 'REFUNDED' : 'PAID') as 'PAID' | 'REFUNDED',
+          amountMinor: p.amountMinor,
+          currency: (p.currency || 'usd').toLowerCase(),
+          paidAt: p.paidAt || p.createdAt,
+          receiptUrl,
+          invoiceUrl,
+        };
+      })
+    );
+
+    const masterclassPaymentItems = await Promise.all(
+      acceptedMasterclass
+        .filter((m) => {
+          const st = (m.paymentStatus || '').toLowerCase();
+          return st === 'paid' || st === 'refunded';
+        })
+        .map(async (m) => {
+          const { receiptUrl, invoiceUrl } = await resolveStripeReceiptAndInvoiceCached(
+            m.stripeSessionId
+          );
+          const isRefunded = (m.paymentStatus || '').toLowerCase() === 'refunded';
+          return {
+            id: m.id,
+            courseSlug: 'founders-next-move',
+            status: (isRefunded ? 'REFUNDED' : 'PAID') as 'PAID' | 'REFUNDED',
+            amountMinor: m.amount,
+            currency: (m.currency || 'usd').toLowerCase(),
+            paidAt: m.paidAt || m.createdAt,
+            receiptUrl,
+            invoiceUrl,
+          };
+        })
+    );
+
+    return {
+      fullName,
+      foundersNextMove,
+      payments: [...coursePaymentItems, ...masterclassPaymentItems],
     };
   }
 }

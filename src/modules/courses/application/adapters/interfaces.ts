@@ -181,3 +181,26 @@ export interface IResetAfterCourseAdapter {
     meetingLink: string;
   }>;
 }
+
+export interface MyLearningSnapshot {
+  fullName: string | null;
+  foundersNextMove: {
+    courseProgress: number;
+    currentStage: number;
+    submissionStatus: string | null;
+  } | null;
+  payments: Array<{
+    id: string;
+    courseSlug: string;
+    status: 'PAID' | 'REFUNDED';
+    amountMinor: number;
+    currency: string;
+    paidAt: Date;
+    receiptUrl: string | null;
+    invoiceUrl: string | null;
+  }>;
+}
+
+export interface IMyLearningDataAdapter {
+  loadParticipantLearningSnapshot(email: string): Promise<MyLearningSnapshot>;
+}
