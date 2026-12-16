@@ -992,6 +992,8 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     expect(res.body.paths['/courses/auth/request-otp']).toBeDefined();
     expect(res.body.paths['/courses/welcome-video']).toBeDefined();
     expect(res.body.paths['/courses/auth/verify-otp']).toBeDefined();
+    expect(res.body.paths['/courses/my-learning']).toBeDefined();
+    expect(res.body.paths['/courses/{id}/checkout/confirm']).toBeDefined();
     expect(res.body.paths['/courses/{id}/videos/{videoId}/playback']).toBeDefined();
     expect(res.body.paths['/admin/courses/{id}/publish']).toBeDefined();
   });

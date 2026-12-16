@@ -158,7 +158,7 @@ export const coursesSwaggerPaths: Record<string, any> = {
       tags: [TAG_AUTH],
       summary: 'Request 6-digit email OTP verification code',
       description:
-        'Generates a cryptographically random 6-digit OTP (5-minute TTL, single-use, hashed at rest) and delivers it via the email adapter. Always returns a generic 200 response to prevent email enumeration.',
+        'Verifies that the email has at least one active course purchase (Reset by Discipline or The Founder’s Next Move), then generates a cryptographically random 6-digit OTP (5-minute TTL, single-use, hashed at rest) and delivers it via email. Returns 403 COURSE_NOT_ENTITLED without sending an email if no active course purchase exists.',
       security: [],
       requestBody: jsonBody({
         type: 'object',
@@ -167,12 +167,12 @@ export const coursesSwaggerPaths: Record<string, any> = {
       }),
       responses: {
         200: {
-          description: 'Generic acceptance response (anti-enumeration)',
+          description: '6-digit verification code sent',
           content: {
             'application/json': {
               example: {
                 success: true,
-                message: 'If this email is valid, a 6-digit verification code has been sent.',
+                message: 'A 6-digit verification code has been sent to your email.',
                 expiresInSeconds: 300,
                 resendCooldownSeconds: 60,
               },
@@ -180,7 +180,9 @@ export const coursesSwaggerPaths: Record<string, any> = {
           },
         },
         400: errResp('Invalid email address', 'VALIDATION_ERROR'),
+        403: errResp('No active course purchase found for this email.', 'COURSE_NOT_ENTITLED'),
         429: errResp('Resend cooldown active or rate limit exceeded', 'OTP_COOLDOWN'),
+        503: errResp('The service is temporarily busy. Please try again in a moment.', 'SERVICE_UNAVAILABLE'),
       },
     },
   },
@@ -190,7 +192,7 @@ export const coursesSwaggerPaths: Record<string, any> = {
       tags: [TAG_AUTH],
       summary: 'Verify 6-digit email OTP & create fixed 7-day session',
       description:
-        'Validates the 6-digit OTP (max 5 attempts, single-use, timing-safe comparison), creates a fixed 7-day session in course_sessions, and sets HttpOnly cookie lp_course_session.',
+        'Validates the 6-digit OTP (max 5 attempts, single-use, timing-safe comparison), verifies active course entitlement, creates a fixed 7-day session in course_sessions, and sets HttpOnly cookie lp_course_session.',
       security: [],
       requestBody: jsonBody({
         type: 'object',
@@ -216,7 +218,9 @@ export const coursesSwaggerPaths: Record<string, any> = {
           },
         },
         401: errResp('The verification code is invalid or has expired.', 'OTP_INVALID_OR_EXPIRED'),
+        403: errResp('No active course purchase found for this email.', 'COURSE_NOT_ENTITLED'),
         429: errResp('Too many verification attempts.', 'TOO_MANY_REQUESTS'),
+        503: errResp('The service is temporarily busy. Please try again in a moment.', 'SERVICE_UNAVAILABLE'),
       },
     },
   },
@@ -478,24 +482,33 @@ export const coursesSwaggerPaths: Record<string, any> = {
   '/courses/{id}/checkout': {
     post: {
       tags: [TAG_CATALOG],
-      summary: 'Create Stripe checkout session (or enroll directly for free courses)',
+      summary: 'Create guest-first Stripe Checkout session (or enroll directly for free courses)',
+      description:
+        'Starts Stripe Hosted Checkout directly from the sales page without requiring pre-payment email, company, or job title. Stripe collects the buyer email, name/billing, and payment once. Supports optional locale (en/nl), source, and UTM attribution.',
       security: [],
       parameters: [uuidParam('id', 'Course UUID or slug (e.g. reset-by-discipline)')],
-      requestBody: jsonBody({
-        type: 'object',
-        required: ['email'],
-        properties: {
-          email: { type: 'string', format: 'email', example: 'founder@company.com' },
-          fullName: { type: 'string', example: 'Alex Founder' },
-          company: { type: 'string', example: 'Acme BV' },
-          privacyConsent: { type: 'boolean', default: true },
-          how_did_you_hear: { type: 'string', example: 'linkedin' },
-          how_did_you_hear_other: { type: 'string', example: 'Podcast interview' },
-          attribution: { type: 'object', additionalProperties: true },
-          source: { type: 'string', example: 'website' },
-          returnUrl: { type: 'string', example: '/courses/reset-by-discipline' },
+      requestBody: {
+        required: false,
+        content: {
+          'application/json': {
+            schema: {
+              type: 'object',
+              properties: {
+                email: { type: 'string', format: 'email', example: 'founder@company.com', description: 'Optional for paid guest-first checkout; required for free courses.' },
+                fullName: { type: 'string', example: 'Alex Founder' },
+                company: { type: 'string', example: 'Acme BV' },
+                locale: { type: 'string', enum: ['en', 'nl'], default: 'en' },
+                privacyConsent: { type: 'boolean', default: true },
+                how_did_you_hear: { type: 'string', example: 'linkedin' },
+                how_did_you_hear_other: { type: 'string', example: 'Podcast interview' },
+                attribution: { type: 'object', additionalProperties: true },
+                source: { type: 'string', example: 'website' },
+                returnUrl: { type: 'string', example: '/courses/reset-by-discipline' },
+              },
+            },
+          },
         },
-      }),
+      },
       responses: {
         200: {
           description: 'Checkout session created or already enrolled',
@@ -511,6 +524,58 @@ export const coursesSwaggerPaths: Record<string, any> = {
           },
         },
         404: errResp('Course not found or not published.', 'NOT_FOUND'),
+        503: errResp('The service is temporarily busy. Please try again in a moment.', 'SERVICE_UNAVAILABLE'),
+      },
+    },
+  },
+
+  '/courses/{id}/checkout/confirm': {
+    get: {
+      tags: [TAG_CATALOG],
+      summary: 'Confirm Stripe Checkout session, activate access idempotently & auto-refund duplicate purchases',
+      description:
+        'Verifies the Stripe Checkout session (session_id=cs_...) against the course and environment, runs idempotent enrollment activation if the webhook has not arrived yet, issues a 7-day HttpOnly lp_course_session cookie once per session within 24h (unless already signed in as that buyer), and automatically refunds duplicate purchases when an earlier PAID payment already exists for that course and email.',
+      security: [],
+      parameters: [
+        uuidParam('id', 'Course UUID or slug (e.g. reset-by-discipline)'),
+        {
+          name: 'session_id',
+          in: 'query',
+          required: true,
+          schema: { type: 'string', example: 'cs_test_a1b2c3d4' },
+          description: 'Stripe Checkout Session ID (cs_...)',
+        },
+      ],
+      responses: {
+        200: {
+          description: 'Verified transaction confirmation payload (real Stripe data only)',
+          content: {
+            'application/json': {
+              example: {
+                confirmed: true,
+                alreadyOwned: false,
+                refunded: false,
+                headline: 'Payment confirmed — your Reset by Discipline course is ready.',
+                productName: 'Reset by Discipline Masterclass',
+                courseSlug: 'reset-by-discipline',
+                customerName: 'Alex Founder',
+                customerEmail: 'founder@company.com',
+                amountMinor: 25000,
+                currency: 'USD',
+                paymentStatus: 'paid',
+                transactionReference: 'ch_3Q...',
+                purchaseDate: '2026-12-16T10:00:00.000Z',
+                receiptUrl: 'https://pay.stripe.com/receipts/payment/...',
+                courseUrl: '/courses/reset-by-discipline/learn',
+                sessionCreated: true,
+              },
+            },
+          },
+        },
+        400: errResp('Invalid session_id format or session belongs to a different course/environment.', 'VALIDATION_ERROR'),
+        404: errResp('Checkout session or course not found.', 'NOT_FOUND'),
+        429: errResp('Too many confirmation requests. Please try again shortly.', 'RATE_LIMITED'),
+        503: errResp('The service is temporarily busy. Please try again in a moment.', 'SERVICE_UNAVAILABLE'),
       },
     },
   },
@@ -523,6 +588,56 @@ export const coursesSwaggerPaths: Record<string, any> = {
       responses: {
         200: { description: 'Entitled courses with completion percentages and last accessed video' },
         401: errResp('Authentication required or 7-day session expired.', 'SESSION_REQUIRED'),
+      },
+    },
+  },
+
+  '/courses/my-learning': {
+    get: {
+      tags: [TAG_LEARNING],
+      summary: 'Get authenticated participant My Learning dashboard (profile, Founder’s Next Move progress & transaction history)',
+      description:
+        'Returns the signed-in buyer’s participant profile (email + fullName from Stripe/enrollment), The Founder’s Next Move course progress (when purchased under the same email), all PAID and REFUNDED course payments with Stripe receipt links, and per-currency totalPaid (excluding refunds).',
+      security: customerSecurity,
+      responses: {
+        200: {
+          description: 'Participant My Learning snapshot',
+          content: {
+            'application/json': {
+              example: {
+                success: true,
+                data: {
+                  participant: { email: 'john@example.com', fullName: 'John Doe' },
+                  courses: [
+                    {
+                      slug: 'founders-next-move',
+                      lessonsCompleted: 2,
+                      lessonsTotal: 4,
+                      percent: 50,
+                      nextLesson: { key: 'stage-3', title: 'Prepare for Performance' },
+                      continueUrl: '/masterclass',
+                    },
+                  ],
+                  payments: [
+                    {
+                      id: 'pay_123',
+                      courseSlug: 'reset-by-discipline',
+                      status: 'PAID',
+                      amountMinor: 25000,
+                      currency: 'usd',
+                      paidAt: '2026-12-01T10:15:00.000Z',
+                      receiptUrl: 'https://pay.stripe.com/receipts/...',
+                      invoiceUrl: null,
+                    },
+                  ],
+                  totalPaid: [{ currency: 'usd', amountMinor: 25000 }],
+                },
+              },
+            },
+          },
+        },
+        401: errResp('Authentication required or 7-day session expired.', 'SESSION_REQUIRED'),
+        503: errResp('The service is temporarily busy. Please try again in a moment.', 'SERVICE_UNAVAILABLE'),
       },
     },
   },
@@ -705,7 +820,7 @@ export const coursesSwaggerPaths: Record<string, any> = {
       responses: {
         200: { description: '30-Day Plan draft saved' },
         401: errResp('Authentication required.', 'SESSION_REQUIRED'),
-        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+        403: errResp('Active course enrollment and completed closing step are required.', 'COURSE_NOT_COMPLETED'),
       },
     },
   },
@@ -725,7 +840,7 @@ export const coursesSwaggerPaths: Record<string, any> = {
       tags: [TAG_LEARNING],
       summary: 'Generate rule-based 30-Day Plan, audit consent, email PDF in EN/NL & schedule Day 30 reminder',
       description:
-        'Requires consent=true (logged to ConsentAuditLog) and q1-q10 (q6-q8 may be notApplicable). Replaces plan and moves single pending Day 30 reminder in ScheduledEmail.',
+        'Requires completed closing step (403 COURSE_NOT_COMPLETED otherwise), consent=true (logged to ConsentAuditLog), and q1-q10 (q6-q8 may be notApplicable). Replaces plan and moves single pending Day 30 reminder in ScheduledEmail.',
       security: customerSecurity,
       requestBody: jsonBody({
         type: 'object',
@@ -741,7 +856,7 @@ export const coursesSwaggerPaths: Record<string, any> = {
         200: { description: 'Rule-based 30-Day Plan generated, emailed, and Day 30 reminder queued' },
         400: errResp('Consent and all q1-q10 answers are required.', 'MISSING_REQUIRED_FIELDS'),
         401: errResp('Authentication required.', 'SESSION_REQUIRED'),
-        403: errResp('Active course enrollment is required.', 'COURSE_NOT_ENTITLED'),
+        403: errResp('Active course enrollment and completed closing step are required.', 'COURSE_NOT_COMPLETED'),
       },
     },
   },
@@ -796,7 +911,7 @@ export const coursesSwaggerPaths: Record<string, any> = {
       tags: [TAG_LEARNING],
       summary: 'Submit Day 30 review and optionally book 45-minute business session with Lionel',
       description:
-        'Requires q1-q9. When q9=yes, also requires topic, goal, and slotStart. Creates MasterclassBooking (courseKey=reset-by-discipline, sessionType=business_session), books GHL appointment, emails participant confirmation and full review to Lionel, or returns 409 SLOT_TAKEN.',
+        'Requires q1-q9. Automatically cancels any pending Day 30 reminder email once submitted. When q9=yes, also requires topic, goal, and slotStart. Creates MasterclassBooking (courseKey=reset-by-discipline, sessionType=business_session), books GHL appointment, emails participant confirmation and full review to Lionel, or returns 409 SLOT_TAKEN.',
       security: customerSecurity,
       requestBody: jsonBody({ type: 'object' }),
       responses: {
