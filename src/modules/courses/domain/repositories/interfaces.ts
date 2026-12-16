@@ -148,6 +148,11 @@ export interface IEnrollmentRepository {
 export interface IPaymentRepository {
   findByProviderSessionId(providerSessionId: string): Promise<PaymentEntity | null>;
   findByPaymentIntent(paymentIntentId: string): Promise<PaymentEntity[]>;
+  findOtherPaidPaymentByCourseAndEmail(
+    courseId: string,
+    email: string,
+    excludeProviderSessionId: string
+  ): Promise<PaymentEntity | null>;
   createOrUpdatePending(input: {
     enrollmentId: string;
     courseId: string;
@@ -176,6 +181,7 @@ export interface IPaymentRepository {
     paymentId: string;
     enrollmentId: string;
     status: PaymentStatus;
+    providerPaymentIntent?: string | null;
     amountRefundedMinor?: number;
     refundedAt?: Date | null;
     revokeAccess: boolean;

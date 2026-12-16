@@ -375,6 +375,47 @@ export class SmtpEmailAdapter implements IEmailDeliveryAdapter {
       }
     }
   }
+
+  async sendDuplicateRefundFailedAlert(input: {
+    email: string;
+    courseTitle: string;
+    courseSlug: string;
+    providerSessionId: string;
+    paymentIntentId: string | null;
+    amountMinor: number;
+    currency: string;
+  }): Promise<void> {
+    try {
+      const staffContactId = await this.ghlDeps.upsertContact({
+        email: INTERNAL_RECEIPT_EMAIL,
+        firstName: 'Leaders',
+        lastName: 'Performance',
+        tags: ['lp-staff', 'internal-notification', 'course-manual-refund-needed'],
+      });
+      if (!staffContactId) return;
+      const productName = resolveCourseProductDisplayName(input.courseTitle, input.courseSlug);
+      const amountFormatted = formatCoursePaymentAmount(input.amountMinor, input.currency) || `${input.amountMinor} ${input.currency}`;
+      const subject = `[Action Required: Manual Refund Needed] Duplicate ${productName} payment — ${input.email}`;
+      const html = `<div style="font-family:Inter,Arial,sans-serif;color:#111827;line-height:1.6;">
+        <h2 style="margin:0 0 12px;color:#b91c1c;">Automatic Duplicate Refund Failed — Manual Refund Required</h2>
+        <p>A duplicate Stripe payment was detected for a buyer who already owns <strong>${escapeHtml(productName)}</strong>, but the automatic Stripe refund did not succeed.</p>
+        <ul>
+          <li><strong>Buyer Email:</strong> ${escapeHtml(input.email)}</li>
+          <li><strong>Amount:</strong> ${escapeHtml(amountFormatted)}</li>
+          <li><strong>Stripe Session ID:</strong> ${escapeHtml(input.providerSessionId)}</li>
+          <li><strong>Stripe PaymentIntent ID:</strong> ${escapeHtml(input.paymentIntentId || 'N/A')}</li>
+        </ul>
+        <p>Please issue a manual refund in Stripe Dashboard for this PaymentIntent. The buyer's existing course access remains active.</p>
+      </div>`;
+      await this.ghlDeps.sendEmail(staffContactId, subject, html);
+      console.warn(`[Courses][Email] Manual-refund alert sent to ${INTERNAL_RECEIPT_EMAIL} for ${input.providerSessionId}`);
+    } catch (err: any) {
+      console.error(
+        `[Courses][Email] Failed to send manual-refund alert for ${input.providerSessionId}:`,
+        err instanceof Error ? err.message : String(err)
+      );
+    }
+  }
 }
 
 /**

@@ -319,6 +319,23 @@ export class PrismaPaymentRepository implements IPaymentRepository {
     return rows.map(mapPayment);
   }
 
+  async findOtherPaidPaymentByCourseAndEmail(
+    courseId: string,
+    email: string,
+    excludeProviderSessionId: string
+  ) {
+    const row = await this.prisma.coursePayment.findFirst({
+      where: {
+        courseId,
+        email: normalizeEmail(email),
+        status: 'PAID',
+        providerSessionId: { not: excludeProviderSessionId },
+      },
+      orderBy: { paidAt: 'asc' },
+    });
+    return row ? mapPayment(row) : null;
+  }
+
   async createOrUpdatePending(input: {
     enrollmentId: string;
     courseId: string;
@@ -395,6 +412,7 @@ export class PrismaPaymentRepository implements IPaymentRepository {
     paymentId: string;
     enrollmentId: string;
     status: PaymentStatus;
+    providerPaymentIntent?: string | null;
     amountRefundedMinor?: number;
     refundedAt?: Date | null;
     revokeAccess: boolean;
@@ -406,6 +424,7 @@ export class PrismaPaymentRepository implements IPaymentRepository {
         where: { id: input.paymentId },
         data: {
           status: input.status,
+          ...(input.providerPaymentIntent !== undefined ? { providerPaymentIntent: input.providerPaymentIntent } : {}),
           ...(input.amountRefundedMinor !== undefined ? { amountRefundedMinor: input.amountRefundedMinor } : {}),
           ...(input.refundedAt !== undefined ? { refundedAt: input.refundedAt } : {}),
         },

@@ -304,6 +304,18 @@ function createInMemoryHarness() {
     async findByPaymentIntent(pi) {
       return [...payments.values()].filter((p) => p.providerPaymentIntent === pi);
     },
+    async findOtherPaidPaymentByCourseAndEmail(courseId, email, excludeProviderSessionId) {
+      const clean = normalizeEmail(email);
+      return (
+        [...payments.values()].find(
+          (p) =>
+            p.courseId === courseId &&
+            normalizeEmail(p.email) === clean &&
+            p.status === 'PAID' &&
+            p.providerSessionId !== excludeProviderSessionId
+        ) ?? null
+      );
+    },
     async createOrUpdatePending(input) {
       const existing = [...payments.values()].find((p) => p.providerSessionId === input.providerSessionId);
       const now = new Date();
@@ -367,7 +379,11 @@ function createInMemoryHarness() {
     },
     async updatePaymentAndRevokeTx(input) {
       const pay = payments.get(input.paymentId)!;
-      payments.set(pay.id, { ...pay, status: input.status });
+      payments.set(pay.id, {
+        ...pay,
+        status: input.status,
+        ...(input.providerPaymentIntent !== undefined ? { providerPaymentIntent: input.providerPaymentIntent } : {}),
+      });
       const enr = enrollments.get(input.enrollmentId)!;
       if (input.revokeAccess) {
         enrollments.set(enr.id, {
@@ -599,12 +615,16 @@ function createInMemoryHarness() {
     mediaAuthCacheTtlMs: 60_000,
   };
 
+  const refundFailedAlerts: Array<Record<string, unknown>> = [];
   const emailAdapter: IEmailDeliveryAdapter = {
     async sendOtpCodeEmail({ to, code }) {
       sentOtpCodes.push({ to, code });
     },
     async sendEnrollmentConfirmationEmail(payload) {
       sentConfirmations.push(payload);
+    },
+    async sendDuplicateRefundFailedAlert(payload) {
+      refundFailedAlerts.push(payload as unknown as Record<string, unknown>);
     },
   };
 
@@ -686,6 +706,7 @@ function createInMemoryHarness() {
 
   const checkoutCalls: Array<Record<string, unknown>> = [];
   const refundCalls: Array<{ paymentIntentId: string; reason?: string }> = [];
+  let shouldFailRefund = false;
   const ghlTagCalls: Array<Record<string, unknown>> = [];
   const mockRetrievedSessions = new Map<string, any>();
 
@@ -706,6 +727,9 @@ function createInMemoryHarness() {
     },
     async refundPaymentIntent(paymentIntentId, reason) {
       refundCalls.push({ paymentIntentId, reason });
+      if (shouldFailRefund) {
+        return { refunded: false, refundId: null, status: null };
+      }
       return {
         refunded: true,
         refundId: `re_mock_${refundCalls.length}`,
@@ -940,6 +964,10 @@ function createInMemoryHarness() {
     bookingEmails,
     checkoutCalls,
     refundCalls,
+    refundFailedAlerts,
+    setShouldFailRefund: (v: boolean) => {
+      shouldFailRefund = v;
+    },
     ghlTagCalls,
     sentOtpCodes,
     sentConfirmations,
@@ -3068,5 +3096,172 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     } finally {
       enrollmentRepo.listActiveByEmail = origListActive;
     }
+
+    // 7. Race-condition safety (Issue 1): if enrollment is already ACTIVE before payment row exists
+    // (simulating confirm A + webhook B racing on a buyer's FIRST purchase), first payment is NEVER refunded!
+    await enrollmentRepo.upsertEnrollment({
+      courseId,
+      email: 'race.buyer@example.com',
+      fullName: 'Race Buyer',
+      status: 'ACTIVE',
+      source: 'STRIPE',
+      accessGranted: true,
+      enrolledAt: new Date(),
+    });
+    const raceRefundsBefore = refundCalls.length;
+    const raceRes = await mod.webhookUseCase.handleCheckoutCompleted({
+      providerSessionId: 'cs_test_race_first_1',
+      paymentIntentId: 'pi_race_first_1',
+      amountTotal: 25000,
+      currency: 'usd',
+      livemode: false,
+      metadataCourseId: courseId,
+      metadataCourseSlug: 'reset-by-discipline',
+      paymentStatus: 'paid',
+      customerEmail: 'race.buyer@example.com',
+      customerName: 'Race Buyer',
+      paidAt: new Date(),
+    });
+    expect(raceRes.alreadyOwned).toBe(false);
+    expect(raceRes.refunded).toBe(false);
+    expect(refundCalls).toHaveLength(raceRefundsBefore);
+
+    // 8. Stripe charge.refunded webhook for the earlier duplicate refund must NOT revoke existing ACTIVE access
+    await mod.webhookUseCase.handleRefundOrDispute({
+      paymentIntentId: 'pi_nl_dup_2',
+      kind: 'REFUND',
+      amountRefundedMinor: 25000,
+      fullyRefunded: true,
+    });
+    const dutchEnrAfterChargeWebhook = await enrollmentRepo.findByCourseAndEmail(courseId, 'dutch.buyer@example.com');
+    expect(dutchEnrAfterChargeWebhook?.status).toBe('ACTIVE');
+    expect(dutchEnrAfterChargeWebhook?.accessGranted).toBe(true);
+  });
+
+  it('keeps failed duplicate Stripe refunds as PAID, alerts ops, preserves refunded=false across refreshes, and succeeds on retry', async () => {
+    const {
+      app,
+      payments,
+      refundCalls,
+      refundFailedAlerts,
+      setShouldFailRefund,
+      mockRetrievedSessions,
+    } = createInMemoryHarness();
+
+    const created = await request(app)
+      .post('/api/v1/admin/courses')
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        slug: 'reset-by-discipline',
+        title: 'Reset by Discipline Masterclass',
+        description: 'Recorded executive masterclass by Lionel Eersteling',
+        priceMinor: 25000,
+        currency: 'usd',
+        accessType: 'PAID',
+      })
+      .expect(201);
+    const courseId = created.body.data.id;
+    const sec = await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/sections`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ sectionKey: 'orientation', title: 'Orientation', sortOrder: 1 })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/sections/${sec.body.data.id}/videos`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        videoKey: 'welcome',
+        title: 'Welcome',
+        providerVideoRef: 'courses/reset/welcome.mp4',
+        durationSeconds: 180,
+        sortOrder: 1,
+        isPreview: false,
+      })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/publish`)
+      .set('x-staff-token', 'lionel-admin')
+      .expect(200);
+
+    // First legitimate purchase
+    mockRetrievedSessions.set('cs_test_failref_1', {
+      providerSessionId: 'cs_test_failref_1',
+      paymentStatus: 'paid',
+      paymentIntentId: 'pi_failref_1',
+      amountTotal: 25000,
+      currency: 'usd',
+      livemode: false,
+      metadataCourseId: courseId,
+      metadataCourseSlug: 'reset-by-discipline',
+      metadataEnrollmentId: null,
+      metadataLocale: 'en',
+      metadataLeadSource: 'website',
+      attribution: null,
+      customerEmail: 'retry.buyer@example.com',
+      customerName: 'Retry Buyer',
+      paidAt: new Date(),
+      transactionId: 'ch_failref_1',
+      receiptNumber: null,
+      receiptUrl: null,
+    });
+    await request(app)
+      .get('/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=cs_test_failref_1')
+      .expect(200);
+
+    // Second duplicate purchase while Stripe refund API fails
+    setShouldFailRefund(true);
+    mockRetrievedSessions.set('cs_test_failref_2', {
+      providerSessionId: 'cs_test_failref_2',
+      paymentStatus: 'paid',
+      paymentIntentId: 'pi_failref_2',
+      amountTotal: 25000,
+      currency: 'usd',
+      livemode: false,
+      metadataCourseId: courseId,
+      metadataCourseSlug: 'reset-by-discipline',
+      metadataEnrollmentId: null,
+      metadataLocale: 'en',
+      metadataLeadSource: 'website',
+      attribution: null,
+      customerEmail: 'retry.buyer@example.com',
+      customerName: 'Retry Buyer',
+      paidAt: new Date(),
+      transactionId: 'ch_failref_2',
+      receiptNumber: null,
+      receiptUrl: null,
+    });
+
+    const fail1 = await request(app)
+      .get('/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=cs_test_failref_2')
+      .expect(200);
+    expect(fail1.body.alreadyOwned).toBe(true);
+    expect(fail1.body.refunded).toBe(false);
+    expect(fail1.body.paymentStatus).toBe('paid');
+    expect(refundFailedAlerts).toHaveLength(1);
+
+    // DB row MUST remain PAID (not falsely marked REFUNDED)
+    const pay2Row = [...payments.values()].find((p) => p.providerSessionId === 'cs_test_failref_2');
+    expect(pay2Row?.status).toBe('PAID');
+
+    // Refreshing while Stripe refund still fails MUST still report refunded: false (never flips to true!)
+    const fail2 = await request(app)
+      .get('/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=cs_test_failref_2')
+      .expect(200);
+    expect(fail2.body.alreadyOwned).toBe(true);
+    expect(fail2.body.refunded).toBe(false);
+    expect(fail2.body.paymentStatus).toBe('paid');
+    expect(refundFailedAlerts).toHaveLength(1); // No duplicate ops alert spam on refresh
+
+    // When Stripe recovers on next retry, same PaymentIntent is refunded and DB row updates to REFUNDED
+    setShouldFailRefund(false);
+    const recovered = await request(app)
+      .get('/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=cs_test_failref_2')
+      .expect(200);
+    expect(recovered.body.alreadyOwned).toBe(true);
+    expect(recovered.body.refunded).toBe(true);
+    expect(recovered.body.paymentStatus).toBe('refunded');
+    expect(refundCalls[refundCalls.length - 1]).toEqual({ paymentIntentId: 'pi_failref_2', reason: 'duplicate' });
+    const pay2After = [...payments.values()].find((p) => p.providerSessionId === 'cs_test_failref_2');
+    expect(pay2After?.status).toBe('REFUNDED');
   });
 });

@@ -264,13 +264,18 @@ export class HandleCoursePaymentWebhookUseCase {
       return { handled: true, message: 'Ignored test-mode checkout in live production environment' };
     }
 
-    // If this exact providerSessionId was already automatically refunded as a duplicate, return idempotently
+    // If this exact providerSessionId was already refunded, return idempotently with accurate alreadyOwned state
     if (payment && payment.status === 'REFUNDED') {
+      const otherPaid = await this.paymentRepo.findOtherPaidPaymentByCourseAndEmail(
+        payment.courseId,
+        payment.email,
+        input.providerSessionId
+      );
       return {
         handled: true,
-        alreadyOwned: true,
+        alreadyOwned: Boolean(otherPaid),
         refunded: true,
-        message: 'Duplicate purchase already refunded',
+        message: otherPaid ? 'Duplicate purchase already refunded' : 'Payment already refunded',
       };
     }
 
@@ -296,8 +301,6 @@ export class HandleCoursePaymentWebhookUseCase {
       ? new Date(now.getTime() + course.accessDurationDays * 86_400_000)
       : null;
 
-    let alreadyHadActiveEntitlement = Boolean(enrollment && hasActiveEntitlement(enrollment));
-
     // Guest-first Stripe Checkout: resolve or create enrollment using Stripe-collected customer details
     if (!enrollment) {
       const rawEmail = input.customerEmail?.trim();
@@ -309,9 +312,8 @@ export class HandleCoursePaymentWebhookUseCase {
         course.id,
         normalizedEmail
       );
-      alreadyHadActiveEntitlement = Boolean(existingEnrollment && hasActiveEntitlement(existingEnrollment));
 
-      if (alreadyHadActiveEntitlement && existingEnrollment) {
+      if (existingEnrollment && hasActiveEntitlement(existingEnrollment)) {
         enrollment = existingEnrollment;
       } else {
         enrollment = await this.enrollmentRepo.upsertEnrollment({
@@ -353,29 +355,69 @@ export class HandleCoursePaymentWebhookUseCase {
     // are guaranteed idempotent without blocking legitimate new purchases.
     const wasAlreadyPaid = Boolean(payment) && activePayment.status === 'PAID';
 
-    // Duplicate purchase protection (Point 1):
-    // If this is a brand-new checkout session for an email that ALREADY owns an active entitlement
-    // to this same course, automatically refund the duplicate PaymentIntent, mark this payment REFUNDED
-    // (without revoking their existing course access!), and skip purchase email / GHL tagging.
-    if (!wasAlreadyPaid && alreadyHadActiveEntitlement) {
+    // Race-safe duplicate purchase check:
+    // Treat this checkout session as a duplicate ONLY when the same (courseId, email) already has
+    // another PAID payment with a DIFFERENT providerSessionId. This guarantees a concurrent
+    // /checkout/confirm + Stripe webhook race on a buyer's first purchase can NEVER falsely refund it.
+    const otherPaidPayment = await this.paymentRepo.findOtherPaidPaymentByCourseAndEmail(
+      course.id,
+      enrollment.email,
+      input.providerSessionId
+    );
+
+    if (otherPaidPayment) {
       let refunded = false;
       if (input.paymentIntentId && this.paymentAdapter.refundPaymentIntent) {
         const res = await this.paymentAdapter.refundPaymentIntent(input.paymentIntentId, 'duplicate');
         refunded = res.refunded;
       }
+
+      if (refunded) {
+        await this.paymentRepo.updatePaymentAndRevokeTx({
+          paymentId: activePayment.id,
+          enrollmentId: enrollment.id,
+          status: 'REFUNDED',
+          providerPaymentIntent: input.paymentIntentId,
+          amountRefundedMinor: amountMinor,
+          refundedAt: now,
+          revokeAccess: false,
+        });
+        return {
+          handled: true,
+          alreadyOwned: true,
+          refunded: true,
+          message: 'Duplicate purchase automatically refunded; existing course access preserved.',
+        };
+      }
+
+      // Stripe refund failed: DO NOT mark as REFUNDED. Keep the payment recorded as PAID so our DB
+      // accurately reflects Stripe's state, retries re-attempt the refund with the same idempotency
+      // key, and ops receives an immediate manual-refund alert.
       await this.paymentRepo.updatePaymentAndRevokeTx({
         paymentId: activePayment.id,
         enrollmentId: enrollment.id,
-        status: 'REFUNDED',
-        amountRefundedMinor: amountMinor,
-        refundedAt: now,
+        status: 'PAID',
+        providerPaymentIntent: input.paymentIntentId,
         revokeAccess: false,
       });
+      if (!wasAlreadyPaid) {
+        await this.emailAdapter
+          .sendDuplicateRefundFailedAlert?.({
+            email: enrollment.email,
+            courseTitle: course.title,
+            courseSlug: course.slug,
+            providerSessionId: input.providerSessionId,
+            paymentIntentId: input.paymentIntentId,
+            amountMinor,
+            currency,
+          })
+          .catch(() => undefined);
+      }
       return {
         handled: true,
         alreadyOwned: true,
-        refunded,
-        message: 'Duplicate purchase automatically refunded; existing course access preserved.',
+        refunded: false,
+        message: 'Duplicate purchase detected; automatic Stripe refund failed and ops was notified.',
       };
     }
 
@@ -444,16 +486,24 @@ export class HandleCoursePaymentWebhookUseCase {
 
     for (const payment of payments) {
       if (input.kind === 'REFUND') {
+        // Never revoke course access if the buyer still has another PAID payment for this course
+        // (e.g. when Stripe sends charge.refunded after our automatic duplicate-purchase refund).
+        const otherPaid = await this.paymentRepo.findOtherPaidPaymentByCourseAndEmail(
+          payment.courseId,
+          payment.email,
+          payment.providerSessionId
+        );
+        const shouldRevoke = Boolean(input.fullyRefunded) && !otherPaid;
         await this.paymentRepo.updatePaymentAndRevokeTx({
           paymentId: payment.id,
           enrollmentId: payment.enrollmentId,
           status: input.fullyRefunded ? 'REFUNDED' : payment.status,
           amountRefundedMinor: input.amountRefundedMinor,
           refundedAt: new Date(),
-          revokeAccess: Boolean(input.fullyRefunded),
-          revokedReason: input.fullyRefunded ? 'stripe_refund' : undefined,
+          revokeAccess: shouldRevoke,
+          revokedReason: shouldRevoke ? 'stripe_refund' : undefined,
         });
-        if (input.fullyRefunded) {
+        if (shouldRevoke) {
           this.mediaCache?.invalidateUserAuth(payment.email);
         }
       } else if (input.kind === 'DISPUTE_CREATED') {
@@ -730,7 +780,9 @@ export class ConfirmCourseCheckoutUseCase {
       alreadyOwned,
       refunded,
       headline: alreadyOwned
-        ? "You already have this course — we've automatically refunded this duplicate payment."
+        ? refunded
+          ? "You already have this course — we've automatically refunded this duplicate payment."
+          : 'You already have this course — we could not process the automatic refund, so our team has been notified to refund you manually.'
         : 'Payment confirmed — your Reset by Discipline course is ready.',
       productName,
       courseSlug: course.slug,
@@ -738,7 +790,7 @@ export class ConfirmCourseCheckoutUseCase {
       customerEmail,
       amountMinor: session.amountTotal ?? course.priceMinor,
       currency: (session.currency || course.currency || 'USD').toUpperCase(),
-      paymentStatus: alreadyOwned ? 'refunded' : 'paid',
+      paymentStatus: alreadyOwned && refunded ? 'refunded' : 'paid',
       transactionReference:
         session.transactionId || session.paymentIntentId || session.providerSessionId,
       purchaseDate: paidAt.toISOString(),

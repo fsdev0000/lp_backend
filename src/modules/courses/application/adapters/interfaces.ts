@@ -22,6 +22,16 @@ export interface IEmailDeliveryAdapter {
     receiptUrl?: string | null;
     sendInternalCopy?: boolean;
   }): Promise<void>;
+
+  sendDuplicateRefundFailedAlert?(input: {
+    email: string;
+    courseTitle: string;
+    courseSlug: string;
+    providerSessionId: string;
+    paymentIntentId: string | null;
+    amountMinor: number;
+    currency: string;
+  }): Promise<void>;
 }
 
 export interface MediaStreamResult {
