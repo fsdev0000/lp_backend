@@ -151,7 +151,8 @@ export interface IPaymentRepository {
   findOtherPaidPaymentByCourseAndEmail(
     courseId: string,
     email: string,
-    excludeProviderSessionId: string
+    excludeProviderSessionId: string,
+    createdBefore?: Date
   ): Promise<PaymentEntity | null>;
   createOrUpdatePending(input: {
     enrollmentId: string;

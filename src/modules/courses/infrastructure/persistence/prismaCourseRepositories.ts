@@ -322,7 +322,8 @@ export class PrismaPaymentRepository implements IPaymentRepository {
   async findOtherPaidPaymentByCourseAndEmail(
     courseId: string,
     email: string,
-    excludeProviderSessionId: string
+    excludeProviderSessionId: string,
+    createdBefore?: Date
   ) {
     const row = await this.prisma.coursePayment.findFirst({
       where: {
@@ -330,8 +331,9 @@ export class PrismaPaymentRepository implements IPaymentRepository {
         email: normalizeEmail(email),
         status: 'PAID',
         providerSessionId: { not: excludeProviderSessionId },
+        ...(createdBefore ? { createdAt: { lt: createdBefore } } : {}),
       },
-      orderBy: { paidAt: 'asc' },
+      orderBy: { createdAt: 'asc' },
     });
     return row ? mapPayment(row) : null;
   }

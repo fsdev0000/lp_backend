@@ -357,12 +357,15 @@ export class HandleCoursePaymentWebhookUseCase {
 
     // Race-safe duplicate purchase check:
     // Treat this checkout session as a duplicate ONLY when the same (courseId, email) already has
-    // another PAID payment with a DIFFERENT providerSessionId. This guarantees a concurrent
-    // /checkout/confirm + Stripe webhook race on a buyer's first purchase can NEVER falsely refund it.
+    // an EARLIER PAID payment (createdAt < activePayment.createdAt) with a DIFFERENT providerSessionId.
+    // This guarantees:
+    //  1) A concurrent /checkout/confirm + Stripe webhook race on a buyer's first purchase can NEVER falsely refund it.
+    //  2) Revisiting the original (earliest) purchase S1 while a failed-refund duplicate S2 is still PAID can NEVER refund S1.
     const otherPaidPayment = await this.paymentRepo.findOtherPaidPaymentByCourseAndEmail(
       course.id,
       enrollment.email,
-      input.providerSessionId
+      input.providerSessionId,
+      activePayment.createdAt
     );
 
     if (otherPaidPayment) {

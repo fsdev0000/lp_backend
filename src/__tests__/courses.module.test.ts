@@ -297,6 +297,7 @@ function createInMemoryHarness() {
     },
   };
 
+  let lastPaymentCreatedAtMs = 0;
   const paymentRepo: IPaymentRepository = {
     async findByProviderSessionId(sid) {
       return [...payments.values()].find((p) => p.providerSessionId === sid) ?? null;
@@ -304,7 +305,7 @@ function createInMemoryHarness() {
     async findByPaymentIntent(pi) {
       return [...payments.values()].filter((p) => p.providerPaymentIntent === pi);
     },
-    async findOtherPaidPaymentByCourseAndEmail(courseId, email, excludeProviderSessionId) {
+    async findOtherPaidPaymentByCourseAndEmail(courseId, email, excludeProviderSessionId, createdBefore) {
       const clean = normalizeEmail(email);
       return (
         [...payments.values()].find(
@@ -312,13 +313,16 @@ function createInMemoryHarness() {
             p.courseId === courseId &&
             normalizeEmail(p.email) === clean &&
             p.status === 'PAID' &&
-            p.providerSessionId !== excludeProviderSessionId
+            p.providerSessionId !== excludeProviderSessionId &&
+            (!createdBefore || p.createdAt.getTime() < createdBefore.getTime())
         ) ?? null
       );
     },
     async createOrUpdatePending(input) {
       const existing = [...payments.values()].find((p) => p.providerSessionId === input.providerSessionId);
-      const now = new Date();
+      const nowMs = Math.max(Date.now(), lastPaymentCreatedAtMs + 1);
+      lastPaymentCreatedAtMs = nowMs;
+      const now = new Date(nowMs);
       const row: PaymentEntity = existing
         ? { ...existing, amountMinor: input.amountMinor, currency: input.currency, updatedAt: now }
         : {
@@ -3251,6 +3255,18 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     expect(fail2.body.refunded).toBe(false);
     expect(fail2.body.paymentStatus).toBe('paid');
     expect(refundFailedAlerts).toHaveLength(1); // No duplicate ops alert spam on refresh
+
+    // Revisiting the FIRST purchase (S1) while failed-refund duplicate S2 is still PAID must NEVER refund S1!
+    const refundCallsBeforeS1Revisit = refundCalls.length;
+    const revisitS1 = await request(app)
+      .get('/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=cs_test_failref_1')
+      .expect(200);
+    expect(revisitS1.body.alreadyOwned).toBe(false);
+    expect(revisitS1.body.refunded).toBe(false);
+    expect(revisitS1.body.paymentStatus).toBe('paid');
+    expect(refundCalls).toHaveLength(refundCallsBeforeS1Revisit);
+    const pay1Row = [...payments.values()].find((p) => p.providerSessionId === 'cs_test_failref_1');
+    expect(pay1Row?.status).toBe('PAID');
 
     // When Stripe recovers on next retry, same PaymentIntent is refunded and DB row updates to REFUNDED
     setShouldFailRefund(false);
