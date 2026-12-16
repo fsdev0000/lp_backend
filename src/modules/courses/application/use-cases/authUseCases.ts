@@ -32,10 +32,14 @@ async function assertHasAnyActiveCoursePurchase(
   const activeCourses = await enrollmentRepo.listActiveByEmail(email);
   if (activeCourses.length > 0) return;
 
-  // Also allow buyers of The Founder's Next Move (stored in masterclass_enrollments)
+  // Also allow buyers of The Founder's Next Move (fast DB-only check — zero Stripe calls!)
   if (myLearningAdapter) {
-    const snapshot = await myLearningAdapter.loadParticipantLearningSnapshot(email);
-    if (snapshot.foundersNextMove) return;
+    if (myLearningAdapter.hasActiveMasterclassEnrollment) {
+      if (await myLearningAdapter.hasActiveMasterclassEnrollment(email)) return;
+    } else {
+      const snapshot = await myLearningAdapter.loadParticipantLearningSnapshot(email);
+      if (snapshot.foundersNextMove) return;
+    }
   }
 
   throw new CourseNotEntitledError(

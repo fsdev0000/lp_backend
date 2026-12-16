@@ -685,6 +685,7 @@ function createInMemoryHarness() {
   };
 
   const checkoutCalls: Array<Record<string, unknown>> = [];
+  const refundCalls: Array<{ paymentIntentId: string; reason?: string }> = [];
   const ghlTagCalls: Array<Record<string, unknown>> = [];
   const mockRetrievedSessions = new Map<string, any>();
 
@@ -702,6 +703,14 @@ function createInMemoryHarness() {
     },
     async retrieveCheckoutSession(sessionId) {
       return mockRetrievedSessions.get(sessionId) ?? null;
+    },
+    async refundPaymentIntent(paymentIntentId, reason) {
+      refundCalls.push({ paymentIntentId, reason });
+      return {
+        refunded: true,
+        refundId: `re_mock_${refundCalls.length}`,
+        status: 'succeeded',
+      };
     },
   };
 
@@ -869,6 +878,7 @@ function createInMemoryHarness() {
   };
 
   const mockMyLearningSnapshots = new Map<string, any>();
+  const myLearningAdapterCalls = { snapshot: 0, fastCheck: 0 };
 
   const mod = createCoursesModule({
     config,
@@ -887,7 +897,13 @@ function createInMemoryHarness() {
     ghlAdapter,
     resetAfterCourseAdapter,
     myLearningAdapter: {
+      async hasActiveMasterclassEnrollment(email) {
+        myLearningAdapterCalls.fastCheck += 1;
+        const snap = mockMyLearningSnapshots.get(normalizeEmail(email));
+        return Boolean(snap?.foundersNextMove);
+      },
       async loadParticipantLearningSnapshot(email) {
+        myLearningAdapterCalls.snapshot += 1;
         return (
           mockMyLearningSnapshots.get(normalizeEmail(email)) ?? {
             fullName: null,
@@ -923,12 +939,16 @@ function createInMemoryHarness() {
     repoCalls,
     bookingEmails,
     checkoutCalls,
+    refundCalls,
     ghlTagCalls,
     sentOtpCodes,
     sentConfirmations,
     enrollments,
+    payments,
+    enrollmentRepo,
     mockRetrievedSessions,
     mockMyLearningSnapshots,
+    myLearningAdapterCalls,
   };
 }
 
@@ -2847,5 +2867,206 @@ describe('Founder-Led Courses Module — Full End-to-End & Security Verification
     expect(doneRes.body.data.courses[0].percent).toBe(100);
     expect(doneRes.body.data.courses[0].nextLesson).toBeNull();
     expect(doneRes.body.data.totalPaid).toEqual([]);
+  });
+
+  it('auto-refunds duplicate purchases, deduplicates confirmation sessions, returns 404 for unknown session_id, preserves leadSource & NL email links, returns 503 on DB timeout, and uses fast OTP check', async () => {
+    const {
+      app,
+      mod,
+      sessions,
+      enrollments,
+      payments,
+      enrollmentRepo,
+      refundCalls,
+      sentConfirmations,
+      ghlTagCalls,
+      mockRetrievedSessions,
+      mockMyLearningSnapshots,
+      myLearningAdapterCalls,
+    } = createInMemoryHarness();
+
+    const created = await request(app)
+      .post('/api/v1/admin/courses')
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        slug: 'reset-by-discipline',
+        title: 'Reset by Discipline Masterclass',
+        description: 'Recorded executive masterclass by Lionel Eersteling',
+        priceMinor: 25000,
+        currency: 'usd',
+        accessType: 'PAID',
+      })
+      .expect(201);
+    const courseId = created.body.data.id;
+    const sec = await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/sections`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({ sectionKey: 'orientation', title: 'Orientation', sortOrder: 1 })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/sections/${sec.body.data.id}/videos`)
+      .set('x-staff-token', 'lionel-admin')
+      .send({
+        videoKey: 'welcome',
+        title: 'Welcome',
+        providerVideoRef: 'courses/reset/welcome.mp4',
+        durationSeconds: 180,
+        sortOrder: 1,
+        isPreview: false,
+      })
+      .expect(201);
+    await request(app)
+      .post(`/api/v1/admin/courses/${courseId}/publish`)
+      .set('x-staff-token', 'lionel-admin')
+      .expect(200);
+
+    // 1. Unknown Stripe session_id returns 404 NOT_FOUND (never 500)
+    const missingRes = await request(app)
+      .get('/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=cs_test_doesnotexist123')
+      .expect(404);
+    expect(missingRes.body.error).toBe('NOT_FOUND');
+
+    // 2. First guest purchase in Dutch with custom leadSource ('linkedin_ad')
+    const firstSessionId = 'cs_test_nl_first_1';
+    mockRetrievedSessions.set(firstSessionId, {
+      providerSessionId: firstSessionId,
+      paymentStatus: 'paid',
+      paymentIntentId: 'pi_nl_first_1',
+      amountTotal: 25000,
+      currency: 'usd',
+      livemode: false,
+      metadataCourseId: courseId,
+      metadataCourseSlug: 'reset-by-discipline',
+      metadataEnrollmentId: null,
+      metadataLocale: 'nl',
+      metadataLeadSource: 'linkedin_ad',
+      attribution: { utm_source: 'linkedin' },
+      customerEmail: 'dutch.buyer@example.com',
+      customerName: 'Jan de Vries',
+      paidAt: new Date(),
+      transactionId: 'ch_nl_first_1',
+      receiptNumber: 'NL-1001',
+      receiptUrl: 'https://pay.stripe.com/receipts/nl_1',
+    });
+
+    const firstConfirm = await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=${firstSessionId}`)
+      .expect(200);
+    expect(firstConfirm.body.confirmed).toBe(true);
+    expect(firstConfirm.body.alreadyOwned).toBe(false);
+    expect(firstConfirm.body.refunded).toBe(false);
+    expect(firstConfirm.body.sessionCreated).toBe(true);
+    expect(firstConfirm.body.courseUrl).toBe('/nl/courses/reset-by-discipline/learn');
+
+    // Verify leadSource preserved & Dutch courseUrl in purchase confirmation email
+    const savedEnrollment = Array.from(enrollments.values()).find((e) => e.email === 'dutch.buyer@example.com');
+    expect(savedEnrollment?.leadSource).toBe('linkedin_ad');
+    expect(sentConfirmations).toHaveLength(1);
+    expect(sentConfirmations[0].courseUrl).toBe('https://leadersperformance.ae/nl/courses/reset-by-discipline/learn');
+
+    // 3. Refreshing /checkout/confirm multiple times must NOT create extra course_sessions rows
+    const sessionCountAfterFirst = sessions.size;
+    expect(sessionCountAfterFirst).toBe(1);
+    const refresh1 = await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=${firstSessionId}`)
+      .expect(200);
+    expect(refresh1.body.sessionCreated).toBe(false);
+    expect(sessions.size).toBe(1);
+    const refresh2 = await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=${firstSessionId}`)
+      .expect(200);
+    expect(refresh2.body.sessionCreated).toBe(false);
+    expect(sessions.size).toBe(1);
+
+    // 4. Same email pays again in a second Stripe Checkout session (e.g. logged out on another device)
+    const duplicateSessionId = 'cs_test_nl_dup_2';
+    mockRetrievedSessions.set(duplicateSessionId, {
+      providerSessionId: duplicateSessionId,
+      paymentStatus: 'paid',
+      paymentIntentId: 'pi_nl_dup_2',
+      amountTotal: 25000,
+      currency: 'usd',
+      livemode: false,
+      metadataCourseId: courseId,
+      metadataCourseSlug: 'reset-by-discipline',
+      metadataEnrollmentId: null,
+      metadataLocale: 'nl',
+      metadataLeadSource: 'website',
+      attribution: null,
+      customerEmail: 'DUTCH.BUYER@example.com',
+      customerName: 'Jan de Vries',
+      paidAt: new Date(),
+      transactionId: 'ch_nl_dup_2',
+      receiptNumber: 'NL-1002',
+      receiptUrl: 'https://pay.stripe.com/receipts/nl_2',
+    });
+
+    const dupConfirm = await request(app)
+      .get(`/api/v1/courses/reset-by-discipline/checkout/confirm?session_id=${duplicateSessionId}`)
+      .expect(200);
+
+    expect(dupConfirm.body.confirmed).toBe(true);
+    expect(dupConfirm.body.alreadyOwned).toBe(true);
+    expect(dupConfirm.body.refunded).toBe(true);
+    expect(dupConfirm.body.paymentStatus).toBe('refunded');
+    expect(refundCalls).toHaveLength(1);
+    expect(refundCalls[0]).toEqual({ paymentIntentId: 'pi_nl_dup_2', reason: 'duplicate' });
+    // Existing enrollment stays ACTIVE & no duplicate purchase email / GHL tag was sent
+    expect(savedEnrollment?.status).toBe('ACTIVE');
+    expect(savedEnrollment?.accessGranted).toBe(true);
+    expect(sentConfirmations).toHaveLength(1);
+    expect(ghlTagCalls).toHaveLength(1); // Only from the first purchase, none from duplicate
+    const dupPaymentRow = Array.from(payments.values()).find((p) => p.providerSessionId === duplicateSessionId);
+    expect(dupPaymentRow?.status).toBe('REFUNDED');
+
+    // Webhook arriving afterwards for the same duplicate session is idempotent (no second refund!)
+    const dupWebhook = await mod.webhookUseCase.handleCheckoutCompleted({
+      providerSessionId: duplicateSessionId,
+      paymentIntentId: 'pi_nl_dup_2',
+      amountTotal: 25000,
+      currency: 'usd',
+      livemode: false,
+      metadataCourseId: courseId,
+      metadataCourseSlug: 'reset-by-discipline',
+      paymentStatus: 'paid',
+      customerEmail: 'dutch.buyer@example.com',
+      customerName: 'Jan de Vries',
+      paidAt: new Date(),
+    });
+    expect(dupWebhook.alreadyOwned).toBe(true);
+    expect(refundCalls).toHaveLength(1);
+
+    // 5. Fast DB-only OTP entitlement check for Founder's Next Move buyer (0 snapshot/Stripe calls)
+    mockMyLearningSnapshots.set('fnm.fast@example.com', {
+      fullName: 'Fast Buyer',
+      foundersNextMove: { courseProgress: 25, currentStage: 2, submissionStatus: 'draft' },
+      payments: [],
+    });
+    const snapsBefore = myLearningAdapterCalls.snapshot;
+    const fastBefore = myLearningAdapterCalls.fastCheck;
+    await request(app)
+      .post('/api/v1/courses/auth/request-otp')
+      .send({ email: 'fnm.fast@example.com' })
+      .expect(200);
+    expect(myLearningAdapterCalls.fastCheck).toBe(fastBefore + 1);
+    expect(myLearningAdapterCalls.snapshot).toBe(snapsBefore);
+
+    // 6. Transient Prisma DB timeout returns 503 SERVICE_UNAVAILABLE (not 500)
+    const origListActive = enrollmentRepo.listActiveByEmail.bind(enrollmentRepo);
+    enrollmentRepo.listActiveByEmail = async () => {
+      const err = new Error('Timed out fetching a new connection from the connection pool');
+      (err as any).code = 'P2024';
+      throw err;
+    };
+    try {
+      const busyRes = await request(app)
+        .post('/api/v1/courses/auth/request-otp')
+        .send({ email: 'fnm.fast@example.com' })
+        .expect(503);
+      expect(busyRes.body.error).toBe('SERVICE_UNAVAILABLE');
+      expect(busyRes.body.message).toContain('try again');
+    } finally {
+      enrollmentRepo.listActiveByEmail = origListActive;
+    }
   });
 });

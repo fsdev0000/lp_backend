@@ -426,6 +426,8 @@ async function handleCheckoutSessionSuccess(
         metadataEnrollmentId: session.metadata?.enrollmentId,
         metadataCourseId: session.metadata?.courseId,
         metadataCourseSlug: session.metadata?.courseSlug,
+        metadataLocale: session.metadata?.locale === 'nl' ? 'nl' : 'en',
+        metadataLeadSource: session.metadata?.source || session.metadata?.leadSource || null,
         paymentStatus: session.payment_status ?? null,
         customerEmail: session.customer_details?.email || session.customer_email || null,
         customerName: session.customer_details?.name || null,

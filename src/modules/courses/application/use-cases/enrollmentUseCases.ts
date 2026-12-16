@@ -235,6 +235,8 @@ export class HandleCoursePaymentWebhookUseCase {
     metadataEnrollmentId?: string;
     metadataCourseId?: string;
     metadataCourseSlug?: string;
+    metadataLocale?: 'en' | 'nl' | null;
+    metadataLeadSource?: string | null;
     paymentStatus?: string | null;
     customerEmail?: string | null;
     customerName?: string | null;
@@ -243,7 +245,7 @@ export class HandleCoursePaymentWebhookUseCase {
     transactionId?: string | null;
     receiptNumber?: string | null;
     receiptUrl?: string | null;
-  }): Promise<{ handled: boolean; message: string }> {
+  }): Promise<{ handled: boolean; message: string; alreadyOwned?: boolean; refunded?: boolean }> {
     const payment = await this.paymentRepo.findByProviderSessionId(input.providerSessionId);
     if (
       !payment &&
@@ -260,6 +262,16 @@ export class HandleCoursePaymentWebhookUseCase {
 
     if (!this.paymentAdapter.isPurchaseLivemodeAllowed(input.livemode, input.providerSessionId)) {
       return { handled: true, message: 'Ignored test-mode checkout in live production environment' };
+    }
+
+    // If this exact providerSessionId was already automatically refunded as a duplicate, return idempotently
+    if (payment && payment.status === 'REFUNDED') {
+      return {
+        handled: true,
+        alreadyOwned: true,
+        refunded: true,
+        message: 'Duplicate purchase already refunded',
+      };
     }
 
     const now = new Date();
@@ -284,7 +296,9 @@ export class HandleCoursePaymentWebhookUseCase {
       ? new Date(now.getTime() + course.accessDurationDays * 86_400_000)
       : null;
 
-    // Guest-first Stripe Checkout: create or update enrollment using Stripe-collected customer details
+    let alreadyHadActiveEntitlement = Boolean(enrollment && hasActiveEntitlement(enrollment));
+
+    // Guest-first Stripe Checkout: resolve or create enrollment using Stripe-collected customer details
     if (!enrollment) {
       const rawEmail = input.customerEmail?.trim();
       if (!rawEmail) {
@@ -295,21 +309,27 @@ export class HandleCoursePaymentWebhookUseCase {
         course.id,
         normalizedEmail
       );
-      enrollment = await this.enrollmentRepo.upsertEnrollment({
-        courseId: course.id,
-        email: normalizedEmail,
-        fullName: input.customerName?.trim() || existingEnrollment?.fullName || null,
-        company: existingEnrollment?.company || null,
-        privacyConsent: existingEnrollment?.privacyConsent ?? true,
-        howDidYouHear: existingEnrollment?.howDidYouHear ?? null,
-        attribution: existingEnrollment?.attribution ?? input.attribution ?? null,
-        leadSource: existingEnrollment?.leadSource ?? 'website',
-        status: 'ACTIVE',
-        source: 'STRIPE',
-        accessGranted: true,
-        enrolledAt: existingEnrollment?.enrolledAt ?? paidAt,
-        expiresAt: existingEnrollment?.expiresAt ?? expiresAt,
-      });
+      alreadyHadActiveEntitlement = Boolean(existingEnrollment && hasActiveEntitlement(existingEnrollment));
+
+      if (alreadyHadActiveEntitlement && existingEnrollment) {
+        enrollment = existingEnrollment;
+      } else {
+        enrollment = await this.enrollmentRepo.upsertEnrollment({
+          courseId: course.id,
+          email: normalizedEmail,
+          fullName: input.customerName?.trim() || existingEnrollment?.fullName || null,
+          company: existingEnrollment?.company || null,
+          privacyConsent: existingEnrollment?.privacyConsent ?? true,
+          howDidYouHear: existingEnrollment?.howDidYouHear ?? null,
+          attribution: existingEnrollment?.attribution ?? input.attribution ?? null,
+          leadSource: existingEnrollment?.leadSource || input.metadataLeadSource?.trim() || 'website',
+          status: 'ACTIVE',
+          source: 'STRIPE',
+          accessGranted: true,
+          enrolledAt: existingEnrollment?.enrolledAt ?? paidAt,
+          expiresAt: existingEnrollment?.expiresAt ?? expiresAt,
+        });
+      }
     }
 
     const videos = await this.courseRepo.listVideos(course.id, true);
@@ -333,6 +353,32 @@ export class HandleCoursePaymentWebhookUseCase {
     // are guaranteed idempotent without blocking legitimate new purchases.
     const wasAlreadyPaid = Boolean(payment) && activePayment.status === 'PAID';
 
+    // Duplicate purchase protection (Point 1):
+    // If this is a brand-new checkout session for an email that ALREADY owns an active entitlement
+    // to this same course, automatically refund the duplicate PaymentIntent, mark this payment REFUNDED
+    // (without revoking their existing course access!), and skip purchase email / GHL tagging.
+    if (!wasAlreadyPaid && alreadyHadActiveEntitlement) {
+      let refunded = false;
+      if (input.paymentIntentId && this.paymentAdapter.refundPaymentIntent) {
+        const res = await this.paymentAdapter.refundPaymentIntent(input.paymentIntentId, 'duplicate');
+        refunded = res.refunded;
+      }
+      await this.paymentRepo.updatePaymentAndRevokeTx({
+        paymentId: activePayment.id,
+        enrollmentId: enrollment.id,
+        status: 'REFUNDED',
+        amountRefundedMinor: amountMinor,
+        refundedAt: now,
+        revokeAccess: false,
+      });
+      return {
+        handled: true,
+        alreadyOwned: true,
+        refunded,
+        message: 'Duplicate purchase automatically refunded; existing course access preserved.',
+      };
+    }
+
     await this.paymentRepo.activatePaidEnrollmentTx({
       paymentId: activePayment.id,
       enrollmentId: enrollment.id,
@@ -349,13 +395,14 @@ export class HandleCoursePaymentWebhookUseCase {
 
     if (!wasAlreadyPaid) {
       const displayName = enrollment.fullName || input.customerName || null;
+      const localePrefix = input.metadataLocale === 'nl' ? '/nl' : '';
       await this.emailAdapter
         .sendEnrollmentConfirmationEmail({
           to: enrollment.email,
           fullName: displayName,
           courseTitle: course.title,
           courseSlug: course.slug,
-          courseUrl: `${this.config.frontendUrl}/courses/${course.slug}/learn`,
+          courseUrl: `${this.config.frontendUrl}${localePrefix}/courses/${course.slug}/learn`,
           amountMinor,
           currency,
           paidAt,
@@ -377,12 +424,12 @@ export class HandleCoursePaymentWebhookUseCase {
           fullName: displayName,
           courseSlug: course.slug,
           attribution: input.attribution ?? enrollment.attribution ?? null,
-          source: enrollment.leadSource ?? 'website',
+          source: enrollment.leadSource || input.metadataLeadSource?.trim() || 'website',
         })
         .catch(() => undefined);
     }
 
-    return { handled: true, message: 'Course checkout session activated' };
+    return { handled: true, alreadyOwned: false, refunded: false, message: 'Course checkout session activated' };
   }
 
   async handleRefundOrDispute(input: {
@@ -525,8 +572,11 @@ export class RevokeEnrollmentUseCase {
 }
 
 const CONFIRM_AUTO_SESSION_WINDOW_MS = 24 * 60 * 60 * 1000;
+const ISSUED_AUTO_SESSION_MAX = 5000;
 
 export class ConfirmCourseCheckoutUseCase {
+  private readonly issuedAutoSessionIds = new Set<string>();
+
   constructor(
     private readonly courseRepo: ICourseRepository,
     private readonly paymentAdapter: IPaymentAdapter,
@@ -538,10 +588,13 @@ export class ConfirmCourseCheckoutUseCase {
   async execute(input: {
     courseId: string;
     sessionId: string;
+    existingSessionEmail?: string | null;
     ipAddress?: string;
     userAgent?: string;
   }): Promise<{
     confirmed: boolean;
+    alreadyOwned: boolean;
+    refunded: boolean;
     headline: string;
     productName: string;
     courseSlug: string;
@@ -594,6 +647,8 @@ export class ConfirmCourseCheckoutUseCase {
     if (session.paymentStatus !== 'paid') {
       return {
         confirmed: false,
+        alreadyOwned: false,
+        refunded: false,
         headline: 'Payment confirmation is still processing.',
         productName,
         courseSlug: course.slug,
@@ -611,8 +666,8 @@ export class ConfirmCourseCheckoutUseCase {
       };
     }
 
-    // Idempotent activation handles the redirect-before-webhook race condition cleanly
-    await this.webhookUseCase.handleCheckoutCompleted({
+    // Idempotent activation (or automatic duplicate refund if buyer already owns this course)
+    const webhookRes = await this.webhookUseCase.handleCheckoutCompleted({
       providerSessionId: session.providerSessionId,
       paymentIntentId: session.paymentIntentId,
       amountTotal: session.amountTotal,
@@ -621,6 +676,8 @@ export class ConfirmCourseCheckoutUseCase {
       metadataEnrollmentId: session.metadataEnrollmentId || undefined,
       metadataCourseId: session.metadataCourseId || course.id,
       metadataCourseSlug: session.metadataCourseSlug || course.slug,
+      metadataLocale: session.metadataLocale ?? 'en',
+      metadataLeadSource: session.metadataLeadSource ?? null,
       paymentStatus: session.paymentStatus,
       customerEmail,
       customerName: session.customerName,
@@ -631,11 +688,26 @@ export class ConfirmCourseCheckoutUseCase {
       receiptUrl: session.receiptUrl,
     });
 
-    // Issue a 7-day HttpOnly session cookie ONLY if payment occurred within the last 24 hours
-    // (prevents old bookmarked ?session_id= URLs from acting as permanent passwordless login links).
+    const alreadyOwned = Boolean(webhookRes.alreadyOwned);
+    const refunded = Boolean(webhookRes.refunded);
+
+    // Issue a 7-day HttpOnly session cookie ONLY once per Stripe session within 24h,
+    // and skip if the caller ALREADY has an active session cookie for this same email.
     let autoSession: { rawToken: string; expiresAt: Date } | undefined;
+    const alreadySignedInAsBuyer =
+      Boolean(input.existingSessionEmail) &&
+      Boolean(customerEmail) &&
+      normalizeEmail(input.existingSessionEmail!) === customerEmail;
     const withinAutoLoginWindow = Date.now() - paidAt.getTime() <= CONFIRM_AUTO_SESSION_WINDOW_MS;
-    if (withinAutoLoginWindow && customerEmail && this.sessionRepo.createSession) {
+    const alreadyIssuedForStripeSession = this.issuedAutoSessionIds.has(session.providerSessionId);
+
+    if (
+      withinAutoLoginWindow &&
+      customerEmail &&
+      !alreadySignedInAsBuyer &&
+      !alreadyIssuedForStripeSession &&
+      this.sessionRepo.createSession
+    ) {
       const { rawToken, tokenHash } = generateSessionToken();
       const expiresAt = new Date(Date.now() + this.config.sessionDays * 24 * 60 * 60 * 1000);
       await this.sessionRepo.createSession({
@@ -645,19 +717,28 @@ export class ConfirmCourseCheckoutUseCase {
         ipHash: hashAuditValue(input.ipAddress, this.config.otpSecret),
         userAgentHash: hashAuditValue(input.userAgent, this.config.otpSecret),
       });
+      if (this.issuedAutoSessionIds.size >= ISSUED_AUTO_SESSION_MAX) {
+        const oldest = this.issuedAutoSessionIds.values().next().value;
+        if (oldest) this.issuedAutoSessionIds.delete(oldest);
+      }
+      this.issuedAutoSessionIds.add(session.providerSessionId);
       autoSession = { rawToken, expiresAt };
     }
 
     return {
       confirmed: true,
-      headline: 'Payment confirmed — your Reset by Discipline course is ready.',
+      alreadyOwned,
+      refunded,
+      headline: alreadyOwned
+        ? "You already have this course — we've automatically refunded this duplicate payment."
+        : 'Payment confirmed — your Reset by Discipline course is ready.',
       productName,
       courseSlug: course.slug,
       customerName: session.customerName,
       customerEmail,
       amountMinor: session.amountTotal ?? course.priceMinor,
       currency: (session.currency || course.currency || 'USD').toUpperCase(),
-      paymentStatus: 'paid',
+      paymentStatus: alreadyOwned ? 'refunded' : 'paid',
       transactionReference:
         session.transactionId || session.paymentIntentId || session.providerSessionId,
       purchaseDate: paidAt.toISOString(),

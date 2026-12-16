@@ -730,9 +730,24 @@ export class StripePaymentAdapter implements IPaymentAdapter {
 
   async retrieveCheckoutSession(sessionId: string) {
     const stripe = createEnvStripeClient();
-    const session = await stripe.checkout.sessions.retrieve(sessionId, {
-      expand: ['payment_intent.latest_charge', 'line_items'],
-    });
+    let session: Stripe.Checkout.Session;
+    try {
+      session = await stripe.checkout.sessions.retrieve(sessionId, {
+        expand: ['payment_intent.latest_charge', 'line_items'],
+      });
+    } catch (err: any) {
+      const code = err?.code || err?.raw?.code;
+      const statusCode = err?.statusCode || err?.raw?.statusCode;
+      const msg = String(err?.message || '');
+      if (
+        code === 'resource_missing' ||
+        statusCode === 404 ||
+        msg.toLowerCase().includes('no such checkout.session')
+      ) {
+        return null;
+      }
+      throw err;
+    }
 
     let paymentIntentId: string | null = null;
     let chargeId: string | null = null;
@@ -780,6 +795,7 @@ export class StripePaymentAdapter implements IPaymentAdapter {
       metadataCourseSlug: session.metadata?.courseSlug || null,
       metadataEnrollmentId: session.metadata?.enrollmentId || null,
       metadataLocale: (session.metadata?.locale === 'nl' ? 'nl' : 'en') as 'en' | 'nl',
+      metadataLeadSource: session.metadata?.source || session.metadata?.leadSource || null,
       attribution: Object.keys(utmAttribution).length > 0 ? utmAttribution : null,
       customerEmail: session.customer_details?.email || session.customer_email || null,
       customerName: session.customer_details?.name || null,
@@ -788,6 +804,33 @@ export class StripePaymentAdapter implements IPaymentAdapter {
       receiptNumber,
       receiptUrl,
     };
+  }
+
+  async refundPaymentIntent(
+    paymentIntentId: string,
+    reason: 'duplicate' | 'requested_by_customer' = 'duplicate'
+  ): Promise<{ refunded: boolean; refundId?: string | null }> {
+    const stripe = createEnvStripeClient();
+    try {
+      const refund = await stripe.refunds.create(
+        {
+          payment_intent: paymentIntentId,
+          reason,
+        },
+        { idempotencyKey: `course_dup_refund_${paymentIntentId}` }
+      );
+      return { refunded: true, refundId: refund.id };
+    } catch (err: any) {
+      const code = err?.code || err?.raw?.code;
+      if (code === 'charge_already_refunded') {
+        return { refunded: true, refundId: null };
+      }
+      console.error(
+        `[Courses][Stripe] Automatic duplicate refund failed for ${paymentIntentId}:`,
+        err instanceof Error ? err.message : String(err)
+      );
+      return { refunded: false, refundId: null };
+    }
   }
 }
 
@@ -1262,6 +1305,31 @@ async function resolveStripeReceiptAndInvoiceCached(
 }
 
 export class HostMyLearningDataAdapter implements IMyLearningDataAdapter {
+  async hasActiveMasterclassEnrollment(email: string): Promise<boolean> {
+    const cleanEmail = email.trim().toLowerCase();
+    const rows = await prisma.masterclassEnrollment.findMany({
+      where: {
+        email: { equals: cleanEmail, mode: 'insensitive' },
+        courseKey: 'founders-next-move',
+        accessGranted: true,
+        paymentStatus: { equals: 'paid', mode: 'insensitive' },
+      },
+      select: { id: true, metadata: true, stripeSessionId: true },
+      take: 5,
+    });
+    return rows.some((m) => {
+      let livemode: unknown = undefined;
+      if (m.metadata) {
+        try {
+          livemode = JSON.parse(m.metadata)?.livemode;
+        } catch {
+          livemode = undefined;
+        }
+      }
+      return isPurchaseModeAccepted(livemode, m.stripeSessionId);
+    });
+  }
+
   async loadParticipantLearningSnapshot(email: string): Promise<MyLearningSnapshot> {
     const cleanEmail = email.trim().toLowerCase();
 

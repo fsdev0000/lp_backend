@@ -971,7 +971,8 @@ export function generateReset30DayPlanPdf(data: Reset30DayPlanPdfData): Buffer {
   });
   doc.currentY += 16;
   for (const w of data.fourWeekRhythm) {
-    renderPlanBlock(`${w.week}: ${w.title}`, w.focus);
+    const capFocus = w.focus ? w.focus.charAt(0).toUpperCase() + w.focus.slice(1) : w.focus;
+    renderPlanBlock(`${w.week}: ${w.title}`, capFocus);
   }
 
   const daysTotal = data.trackerDaysCount || 30;

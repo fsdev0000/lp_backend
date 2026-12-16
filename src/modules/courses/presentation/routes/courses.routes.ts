@@ -113,7 +113,12 @@ export function createCoursesRouters(deps: {
   });
 
   coursesRouter.post('/:id/checkout', deps.catalogController.checkout);
-  coursesRouter.get('/:id/checkout/confirm', checkoutConfirmIpLimiter, deps.catalogController.confirmCheckout);
+  coursesRouter.get(
+    '/:id/checkout/confirm',
+    checkoutConfirmIpLimiter,
+    optionalCourseSession,
+    deps.catalogController.confirmCheckout
+  );
   coursesRouter.get('/:id/content', requireCourseSession, deps.learningController.getContent);
   coursesRouter.get('/:id/progress', requireCourseSession, deps.learningController.getProgress);
   coursesRouter.get('/:id/videos/:videoId/playback', optionalCourseSession, deps.learningController.getVideoPlayback);

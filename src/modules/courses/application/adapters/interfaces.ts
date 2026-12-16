@@ -71,6 +71,7 @@ export interface RetrievedCourseCheckoutSession {
   metadataCourseSlug?: string | null;
   metadataEnrollmentId?: string | null;
   metadataLocale?: 'en' | 'nl' | null;
+  metadataLeadSource?: string | null;
   attribution?: Record<string, string> | null;
   customerEmail: string | null;
   customerName: string | null;
@@ -101,6 +102,10 @@ export interface IPaymentAdapter {
     cancelUrl: string;
   }): Promise<{ providerSessionId: string; checkoutUrl: string; livemode: boolean }>;
   retrieveCheckoutSession?(sessionId: string): Promise<RetrievedCourseCheckoutSession | null>;
+  refundPaymentIntent?(
+    paymentIntentId: string,
+    reason?: 'duplicate' | 'requested_by_customer'
+  ): Promise<{ refunded: boolean; refundId?: string | null }>;
 }
 
 export interface IStaffAuthAdapter {
@@ -203,4 +208,5 @@ export interface MyLearningSnapshot {
 
 export interface IMyLearningDataAdapter {
   loadParticipantLearningSnapshot(email: string): Promise<MyLearningSnapshot>;
+  hasActiveMasterclassEnrollment?(email: string): Promise<boolean>;
 }

@@ -108,7 +108,27 @@ export function handleCourseError(res: Response, err: unknown): void {
     });
     return;
   }
-  console.error('[Courses] Unhandled error:', err instanceof Error ? err.message : String(err));
+
+  // Transient database / connection-pool timeouts return 503 instead of 500
+  const errObj = err as any;
+  const prismaCode = typeof errObj?.code === 'string' ? errObj.code : '';
+  const errName = typeof errObj?.name === 'string' ? errObj.name : '';
+  const errMsg = err instanceof Error ? err.message : String(err || '');
+  const isTransientDbError =
+    ['P1001', 'P1002', 'P1008', 'P1017', 'P2024'].includes(prismaCode) ||
+    errName === 'PrismaClientInitializationError' ||
+    /timed out|timeout|connection pool|can't reach database/i.test(errMsg);
+  if (isTransientDbError) {
+    console.warn('[Courses] Transient DB/timeout error (503):', errMsg);
+    res.status(503).json({
+      success: false,
+      error: 'SERVICE_UNAVAILABLE',
+      message: 'The service is temporarily busy. Please try again in a moment.',
+    });
+    return;
+  }
+
+  console.error('[Courses] Unhandled error:', errMsg);
   res.status(500).json({
     success: false,
     error: 'INTERNAL_SERVER_ERROR',
@@ -403,6 +423,7 @@ export class CourseCatalogController {
       const result = await this.confirmCheckoutUC.execute({
         courseId: paramStr(req, 'id'),
         sessionId: rawSessionId,
+        existingSessionEmail: req.courseSession?.email ?? null,
         ipAddress: req.ip,
         userAgent: req.get('user-agent'),
       });
