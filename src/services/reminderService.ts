@@ -197,6 +197,28 @@ export interface ScheduleAppointmentRemindersParams {
   phone?: string;
   appointmentDate: Date;
   zoomUrl?: string;
+  timezone?: string;
+}
+
+export function serializeBookingTimezoneMeta(timezone?: string | null): string {
+  const clean = (timezone || '').trim();
+  return clean ? JSON.stringify({ timezone: clean }) : '';
+}
+
+export function extractBookingTimezoneMeta(
+  htmlBody?: string | null,
+  submittedContext?: any
+): string | undefined {
+  if (htmlBody && htmlBody.trim().startsWith('{')) {
+    try {
+      const parsed = JSON.parse(htmlBody);
+      if (typeof parsed?.timezone === 'string' && parsed.timezone.trim()) {
+        return parsed.timezone.trim();
+      }
+    } catch (_) {}
+  }
+  const ctxTz = submittedContext && typeof submittedContext === 'object' ? submittedContext.bookingTimezone : undefined;
+  return typeof ctxTz === 'string' && ctxTz.trim() ? ctxTz.trim() : undefined;
 }
 
 /**
@@ -212,6 +234,7 @@ export async function scheduleAppointmentReminders(
   const cleanRef = (params.referenceNumber || '').trim();
   const cleanApptId = (params.appointmentId || '').trim();
   const formattedDate = formatDubaiDateTime(appointmentDate);
+  const timezoneMeta = serializeBookingTimezoneMeta(params.timezone);
   const zoomUrl =
     params.zoomUrl ||
     process.env.REVIEW_MEETING_URL ||
@@ -234,7 +257,7 @@ export async function scheduleAppointmentReminders(
           contactEmail: cleanEmail,
           emailType: 'reminder_24h',
           subject: subject24h,
-          htmlBody: '', // Pre-rendered or dynamically rendered on dispatch
+          htmlBody: timezoneMeta, // Stores optional visitor timezone JSON metadata; HTML rendered on dispatch
           sendAt: sendAt24h,
           status: 'pending',
           scanType: 'founder_pressure_scan',
@@ -246,6 +269,7 @@ export async function scheduleAppointmentReminders(
           sendAt: sendAt24h,
           status: 'pending',
           errorMessage: null,
+          ...(timezoneMeta ? { htmlBody: timezoneMeta } : {}),
         },
       });
       reminder24hId = emailRecord.id;
@@ -271,7 +295,7 @@ export async function scheduleAppointmentReminders(
           contactEmail: cleanEmail,
           emailType: 'reminder_1h',
           subject: subject1h,
-          htmlBody: '',
+          htmlBody: timezoneMeta,
           sendAt: sendAt1h,
           status: 'pending',
           scanType: 'founder_pressure_scan',
@@ -283,6 +307,7 @@ export async function scheduleAppointmentReminders(
           sendAt: sendAt1h,
           status: 'pending',
           errorMessage: null,
+          ...(timezoneMeta ? { htmlBody: timezoneMeta } : {}),
         },
       });
       reminder1hId = emailRecord.id;
@@ -306,6 +331,7 @@ export interface UpdateRescheduledAppointmentRemindersParams {
   companyName?: string;
   phone?: string;
   zoomUrl?: string;
+  timezone?: string;
 }
 
 /**
@@ -322,6 +348,7 @@ export async function updateRescheduledAppointmentReminders(
   const cleanRef = (params.referenceNumber || '').trim();
   const cleanApptId = (params.appointmentId || '').trim();
   const formattedNewDate = formatDubaiDateTime(newAppointmentDate);
+  const timezoneMeta = serializeBookingTimezoneMeta(params.timezone);
 
   let updatedCount = 0;
   let cancelledCount = 0;
@@ -380,6 +407,7 @@ export async function updateRescheduledAppointmentReminders(
             status: 'pending',
             errorMessage: null,
             idempotencyKey: `reminder_24h:${cleanApptId || cleanRef || cleanEmail}:${newAppointmentDate.getTime()}`,
+            ...(timezoneMeta ? { htmlBody: timezoneMeta } : {}),
           },
         });
         updatedCount++;
@@ -404,6 +432,7 @@ export async function updateRescheduledAppointmentReminders(
             status: 'pending',
             errorMessage: null,
             idempotencyKey: `reminder_1h:${cleanApptId || cleanRef || cleanEmail}:${newAppointmentDate.getTime()}`,
+            ...(timezoneMeta ? { htmlBody: timezoneMeta } : {}),
           },
         });
         updatedCount++;
@@ -422,6 +451,7 @@ export async function updateRescheduledAppointmentReminders(
       phone: params.phone,
       appointmentDate: newAppointmentDate,
       zoomUrl: params.zoomUrl,
+      timezone: params.timezone,
     });
     updatedCount++;
   } else if (!found1h && sendAt1h > now) {
@@ -434,6 +464,7 @@ export async function updateRescheduledAppointmentReminders(
       phone: params.phone,
       appointmentDate: newAppointmentDate,
       zoomUrl: params.zoomUrl,
+      timezone: params.timezone,
     });
     updatedCount++;
   }
@@ -751,6 +782,7 @@ export async function processScheduledEmails(): Promise<{
           const apptTimeStr = submission?.scheduledReviewAt
             ? submission.scheduledReviewAt.toISOString()
             : appointmentTimeOfReminder(emailRecord).toISOString();
+          const visitorTimezone = extractBookingTimezoneMeta(emailRecord.htmlBody, submission?.submittedContext);
 
           dispatchSuccess = await sendBookingReminder24hEmail({
             participantName,
@@ -760,11 +792,13 @@ export async function processScheduledEmails(): Promise<{
             dateTimeStr: apptTimeStr,
             referenceNumber: emailRecord.referenceNumber || 'FPS-2026-N/A',
             zoomMeetingUrl,
+            timezone: visitorTimezone,
           });
         } else if (emailRecord.emailType === 'reminder_1h') {
           const apptTimeStr = submission?.scheduledReviewAt
             ? submission.scheduledReviewAt.toISOString()
             : appointmentTimeOfReminder(emailRecord).toISOString();
+          const visitorTimezone = extractBookingTimezoneMeta(emailRecord.htmlBody, submission?.submittedContext);
 
           dispatchSuccess = await sendBookingReminder1hEmail({
             participantName,
@@ -774,6 +808,7 @@ export async function processScheduledEmails(): Promise<{
             dateTimeStr: apptTimeStr,
             referenceNumber: emailRecord.referenceNumber || 'FPS-2026-N/A',
             zoomMeetingUrl,
+            timezone: visitorTimezone,
           });
         } else if (emailRecord.emailType === 'scan_briefing') {
           // A staff briefing GHL didn't accept at submit (contactEmail is the staff address)

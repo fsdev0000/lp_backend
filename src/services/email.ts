@@ -28,6 +28,75 @@ function scanScheduleUrl(frontendUrl: string, referenceNumber: string): string {
   return `${frontendUrl}/diagnostics?book=${encodeURIComponent(referenceNumber)}${token ? `&t=${token}` : ''}`;
 }
 
+export function normalizeVisitorTimezone(tz?: string | null): string | undefined {
+  const clean = (tz || '').trim();
+  if (!clean) return undefined;
+  try {
+    new Intl.DateTimeFormat('en-GB', { timeZone: clean }).format(new Date());
+    return clean;
+  } catch {
+    return undefined;
+  }
+}
+
+function timezoneCityLabel(tz: string): string {
+  const last = tz.split('/').pop() || tz;
+  return last.replace(/_/g, ' ');
+}
+
+/**
+ * Formats an appointment date/time showing BOTH visitor local time and Dubai time when a
+ * non-Dubai visitor timezone is supplied (e.g. "12:00 Amsterdam (15:00 Dubai)"), or
+ * Dubai GST alone otherwise (e.g. "15:00 (Dubai GST)").
+ */
+export function formatAppointmentDateTime(
+  dateInput: Date | string,
+  visitorTimezone?: string | null
+): { dateLabel: string; timeLabel: string; fullLabel: string } {
+  const str =
+    typeof dateInput === 'string'
+      ? dateInput.includes('+') || dateInput.endsWith('Z')
+        ? dateInput
+        : `${dateInput}+04:00`
+      : dateInput.toISOString();
+  const d = new Date(str);
+  if (isNaN(d.getTime())) {
+    return { dateLabel: String(dateInput), timeLabel: 'Dubai GST', fullLabel: String(dateInput) };
+  }
+
+  const dubaiDate = d.toLocaleDateString('en-GB', { dateStyle: 'full', timeZone: 'Asia/Dubai' });
+  const dubaiTime = d.toLocaleTimeString('en-GB', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: 'Asia/Dubai',
+  });
+  const validTz = normalizeVisitorTimezone(visitorTimezone);
+
+  if (!validTz || validTz === 'Asia/Dubai') {
+    return {
+      dateLabel: dubaiDate,
+      timeLabel: `${dubaiTime} (Dubai GST)`,
+      fullLabel: `${dubaiDate} at ${dubaiTime} (Dubai GST)`,
+    };
+  }
+
+  const localDate = d.toLocaleDateString('en-GB', { dateStyle: 'full', timeZone: validTz });
+  const localTime = d.toLocaleTimeString('en-GB', {
+    hour: '2-digit',
+    minute: '2-digit',
+    hour12: false,
+    timeZone: validTz,
+  });
+  const city = timezoneCityLabel(validTz);
+  const timeLabel = `${localTime} ${city} (${dubaiTime} Dubai)`;
+  return {
+    dateLabel: localDate,
+    timeLabel,
+    fullLabel: `${localDate} at ${timeLabel}`,
+  };
+}
+
 // Formats submission date and time using operational timezone supplied by the system
 export function formatOperationalSubmissionDate(dateInput?: Date | string | number): string {
   const date = dateInput ? new Date(dateInput) : new Date();
@@ -486,7 +555,7 @@ export async function sendParticipantScanResultsEmail(data: ParticipantScanResul
                       RESULTS REVIEW IN PRIVATE CONSULTATION
                     </div>
                     <div style="font-family:'Inter',Arial,sans-serif;font-size:13.5px;color:#1b2637;line-height:20px;">
-                      To ensure your diagnostic insights are accurately interpreted in context, your complete 5-domain results will be reviewed and discussed directly with you in a private consultation with Lionel Eersteling.
+                      To ensure your scan results are accurately interpreted in context, your complete 5-domain results will be reviewed and discussed directly with you in a private consultation with Lionel Eersteling.
                     </div>
                   </td>
                 </tr>
@@ -496,7 +565,7 @@ export async function sendParticipantScanResultsEmail(data: ParticipantScanResul
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="margin-bottom:28px;">
                 <tr>
                   <td style="font-family:'Inter',Arial,sans-serif;font-size:14px;line-height:22px;color:#4a5568;padding-bottom:18px;">
-                    Please select a convenient time below to schedule your complimentary <strong>30-minute private consultation</strong> to review your diagnostic evaluation and discuss actionable executive decoupling priorities.
+                    Please select a convenient time below to schedule your complimentary <strong>30-minute private consultation</strong> to review your scan results and discuss actionable executive decoupling priorities.
                   </td>
                 </tr>
                 <tr>
@@ -558,6 +627,7 @@ export interface CalendarBookingEmailData {
   referenceNumber: string;
   zoomMeetingUrl?: string;
   isReschedule?: boolean;
+  timezone?: string;
 }
 
 export async function sendCalendarBookingEmails(data: CalendarBookingEmailData) {
@@ -566,19 +636,8 @@ export async function sendCalendarBookingEmails(data: CalendarBookingEmailData) 
   const secureReviewUrl = `${backendUrl}/api/v1/scan/review/${encodeURIComponent(data.referenceNumber)}/pdf`;
   const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
 
-  // Format date nicely (Dubai GST)
-  let formattedDate = data.dateTimeStr;
-  try {
-    const strWithTz = data.dateTimeStr.includes('+') || data.dateTimeStr.endsWith('Z')
-      ? data.dateTimeStr
-      : `${data.dateTimeStr}+04:00`;
-    const d = new Date(strWithTz);
-    formattedDate = d.toLocaleString('en-GB', {
-      dateStyle: 'full',
-      timeStyle: 'short',
-      timeZone: 'Asia/Dubai',
-    }) + ' (Dubai GST)';
-  } catch (_) {}
+  const formattedAppt = formatAppointmentDateTime(data.dateTimeStr, data.timezone);
+  const formattedDate = formattedAppt.fullLabel;
 
   // 1. FOUNDER CONFIRMATION EMAIL (Sent ONLY to Founder)
   try {
@@ -723,25 +782,14 @@ export async function sendCalendarBookingEmails(data: CalendarBookingEmailData) 
     if (founderContactId) {
       // V1.1 Email 02 — Official Appointment Confirmation template (Section 9)
       const firstName = (data.participantName || 'Founder').trim().split(/\s+/)[0];
-      const strWithTz =
-        data.dateTimeStr.includes('+') || data.dateTimeStr.endsWith('Z')
-          ? data.dateTimeStr
-          : `${data.dateTimeStr}+04:00`;
-      const parsedDate = new Date(strWithTz);
-      const apptDateOnly = !isNaN(parsedDate.getTime())
-        ? parsedDate.toLocaleDateString('en-GB', { dateStyle: 'full', timeZone: 'Asia/Dubai' })
-        : formattedDate;
-      const apptTimeOnly = !isNaN(parsedDate.getTime())
-        ? `${parsedDate.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Dubai' })} (Dubai GST)`
-        : 'Dubai GST';
       const manageUrl =
         data.referenceNumber && data.referenceNumber !== 'FPS-2026-N/A'
           ? scanScheduleUrl(frontendUrl, data.referenceNumber)
           : undefined;
       const email02 = buildFpsEmail02BookingConfirmation({
         firstName,
-        appointmentDate: apptDateOnly,
-        appointmentTimeAndTimezone: apptTimeOnly,
+        appointmentDate: formattedAppt.dateLabel,
+        appointmentTimeAndTimezone: formattedAppt.timeLabel,
         meetingDetails: zoomUrl,
         manageUrl,
         isReschedule: data.isReschedule,
@@ -924,6 +972,7 @@ export interface BookingCancelledEmailData {
   previousDateTime?: Date | string | null;
   referenceNumber?: string;
   reason?: string;
+  timezone?: string;
 }
 
 /**
@@ -934,20 +983,9 @@ export async function sendBookingCancelledEmail(data: BookingCancelledEmailData)
   const ref = data.referenceNumber || '';
   const rebookUrl = ref ? scanScheduleUrl(frontendUrl, ref) : `${frontendUrl}/diagnostics`;
 
-  let formattedPrev = '';
-  if (data.previousDateTime) {
-    try {
-      const d = new Date(data.previousDateTime);
-      if (!isNaN(d.getTime())) {
-        formattedPrev =
-          d.toLocaleString('en-GB', {
-            dateStyle: 'full',
-            timeStyle: 'short',
-            timeZone: 'Asia/Dubai',
-          }) + ' (Dubai GST)';
-      }
-    } catch (_) {}
-  }
+  const formattedPrev = data.previousDateTime
+    ? formatAppointmentDateTime(data.previousDateTime, data.timezone).fullLabel
+    : '';
 
   const firstName = (data.participantName || 'Founder').trim().split(/\s+/)[0];
 
@@ -985,7 +1023,7 @@ export async function sendBookingCancelledEmail(data: BookingCancelledEmailData)
               ${formattedPrev ? `<p><strong>Cancelled Slot:</strong> ${escapeHtml(formattedPrev)}</p>` : ''}
               ${ref ? `<p><strong>Scan Reference:</strong> ${escapeHtml(ref)}</p>` : ''}
               <p>If you would like to schedule a new time in the future, you can choose a new slot here: <a href="${escapeHtml(rebookUrl)}" target="_blank" style="color:#9f6511;text-decoration:underline;">Book a new Strategic Review</a>.</p>
-              <p style="margin-top:28px;">Best regards,<br/><strong>Lionel Eersteling</strong><br/><span style="color:#64748b;font-size:13px;">Founder — Leaders Performance</span></p>
+              <p style="margin-top:28px;">Best regards,<br/><strong>Lionel Eersteling</strong><br/><span style="color:#64748b;font-size:13px;">Strategic Growth Partner<br/>Leaders Performance</span></p>
             </td>
           </tr>
           <tr>
@@ -1040,6 +1078,7 @@ export interface BookingReminderEmailData {
   dateTimeStr: string;
   referenceNumber: string;
   zoomMeetingUrl?: string;
+  timezone?: string;
 }
 
 /**
@@ -1053,15 +1092,7 @@ export async function sendBookingReminder24hEmail(data: BookingReminderEmailData
         ? scanScheduleUrl(frontendUrl, data.referenceNumber)
         : undefined;
     const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
-    let formattedDate = data.dateTimeStr;
-    try {
-      const d = new Date(data.dateTimeStr);
-      formattedDate = d.toLocaleString('en-GB', {
-        dateStyle: 'full',
-        timeStyle: 'short',
-        timeZone: 'Asia/Dubai',
-      }) + ' (Dubai GST)';
-    } catch (_) {}
+    const formattedDate = formatAppointmentDateTime(data.dateTimeStr, data.timezone).fullLabel;
 
     const subject = `[Reminder] Your 1-on-1 Strategic Review with Lionel Eersteling Tomorrow (Ref: ${data.referenceNumber})`;
     const html = `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
@@ -1162,7 +1193,7 @@ export async function sendBookingReminder24hEmail(data: BookingReminderEmailData
                       STRATEGIC REVIEW CONSULTATION
                     </div>
                     <div style="font-family:'Inter',Arial,sans-serif;font-size:13.5px;color:#1b2637;line-height:20px;">
-                      Lionel will review and discuss your diagnostic evaluation live with you during tomorrow's consultation to identify actionable executive decoupling priorities.
+                      Lionel will review and discuss your scan results live with you during tomorrow's consultation to identify actionable executive decoupling priorities.
                     </div>
                   </td>
                 </tr>
@@ -1224,15 +1255,7 @@ export async function sendBookingReminder24hEmail(data: BookingReminderEmailData
 export async function sendBookingReminder2hEmail(data: BookingReminderEmailData) {
   try {
     const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
-    let formattedDate = data.dateTimeStr;
-    try {
-      const d = new Date(data.dateTimeStr);
-      formattedDate = d.toLocaleString('en-GB', {
-        dateStyle: 'full',
-        timeStyle: 'short',
-        timeZone: 'Asia/Dubai',
-      }) + ' (Dubai GST)';
-    } catch (_) {}
+    const formattedDate = formatAppointmentDateTime(data.dateTimeStr, data.timezone).fullLabel;
 
     const subject = `[Starting in 2 Hours] Your 1-on-1 Strategic Review with Lionel Eersteling (Ref: ${data.referenceNumber})`;
     const html = `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
@@ -1325,7 +1348,7 @@ export async function sendBookingReminder2hEmail(data: BookingReminderEmailData)
                       CONSULTATION &amp; RESULTS REVIEW
                     </div>
                     <div style="font-family:'Inter',Arial,sans-serif;font-size:13.5px;color:#1b2637;line-height:20px;">
-                      Lionel will walk you through your diagnostic evaluation live during this session.
+                      Lionel will walk you through your scan results live during this session.
                     </div>
                   </td>
                 </tr>
@@ -1379,15 +1402,7 @@ export async function sendBookingReminder1hEmail(data: BookingReminderEmailData)
         ? scanScheduleUrl(frontendUrl, data.referenceNumber)
         : undefined;
     const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
-    let formattedDate = data.dateTimeStr;
-    try {
-      const d = new Date(data.dateTimeStr);
-      formattedDate = d.toLocaleString('en-GB', {
-        dateStyle: 'full',
-        timeStyle: 'short',
-        timeZone: 'Asia/Dubai',
-      }) + ' (Dubai GST)';
-    } catch (_) {}
+    const formattedDate = formatAppointmentDateTime(data.dateTimeStr, data.timezone).fullLabel;
 
     const subject = `[Starting in 1 Hour] Your 1-on-1 Strategic Review with Lionel Eersteling (Ref: ${data.referenceNumber})`;
     const html = `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
@@ -1480,7 +1495,7 @@ export async function sendBookingReminder1hEmail(data: BookingReminderEmailData)
                       LIVE RESULTS REVIEW
                     </div>
                     <div style="font-family:'Inter',Arial,sans-serif;font-size:13.5px;color:#1b2637;line-height:20px;">
-                      Lionel will review and discuss your diagnostic evaluation live with you during this consultation.${
+                      Lionel will review and discuss your scan results live with you during this consultation.${
                         manageUrl
                           ? `<br/><br/><a href="${escapeHtml(manageUrl)}" target="_blank" style="color:#9f6511;text-decoration:underline;font-size:13px;">View booking details</a>`
                           : ''
@@ -1580,12 +1595,12 @@ export function buildScanFollowup1Email(data: FollowupEmailData): { subject: str
                 </tr>
                 <tr>
                   <td style="font-family:'Playfair Display',Georgia,'Times New Roman',serif;font-size:28px;font-weight:400;line-height:34px;color:#1b2637;padding-bottom:12px;">
-                    Translating your diagnostic answers into operational velocity
+                    Translating your scan answers into operational velocity
                   </td>
                 </tr>
                 <tr>
                   <td style="font-family:'Inter',Arial,Helvetica,sans-serif;font-size:15px;font-weight:400;line-height:24px;color:#4a5568;padding-bottom:24px;">
-                    Dear ${escapeHtml(data.participantName)}, two days ago you completed the Founder Pressure Scan. Your diagnostic answers have been compiled for executive evaluation.
+                    Dear ${escapeHtml(data.participantName)}, two days ago you completed the Founder Pressure Scan. Your scan answers have been compiled for executive evaluation.
                   </td>
                 </tr>
                 <tr>
@@ -1646,7 +1661,7 @@ export function buildScanFollowup1Email(data: FollowupEmailData): { subject: str
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#faf7f2;border-left:3px solid #9f6511;border-top:1px solid #ebe4db;border-right:1px solid #ebe4db;border-bottom:1px solid #ebe4db;padding:16px 20px;">
                 <tr>
                   <td style="font-family:'Inter',Arial,sans-serif;font-size:13px;line-height:20px;color:#4a5568;">
-                    <strong style="color:#1b2637;">Note:</strong> The consultation is conducted privately via Zoom and is limited to qualified executive founders. Lionel reviews your full diagnostic dossier beforehand.
+                    <strong style="color:#1b2637;">Note:</strong> The consultation is conducted privately via Zoom and is limited to qualified executive founders. Lionel reviews your full scan results beforehand.
                   </td>
                 </tr>
               </table>
@@ -1748,7 +1763,7 @@ export function buildScanFollowup2Email(data: FollowupEmailData): { subject: str
                 </tr>
                 <tr>
                   <td style="font-family:'Inter',Arial,Helvetica,sans-serif;font-size:15px;font-weight:400;line-height:24px;color:#4a5568;padding-bottom:28px;">
-                    Your assessment answers remain on file. If you would like to review your diagnostic evaluation and discuss practical decoupling priorities with Lionel Eersteling, please reserve your preferred consultation slot before your initial review window closes.
+                    Your assessment answers remain on file. If you would like to review your scan results and discuss practical decoupling priorities with Lionel Eersteling, please reserve your preferred consultation slot before your initial review window closes.
                   </td>
                 </tr>
               </table>

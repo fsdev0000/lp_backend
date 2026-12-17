@@ -3,7 +3,7 @@ import { randomUUID, timingSafeEqual } from 'crypto';
 import { prisma } from '../../utils/prisma';
 import { z } from 'zod';
 import { upsertContact, createOpportunity, createOpportunityWithDedup, bookAppointment, updateAppointment, cancelAppointment, getFreeSlots, getMonthAvailability, getCalendarInfo } from '../../services/ghl';
-import { sendCalendarBookingEmails, sendBookingCancelledEmail } from '../../services/email';
+import { sendCalendarBookingEmails, sendBookingCancelledEmail, normalizeVisitorTimezone } from '../../services/email';
 import { syncLeadAttribution, siteHostFromRequest } from '../../services/attributionService';
 import { consentRoutes } from './consent';
 import { assessmentRateLimiter, createRateLimiter } from '../../middleware/rateLimiter';
@@ -31,6 +31,8 @@ import {
   sendScanStaffBriefing,
   sendScanResultsEmail,
   queueScanEmailRetry,
+  serializeBookingTimezoneMeta,
+  extractBookingTimezoneMeta,
 } from '../../services/reminderService';
 import { inboxService } from '../../modules/automation/notifications/inbox.service';
 import {
@@ -105,6 +107,7 @@ const BookingRescheduleSchema = z.object({
   token: z.string().trim().min(1).max(200),
   date: bookingDate,
   time: bookingTime,
+  timezone: optionalText(64),
   reason: optionalText(500),
   email: optionalText(254),
   name: optionalText(200),
@@ -134,16 +137,27 @@ async function findVerifiedBooking(reference: string | undefined, appointmentId:
   if (!tokenKey || !verifyBookingToken(tokenKey, token)) return null;
 
   const ledger = await prisma.scheduledEmail.findFirst({
-    where: {
-      appointmentId: appointmentId ? appointmentId : { not: null },
-      ...(scan ? { referenceNumber: scan.referenceNumber } : {}),
-    },
+    where: appointmentId
+      ? {
+          appointmentId,
+          ...(scan ? { referenceNumber: scan.referenceNumber } : {}),
+        }
+      : {
+          ...(scan ? { referenceNumber: scan.referenceNumber } : {}),
+          OR: [
+            { appointmentId: { not: null } },
+            { emailType: { in: ['booking_confirmation', 'reminder_24h', 'reminder_1h'] } },
+          ],
+        },
     orderBy: { createdAt: 'desc' },
   });
   if (appointmentId && !ledger) return null;
 
-  const email = (scan?.email || ledger?.contactEmail || '').trim().toLowerCase();
+  // Prefer the email address typed at booking time (ledger.contactEmail) over scan.email
+  const email = (ledger?.contactEmail || scan?.email || '').trim().toLowerCase();
   if (!email) return null;
+
+  const timezone = extractBookingTimezoneMeta(ledger?.htmlBody, scan?.submittedContext);
 
   // Resolve the current appointment start time from the scan record or scheduled email ledger
   let currentAppointmentAt: Date | null = scan?.scheduledReviewAt ?? null;
@@ -166,6 +180,7 @@ async function findVerifiedBooking(reference: string | undefined, appointmentId:
     appointmentId: ledger?.appointmentId || undefined,
     referenceNumber: scan?.referenceNumber,
     currentAppointmentAt,
+    timezone,
   };
 }
 
@@ -1333,6 +1348,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
     return res.status(400).json({ error: 'Missing required booking fields' });
   }
   const { email, date, time, name, phone } = parsed.data;
+  const bookingTimezone = normalizeVisitorTimezone(parsed.data.timezone);
   const reference = parsed.data.reference || undefined;
 
   // Booking for a scan proves the browser owns that scan, once tokens are issued (BOOKING_TOKEN_SECRET set).
@@ -1376,7 +1392,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
     const scan = reference
       ? await prisma.pressureScanSubmission.findFirst({
           where: { referenceNumber: reference },
-          select: { id: true, referenceNumber: true, fullName: true, companyName: true, phone: true, primarySignalAreas: true },
+          select: { id: true, referenceNumber: true, fullName: true, companyName: true, phone: true, primarySignalAreas: true, submittedContext: true },
         })
       : null;
 
@@ -1394,11 +1410,16 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
     console.log(`[Booking Scheduled] Successfully booked for ${email} (${name || 'Founder'}) at ${dateTimeWithTz} [Ref: ${reference || 'N/A'}]`);
 
     if (scan) {
+      const existingCtx =
+        scan.submittedContext && typeof scan.submittedContext === 'object'
+          ? (scan.submittedContext as Record<string, unknown>)
+          : {};
       await prisma.pressureScanSubmission.update({
         where: { id: scan.id },
         data: {
           scheduledReviewAt: appointmentDate,
           zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+          ...(bookingTimezone ? { submittedContext: { ...existingCtx, bookingTimezone } as any } : {}),
         },
       }).catch((e: unknown) => console.warn('[Pressure Scan] Could not link booking to scan ref:', e));
     }
@@ -1441,6 +1462,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
     // Record Immediate Booking Confirmation Email in scheduled_emails
     const bookingConfSubject = 'Your Strategic Review Is Confirmed';
     const bookingConfKey = `booking_confirmation:${reference || email}:${appointmentDate.getTime()}`;
+    const bookingTimezoneMeta = serializeBookingTimezoneMeta(bookingTimezone);
     await prisma.scheduledEmail.upsert({
       where: { idempotencyKey: bookingConfKey },
       create: {
@@ -1448,7 +1470,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
         contactEmail: email.toLowerCase().trim(),
         emailType: 'booking_confirmation',
         subject: bookingConfSubject,
-        htmlBody: '',
+        htmlBody: bookingTimezoneMeta,
         sendAt: new Date(),
         status: 'sent',
         sentAt: new Date(),
@@ -1460,6 +1482,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
       update: {
         status: 'sent',
         sentAt: new Date(),
+        ...(bookingTimezoneMeta ? { htmlBody: bookingTimezoneMeta } : {}),
       },
     }).catch((e: any) => console.warn('[Pressure Scan] Notice recording booking confirmation:', e.message || e));
 
@@ -1474,6 +1497,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
       phone: finalPhone,
       appointmentDate: appointmentDate,
       zoomUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+      timezone: bookingTimezone,
     });
 
     // Dispatch Calendar Booking Emails:
@@ -1487,6 +1511,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
       dateTimeStr: dateTimeWithTz,
       referenceNumber: reference || 'FPS-2026-N/A',
       zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+      timezone: bookingTimezone,
     }).catch((e) => console.error('[Pressure Scan] Error sending calendar booking emails:', e));
 
     // CRM in-app notification feed
@@ -1609,10 +1634,18 @@ apiRoutes.post('/booking/reschedule', bookingRateLimiter, async (req, res) => {
       console.warn('[Booking Reschedule] No GHL appointment id on record; only the review time is updated.');
     }
 
+    const effectiveTimezone = normalizeVisitorTimezone(parsed.data.timezone) || booking.timezone;
     if (booking.scan) {
+      const existingCtx =
+        booking.scan.submittedContext && typeof booking.scan.submittedContext === 'object'
+          ? (booking.scan.submittedContext as Record<string, unknown>)
+          : {};
       await prisma.pressureScanSubmission.update({
         where: { id: booking.scan.id },
-        data: { scheduledReviewAt: newAppointmentDate },
+        data: {
+          scheduledReviewAt: newAppointmentDate,
+          ...(effectiveTimezone ? { submittedContext: { ...existingCtx, bookingTimezone: effectiveTimezone } as any } : {}),
+        },
       });
     }
 
@@ -1622,6 +1655,7 @@ apiRoutes.post('/booking/reschedule', bookingRateLimiter, async (req, res) => {
       referenceNumber: booking.referenceNumber,
       email: booking.email,
       newAppointmentDate,
+      timezone: effectiveTimezone,
     });
     // V1.1 Test E: Reschedule Email 03 & flag content validity check
     await rescheduleFpsAppointmentComms({
@@ -1640,6 +1674,7 @@ apiRoutes.post('/booking/reschedule', bookingRateLimiter, async (req, res) => {
       referenceNumber: booking.referenceNumber || 'FPS-2026-N/A',
       zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
       isReschedule: true,
+      timezone: effectiveTimezone,
     }).catch((e) => console.error('[Booking Reschedule] Error sending confirmation:', e));
 
     // CRM in-app notification feed
@@ -1741,6 +1776,7 @@ apiRoutes.post('/booking/cancel', bookingRateLimiter, async (req, res) => {
       previousDateTime: previousReviewAt || booking.currentAppointmentAt,
       referenceNumber: booking.referenceNumber,
       reason: reason || undefined,
+      timezone: booking.timezone,
     }).catch((e) => console.error('[Booking Cancel] Error sending cancellation email:', e));
 
     // CRM in-app notification feed (one per cancelled booking time)

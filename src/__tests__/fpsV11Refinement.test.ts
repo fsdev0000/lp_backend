@@ -56,6 +56,16 @@ jest.mock('../services/reminderService', () => ({
   sendScanStaffBriefing: jest.fn().mockResolvedValue([]),
   sendScanResultsEmail: jest.fn().mockResolvedValue(true),
   queueScanEmailRetry: jest.fn().mockResolvedValue(undefined),
+  serializeBookingTimezoneMeta: (tz?: string | null) => (tz && tz.trim() ? JSON.stringify({ timezone: tz.trim() }) : ''),
+  extractBookingTimezoneMeta: (htmlBody?: string | null, ctx?: any) => {
+    if (htmlBody && htmlBody.trim().startsWith('{')) {
+      try {
+        const p = JSON.parse(htmlBody);
+        if (p?.timezone) return p.timezone;
+      } catch {}
+    }
+    return ctx?.bookingTimezone;
+  },
 }));
 
 jest.mock('../modules/automation/notifications/inbox.service', () => ({
@@ -66,7 +76,8 @@ jest.mock('../modules/automation/notifications/inbox.service', () => ({
 
 import { apiRoutes } from '../api/routes/index';
 import { pressureScanV11Router } from '../api/routes/pressureScanV11';
-import { OFFICIAL_QUESTIONS } from '../services/pressureScanPdfService';
+import { OFFICIAL_QUESTIONS, analyzeScoreDistinction } from '../services/pressureScanPdfService';
+import { formatAppointmentDateTime } from '../services/email';
 import { buildFpsEmail02BookingConfirmation } from '../services/fpsCommunicationService';
 import { signBookingToken } from '../utils/bookingToken';
 import { signQualificationToken } from '../services/fpsQualificationService';
@@ -279,5 +290,65 @@ describe('FPS V1.1 Final Refinement — Questions, 24h Rule, Jan 5 2027 Min Date
       email: 'approved@example.com',
       fullName: 'Approved Founder',
     });
+  });
+
+  it('uses booking email (not scan.email) on cancel, formats dual timezone (Amsterdam + Dubai), and signs as Strategic Growth Partner', async () => {
+    // Dual timezone formatter check
+    const dual = formatAppointmentDateTime('2027-01-05T15:00:00+04:00', 'Europe/Amsterdam');
+    expect(dual.timeLabel).toBe('12:00 Amsterdam (15:00 Dubai)');
+    const dubaiOnly = formatAppointmentDateTime('2027-01-05T15:00:00+04:00', 'Asia/Dubai');
+    expect(dubaiOnly.timeLabel).toBe('15:00 (Dubai GST)');
+
+    // Cancel uses ledger.contactEmail (booking email) instead of scan.email
+    const ref = 'LP-FPS-2027-2001';
+    const token = signBookingToken(ref);
+    mockFindFirstSubmission.mockResolvedValue({
+      id: 'sub_diff_email',
+      referenceNumber: ref,
+      email: 'scan-original@example.com',
+      fullName: 'Jan Founder',
+      companyName: 'NL Corp',
+      phone: null,
+      scheduledReviewAt: new Date('2027-01-05T15:00:00+04:00'),
+      submittedContext: { bookingTimezone: 'Europe/Amsterdam' },
+    });
+    mockFindFirstScheduledEmail.mockResolvedValue({
+      appointmentId: 'appt_nl_1',
+      contactEmail: 'booking-typed@example.com',
+      htmlBody: JSON.stringify({ timezone: 'Europe/Amsterdam' }),
+    });
+    mockUpdateSubmission.mockResolvedValue({});
+    mockUpdateManyScheduledEmail.mockResolvedValue({ count: 1 });
+
+    await request(app)
+      .post('/api/v1/booking/cancel')
+      .send({ reference: ref, token })
+      .expect(200);
+
+    await new Promise((r) => setTimeout(r, 30));
+    expect(mockUpsertContact).toHaveBeenCalledWith(
+      expect.objectContaining({ email: 'booking-typed@example.com' })
+    );
+    const cancelEmailCall = mockSendEmail.mock.calls.find((c: any[]) =>
+      String(c[1]).includes('Cancelled')
+    );
+    expect(cancelEmailCall).toBeDefined();
+    expect(String(cancelEmailCall[2])).toContain('12:00 Amsterdam (15:00 Dubai)');
+    expect(String(cancelEmailCall[2])).toContain('Strategic Growth Partner');
+    expect(String(cancelEmailCall[2])).not.toContain('Founder — Leaders Performance');
+  });
+
+  it('prints actual equal domain score (not hardcoded 5.00/5.00) in Advisor PDF analysis', () => {
+    const equalDomains = [
+      { domain: 'Founder Involvement', mean: 2.0, normalised: 25 },
+      { domain: 'Decision Load', mean: 2.0, normalised: 25 },
+      { domain: 'Execution Rhythm', mean: 2.0, normalised: 25 },
+      { domain: 'Leadership Ownership', mean: 2.0, normalised: 25 },
+      { domain: 'Operational Resilience', mean: 2.0, normalised: 25 },
+    ];
+    const analysis = analyzeScoreDistinction(equalDomains);
+    expect(analysis.isAllTied).toBe(true);
+    expect(analysis.distinctionSummary).toContain('2.00/5.00');
+    expect(analysis.distinctionSummary).not.toContain('5.00/5.00');
   });
 });

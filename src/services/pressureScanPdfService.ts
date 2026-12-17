@@ -170,7 +170,7 @@ function getApprovedSignalBadge(mean: number): string {
 /**
  * Analyzes whether scores are tied or if standout areas exist, plus detects intra-domain answer conflicts
  */
-function analyzeScoreDistinction(
+export function analyzeScoreDistinction(
   domainScores: Array<{ domain: string; mean: number; normalised: number }>,
   answers?: any[]
 ) {
@@ -199,7 +199,7 @@ function analyzeScoreDistinction(
 
   if (isAllTied) {
     distinctionBadge = 'EQUALLY STRONG REPORTED SIGNALS (ALL 5 DOMAINS EQUAL)';
-    distinctionSummary = 'The scan reflects equally strong reported pressure across all five operational domains (5.00/5.00 — Emerging Signals) rather than an isolated functional bottleneck. Any suggestion that they interact or reinforce one another is framed as a possibility to explore in the review, not as an established finding. Recommended review flow: Anchor the opening discussion on the founder\'s immediate acute pain ("Which of these five friction areas caused you the most operational disruption this past week?") to uncover the root domino.';
+    distinctionSummary = `The scan reflects equally strong reported pressure across all five operational domains (${maxMean.toFixed(2)}/5.00 — ${getApprovedSignalBadge(maxMean)}) rather than an isolated functional bottleneck. Any suggestion that they interact or reinforce one another is framed as a possibility to explore in the review, not as an established finding. Recommended review flow: Anchor the opening discussion on the founder's immediate acute pain ("Which of these five friction areas caused you the most operational disruption this past week?") to uncover the root domino.`;
   } else if (isJoint) {
     const names = topTied.map(d => d.domain).join(' & ');
     distinctionBadge = `JOINT FOCUS SIGNALS (${topTied.length} TIED HIGHEST)`;
@@ -299,7 +299,7 @@ export function generateAdvisorBriefingPdf(data: PressureScanPdfData): Buffer {
   doc.addText('ORGANISATION & SCALE', col2X, doc.currentY + 15, { font: 'F2', size: 7.5, color: textMuted });
   doc.addText(data.companyName || 'Confidential Enterprise', col2X, doc.currentY + 28, { font: 'F2', size: 10.5, color: textDark });
   const rev = (data.submittedContext?.revenue || 'Under EUR 1M').replace(/€/g, 'EUR ');
-  const stage = data.submittedContext?.companyStage || data.submittedContext?.stage || 'Scale-stage';
+  const stage = data.submittedContext?.companyStage || data.submittedContext?.stage || 'Not specified';
   doc.addText(`Revenue: ${rev}`, col2X, doc.currentY + 41, { font: 'F1', size: 8.5, color: textMuted });
   doc.addText(`Stage: ${stage}`, col2X, doc.currentY + 54, { font: 'F1', size: 8.5, color: textMuted });
 
