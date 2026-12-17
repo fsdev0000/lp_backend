@@ -44,15 +44,15 @@ const SCALE_LABELS: Record<number, string> = {
 
 export const OFFICIAL_QUESTIONS = [
   { qNum: 1, domain: 'Founder Involvement', text: 'How often does day-to-day progress depend directly on your personal involvement?' },
-  { qNum: 2, domain: 'Founder Involvement', text: 'How often does operational momentum pause when you are unavailable or focused elsewhere?' },
+  { qNum: 2, domain: 'Founder Involvement', text: 'How often does day-to-day work slow down or stop when you are unavailable or focused elsewhere?' },
   { qNum: 3, domain: 'Decision Load', text: 'How often do important operational or strategic decisions wait for your review before work can proceed?' },
   { qNum: 4, domain: 'Decision Load', text: 'How often do decisions that belong at team level get escalated back to you?' },
   { qNum: 5, domain: 'Execution Rhythm', text: 'How often do strategic priorities or commitments slip without your repeated follow-up?' },
-  { qNum: 6, domain: 'Execution Rhythm', text: 'How often does delivery consistency require founder-level intervention to stay on schedule?' },
-  { qNum: 7, domain: 'Leadership Ownership', text: 'How often do leaders wait for your explicit direction before taking action on ambiguous challenges?' },
-  { qNum: 8, domain: 'Leadership Ownership', text: 'How often do leaders defer consequential accountability back to you instead of resolving outcomes?' },
-  { qNum: 9, domain: 'Operational Resilience', text: 'How often does unexpected operational friction disrupt your organisation\'s core rhythm?' },
-  { qNum: 10, domain: 'Operational Resilience', text: 'How sensitive is current performance when you or key team members are under sustained demand?' },
+  { qNum: 6, domain: 'Execution Rhythm', text: 'How often do you need to intervene personally to keep work on schedule?' },
+  { qNum: 7, domain: 'Leadership Ownership', text: 'How often do leaders wait for your direction before acting on problems where the next step is unclear?' },
+  { qNum: 8, domain: 'Leadership Ownership', text: 'How often do leaders pass responsibility for important outcomes back to you instead of resolving issues themselves?' },
+  { qNum: 9, domain: 'Operational Resilience', text: 'How often do unexpected operational problems disrupt the normal rhythm of your organisation?' },
+  { qNum: 10, domain: 'Operational Resilience', text: 'How often does performance decline when you or key team members are under sustained pressure?' },
 ];
 
 export const DOMAIN_ADVISORY_PROFILES: Record<string, {

@@ -8,19 +8,19 @@ const prisma = new PrismaClient();
 const defaultQuestions = [
   // 1. Founder Involvement (2 questions)
   { domain: "Founder Involvement", text: "How often does day-to-day progress depend directly on your personal involvement?" },
-  { domain: "Founder Involvement", text: "How often does operational momentum pause when you are unavailable or focused elsewhere?" },
+  { domain: "Founder Involvement", text: "How often does day-to-day work slow down or stop when you are unavailable or focused elsewhere?" },
   // 2. Decision Load (2 questions)
   { domain: "Decision Load", text: "How often do important operational or strategic decisions wait for your review before work can proceed?" },
   { domain: "Decision Load", text: "How often do decisions that belong at team level get escalated back to you?" },
   // 3. Execution Rhythm (2 questions)
   { domain: "Execution Rhythm", text: "How often do strategic priorities or commitments slip without your repeated follow-up?" },
-  { domain: "Execution Rhythm", text: "How often does delivery consistency require founder-level intervention to stay on schedule?" },
+  { domain: "Execution Rhythm", text: "How often do you need to intervene personally to keep work on schedule?" },
   // 4. Leadership Ownership (2 questions)
-  { domain: "Leadership Ownership", text: "How often do leaders wait for your explicit direction before taking action on ambiguous challenges?" },
-  { domain: "Leadership Ownership", text: "How often do leaders defer consequential accountability back to you instead of resolving outcomes?" },
+  { domain: "Leadership Ownership", text: "How often do leaders wait for your direction before acting on problems where the next step is unclear?" },
+  { domain: "Leadership Ownership", text: "How often do leaders pass responsibility for important outcomes back to you instead of resolving issues themselves?" },
   // 5. Operational Resilience (2 questions)
-  { domain: "Operational Resilience", text: "How often does unexpected operational friction disrupt your organisation's core rhythm?" },
-  { domain: "Operational Resilience", text: "How sensitive is current performance when you or key team members are under sustained demand?" },
+  { domain: "Operational Resilience", text: "How often do unexpected operational problems disrupt the normal rhythm of your organisation?" },
+  { domain: "Operational Resilience", text: "How often does performance decline when you or key team members are under sustained pressure?" },
 ];
 
 const defaultPressureOptions = [
@@ -32,7 +32,14 @@ const defaultPressureOptions = [
   { key: "unsure", title: "I am not sure yet", hint: "The scan questions will help clarify where directional pressure is concentrating." },
 ];
 
-const revenueBands = ["Under €1M", "€1M–€5M", "€5M–€15M", "€15M–€50M", "€50M+"];
+const revenueBands = [
+  "Under €1 million",
+  "€1–5 million",
+  "€5–10 million",
+  "€10–25 million",
+  "€25–50 million",
+  "Over €50 million",
+];
 const stages = ["Early-stage", "Growth-stage", "Scale-stage", "Mature"];
 const scaleOptions = [
   { key: "never", label: "Never", value: 1 },
@@ -75,8 +82,10 @@ async function main() {
   // deletes it: it only creates the seed keys that are missing.
   const seedConfig = ({ data }: { data: { key: string; value: string } }) =>
     prisma.systemConfig.upsert({ where: { key: data.key }, create: data, update: {} });
-  await seedConfig({
-    data: { key: 'revenueBands', value: JSON.stringify(revenueBands) },
+  await prisma.systemConfig.upsert({
+    where: { key: 'revenueBands' },
+    create: { key: 'revenueBands', value: JSON.stringify(revenueBands) },
+    update: { value: JSON.stringify(revenueBands) },
   });
   await seedConfig({
     data: { key: 'stages', value: JSON.stringify(stages) },
@@ -106,13 +115,15 @@ async function main() {
             { id: 'decisionInfluence', text: 'Where may your own decisions, standards or behaviour be influencing the current result?', required: true },
             { id: 'challengeView', text: 'Describe a recent situation in which someone challenged your view and you changed your decision or approach.\nWhat did you initially believe, what changed your view and what did you do differently?', required: true },
             { id: 'authorityToAct', text: 'Do you have the authority and practical ability to act on the decisions that may emerge?', options: ['Yes', 'Partly', 'No'], required: true },
-            { id: 'investmentReadiness', text: 'If there is a genuine fit, what level of investment are you currently prepared to make in accelerating this result?', options: [
-              { label: 'Up to AED 5,000', value: 'UP_TO_5K' },
-              { label: 'AED 5,001–9,999', value: 'FROM_5K_TO_10K' },
-              { label: 'AED 10,000–14,999', value: 'FROM_10K_TO_15K' },
-              { label: 'AED 15,000–19,999', value: 'FROM_15K_TO_20K' },
-              { label: 'AED 20,000 or more', value: 'OVER_20K' },
-            ], required: true },
+            {
+              id: 'investmentReadiness', text: 'If there is a genuine fit, what level of investment are you currently prepared to make in accelerating this result?', options: [
+                { label: 'Up to AED 5,000', value: 'UP_TO_5K' },
+                { label: 'AED 5,001–9,999', value: 'FROM_5K_TO_10K' },
+                { label: 'AED 10,000–14,999', value: 'FROM_10K_TO_15K' },
+                { label: 'AED 15,000–19,999', value: 'FROM_15K_TO_20K' },
+                { label: 'AED 20,000 or more', value: 'OVER_20K' },
+              ], required: true
+            },
             { id: 'availableForCall', text: 'Are you available for a confidential 30-minute conversation if Lionel determines there is a genuine fit?', options: ['Yes', 'No'], required: true }
           ]
         }

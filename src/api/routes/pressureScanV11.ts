@@ -157,11 +157,56 @@ pressureScanV11Router.get('/verify-access', async (req: Request, res: Response) 
     });
   }
 
+  let eligibility: {
+    revenueBand: string;
+    revenueBandEur: string;
+    currency: string;
+    role: string;
+    employeeBand: string;
+    primaryObjective: string;
+    companyName: string | null;
+    email: string | null;
+    fullName: string | null;
+  } | null = null;
+
+  try {
+    const record = await prisma.pressureScanQualification.findUnique({
+      where: { id: verified.qid },
+      select: {
+        email: true,
+        fullName: true,
+        companyName: true,
+        founderRole: true,
+        revenueBandEur: true,
+        originalCurrency: true,
+        originalRevenueBand: true,
+        employeeBand: true,
+        primaryObjective: true,
+      },
+    });
+    if (record) {
+      eligibility = {
+        revenueBand: record.originalRevenueBand || record.revenueBandEur,
+        revenueBandEur: record.revenueBandEur,
+        currency: record.originalCurrency,
+        role: record.founderRole,
+        employeeBand: record.employeeBand,
+        primaryObjective: record.primaryObjective,
+        companyName: record.companyName || null,
+        email: record.email || null,
+        fullName: record.fullName || null,
+      };
+    }
+  } catch (err: any) {
+    console.warn('[PressureScan V1.1] verify-access eligibility lookup warning:', err?.message || err);
+  }
+
   return res.status(200).json({
     success: true,
     accessGranted: true,
     qualificationId: verified.qid,
     status: verified.status,
+    eligibility,
   });
 });
 

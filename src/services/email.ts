@@ -557,6 +557,7 @@ export interface CalendarBookingEmailData {
   dateTimeStr: string;
   referenceNumber: string;
   zoomMeetingUrl?: string;
+  isReschedule?: boolean;
 }
 
 export async function sendCalendarBookingEmails(data: CalendarBookingEmailData) {
@@ -733,14 +734,22 @@ export async function sendCalendarBookingEmails(data: CalendarBookingEmailData) 
       const apptTimeOnly = !isNaN(parsedDate.getTime())
         ? `${parsedDate.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit', timeZone: 'Asia/Dubai' })} (Dubai GST)`
         : 'Dubai GST';
+      const manageUrl =
+        data.referenceNumber && data.referenceNumber !== 'FPS-2026-N/A'
+          ? scanScheduleUrl(frontendUrl, data.referenceNumber)
+          : undefined;
       const email02 = buildFpsEmail02BookingConfirmation({
         firstName,
         appointmentDate: apptDateOnly,
         appointmentTimeAndTimezone: apptTimeOnly,
         meetingDetails: zoomUrl,
+        manageUrl,
+        isReschedule: data.isReschedule,
       });
       await sendEmail(founderContactId, email02.subject, email02.htmlBody, undefined, undefined);
-      console.log(`[SUCCESS] V1.1 Email 02 (Appointment Confirmation) Sent to Founder: ${data.email} (Ref: ${data.referenceNumber})`);
+      console.log(
+        `[SUCCESS] V1.1 Email 02 (${data.isReschedule ? 'Reschedule' : 'Appointment'} Confirmation) Sent to Founder: ${data.email} (Ref: ${data.referenceNumber})`
+      );
     }
   } catch (err: any) {
     console.error('[ERROR] Failed to send Calendar booking email to founder:', err.message);
@@ -748,7 +757,9 @@ export async function sendCalendarBookingEmails(data: CalendarBookingEmailData) 
 
   // 2. LIONEL'S SIDE CALENDAR ALERT (Sent to lionel@leadersperformance.ae & info@leadersperformance.ae)
   try {
-    const staffSubject = `[Calendar Booked] 1-on-1 Session Confirmed: ${data.participantName} — ${data.companyName || 'Enterprise'} (Ref: ${data.referenceNumber})`;
+    const staffSubject = data.isReschedule
+      ? `[Calendar Rescheduled] 1-on-1 Session Updated: ${data.participantName} — ${data.companyName || 'Enterprise'} (Ref: ${data.referenceNumber})`
+      : `[Calendar Booked] 1-on-1 Session Confirmed: ${data.participantName} — ${data.companyName || 'Enterprise'} (Ref: ${data.referenceNumber})`;
     const staffHtml = `<!DOCTYPE html PUBLIC "-//W3C//DTD XHTML 1.0 Transitional//EN" "http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd">
 <html lang="en" xmlns="http://www.w3.org/1999/xhtml">
 <head>
@@ -905,6 +916,122 @@ export async function sendCalendarBookingEmails(data: CalendarBookingEmailData) 
   }
 }
 
+export interface BookingCancelledEmailData {
+  participantName: string;
+  email: string;
+  phone?: string;
+  companyName?: string;
+  previousDateTime?: Date | string | null;
+  referenceNumber?: string;
+  reason?: string;
+}
+
+/**
+ * Appointment Cancellation Confirmation Email (sent to visitor + brief staff alert)
+ */
+export async function sendBookingCancelledEmail(data: BookingCancelledEmailData) {
+  const frontendUrl = process.env.FRONTEND_URL || 'https://staging.leadersperformance.ae';
+  const ref = data.referenceNumber || '';
+  const rebookUrl = ref ? scanScheduleUrl(frontendUrl, ref) : `${frontendUrl}/diagnostics`;
+
+  let formattedPrev = '';
+  if (data.previousDateTime) {
+    try {
+      const d = new Date(data.previousDateTime);
+      if (!isNaN(d.getTime())) {
+        formattedPrev =
+          d.toLocaleString('en-GB', {
+            dateStyle: 'full',
+            timeStyle: 'short',
+            timeZone: 'Asia/Dubai',
+          }) + ' (Dubai GST)';
+      }
+    } catch (_) {}
+  }
+
+  const firstName = (data.participantName || 'Founder').trim().split(/\s+/)[0];
+
+  // 1. Visitor cancellation confirmation
+  try {
+    const founderContactId = await upsertContact({
+      email: data.email,
+      firstName,
+      lastName: (data.participantName || '').trim().split(/\s+/).slice(1).join(' ') || undefined,
+      phone: data.phone,
+      companyName: data.companyName,
+      tags: ['founder-pressure-scan', 'booking-cancelled'],
+    });
+    if (founderContactId) {
+      const subject = 'Your Strategic Review Appointment Has Been Cancelled';
+      const html = `<!DOCTYPE html>
+<html lang="en">
+<head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1.0"></head>
+<body style="margin:0;padding:0;background-color:#f2ede3;font-family:'Inter',Arial,Helvetica,sans-serif;color:#1b2637;">
+  <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#f2ede3;padding:32px 0;">
+    <tr>
+      <td align="center" style="padding:0 12px;">
+        <table role="presentation" width="600" cellpadding="0" cellspacing="0" border="0" style="max-width:600px;width:100%;background-color:#fbf8f2;border:1px solid #ebe4db;margin:0 auto;text-align:left;">
+          <tr>
+            <td style="background-color:#021329;border-bottom:1px solid #d0a35a;padding:30px 40px;">
+              <a href="https://leadersperformance.ae" target="_blank" style="text-decoration:none;display:inline-block;">
+                <img src="https://tpyudbsbzrhhngulxyxp.supabase.co/storage/v1/object/public/avatars/branding/logo-gold.png" alt="Leaders Performance" width="146" style="display:block;width:146px;height:auto;border:0;" />
+              </a>
+            </td>
+          </tr>
+          <tr>
+            <td style="padding:36px 40px;font-size:15px;line-height:24px;color:#1b2637;">
+              <p>Hi ${escapeHtml(firstName)},</p>
+              <p>Your Founder Pressure Scan Strategic Review appointment with <strong>Lionel Eersteling</strong> has been cancelled free of charge.</p>
+              ${formattedPrev ? `<p><strong>Cancelled Slot:</strong> ${escapeHtml(formattedPrev)}</p>` : ''}
+              ${ref ? `<p><strong>Scan Reference:</strong> ${escapeHtml(ref)}</p>` : ''}
+              <p>If you would like to schedule a new time in the future, you can choose a new slot here: <a href="${escapeHtml(rebookUrl)}" target="_blank" style="color:#9f6511;text-decoration:underline;">Book a new Strategic Review</a>.</p>
+              <p style="margin-top:28px;">Best regards,<br/><strong>Lionel Eersteling</strong><br/><span style="color:#64748b;font-size:13px;">Founder — Leaders Performance</span></p>
+            </td>
+          </tr>
+          <tr>
+            <td style="background-color:#010d20;border-top:1px solid #d0a35a;padding:20px 40px;color:#fbf8f2;font-size:12px;">
+              Leaders Performance &middot; Executive Advisory &middot; Dubai, UAE
+            </td>
+          </tr>
+        </table>
+      </td>
+    </tr>
+  </table>
+</body>
+</html>`;
+      await sendEmail(founderContactId, subject, html, undefined, undefined);
+      console.log(`[SUCCESS] Booking Cancellation Email Sent to Founder: ${data.email} (Ref: ${ref || 'N/A'})`);
+    }
+  } catch (err: any) {
+    console.error('[ERROR] Failed to send Booking Cancellation email to founder:', err?.message || err);
+  }
+
+  // 2. Staff notification
+  try {
+    const staffEmails = ['lionel@leadersperformance.ae', 'info@leadersperformance.ae'];
+    const staffSubject = `[Calendar Cancelled] 1-on-1 Session Cancelled: ${data.participantName || data.email}${ref ? ` (Ref: ${ref})` : ''}`;
+    const staffHtml = `<div style="font-family:Inter,Arial,sans-serif;color:#1b2637;line-height:1.6;">
+      <p><strong>${escapeHtml(data.participantName || data.email)}</strong> (${escapeHtml(data.email)}) cancelled their Founder Pressure Scan Strategic Review appointment.</p>
+      ${formattedPrev ? `<p><strong>Previous Slot:</strong> ${escapeHtml(formattedPrev)}</p>` : ''}
+      ${ref ? `<p><strong>Reference:</strong> ${escapeHtml(ref)}</p>` : ''}
+      ${data.reason ? `<p><strong>Reason:</strong> ${escapeHtml(data.reason)}</p>` : ''}
+    </div>`;
+    for (const staffEmail of staffEmails) {
+      const staffContactId = await upsertContact({
+        email: staffEmail,
+        firstName: staffEmail.startsWith('lionel') ? 'Lionel' : 'Leaders',
+        lastName: staffEmail.startsWith('lionel') ? 'Eersteling' : 'Performance',
+        tags: ['lp-staff', 'calendar-alert'],
+      });
+      if (staffContactId) {
+        await sendEmail(staffContactId, staffSubject, staffHtml, undefined, undefined);
+      }
+    }
+  } catch (err: any) {
+    console.error('[ERROR] Failed to send Booking Cancellation alert to staff:', err?.message || err);
+  }
+}
+
 export interface BookingReminderEmailData {
   participantName: string;
   email: string;
@@ -920,6 +1047,11 @@ export interface BookingReminderEmailData {
  */
 export async function sendBookingReminder24hEmail(data: BookingReminderEmailData) {
   try {
+    const frontendUrl = process.env.FRONTEND_URL || 'https://staging.leadersperformance.ae';
+    const manageUrl =
+      data.referenceNumber && data.referenceNumber !== 'FPS-2026-N/A'
+        ? scanScheduleUrl(frontendUrl, data.referenceNumber)
+        : undefined;
     const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
     let formattedDate = data.dateTimeStr;
     try {
@@ -1040,7 +1172,11 @@ export async function sendBookingReminder24hEmail(data: BookingReminderEmailData
               <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="background-color:#faf7f2;border-left:3px solid #9f6511;border-top:1px solid #ebe4db;border-right:1px solid #ebe4db;border-bottom:1px solid #ebe4db;padding:16px 20px;">
                 <tr>
                   <td style="font-family:'Inter',Arial,sans-serif;font-size:13px;line-height:20px;color:#4a5568;">
-                    <strong style="color:#1b2637;">Preparation Note:</strong> Please ensure your camera and audio are set up 2 minutes prior. Lionel will review your scan answers beforehand to focus directly on strategic priorities.
+                    <strong style="color:#1b2637;">Preparation Note:</strong> Please ensure your camera and audio are set up 2 minutes prior. Lionel will review your scan answers beforehand to focus directly on strategic priorities.${
+                      manageUrl
+                        ? `<br/><br/>You can reschedule or cancel free of charge up to 24 hours before your appointment: <a href="${escapeHtml(manageUrl)}" target="_blank" style="color:#9f6511;text-decoration:underline;">Manage your booking</a>.`
+                        : ''
+                    }
                   </td>
                 </tr>
               </table>
@@ -1237,6 +1373,11 @@ export async function sendBookingReminder2hEmail(data: BookingReminderEmailData)
  */
 export async function sendBookingReminder1hEmail(data: BookingReminderEmailData): Promise<boolean> {
   try {
+    const frontendUrl = process.env.FRONTEND_URL || 'https://staging.leadersperformance.ae';
+    const manageUrl =
+      data.referenceNumber && data.referenceNumber !== 'FPS-2026-N/A'
+        ? scanScheduleUrl(frontendUrl, data.referenceNumber)
+        : undefined;
     const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
     let formattedDate = data.dateTimeStr;
     try {
@@ -1339,7 +1480,11 @@ export async function sendBookingReminder1hEmail(data: BookingReminderEmailData)
                       LIVE RESULTS REVIEW
                     </div>
                     <div style="font-family:'Inter',Arial,sans-serif;font-size:13.5px;color:#1b2637;line-height:20px;">
-                      Lionel will review and discuss your diagnostic evaluation live with you during this consultation.
+                      Lionel will review and discuss your diagnostic evaluation live with you during this consultation.${
+                        manageUrl
+                          ? `<br/><br/><a href="${escapeHtml(manageUrl)}" target="_blank" style="color:#9f6511;text-decoration:underline;font-size:13px;">View booking details</a>`
+                          : ''
+                      }
                     </div>
                   </td>
                 </tr>

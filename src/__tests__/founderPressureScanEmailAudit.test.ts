@@ -387,8 +387,8 @@ describe('Founder Pressure Scan — Complete Email Audit & Verification Suite', 
       appointmentDate: origAppt,
     });
 
-    // Reschedule appointment to 7 days from now
-    const newAppt = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    // Reschedule appointment to at least 7 days from now and on/after 2027-01-05
+    const newAppt = new Date(Math.max(Date.now() + 7 * 24 * 60 * 60 * 1000, new Date('2027-01-12T00:00:00Z').getTime()));
     const newDateStr = newAppt.toISOString().split('T')[0];
 
     const res = await request(app)

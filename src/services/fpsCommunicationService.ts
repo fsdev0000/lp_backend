@@ -116,25 +116,38 @@ export function buildFpsEmail01Completion(params: {
   };
 }
 
-/** Email 02 — Appointment Confirmation (Section 9, pre-approved standard template) */
+/** Email 02 — Appointment Confirmation / Reschedule Confirmation (Section 9, pre-approved standard template) */
 export function buildFpsEmail02BookingConfirmation(params: {
   firstName: string;
   appointmentDate: string;
   appointmentTimeAndTimezone: string;
   meetingDetails: string;
+  manageUrl?: string;
+  isReschedule?: boolean;
 }): { subject: string; htmlBody: string } {
   const fn = escapeHtml(params.firstName || 'Founder');
+  const isReschedule = Boolean(params.isReschedule);
+  const manageBlock = params.manageUrl
+    ? `<p>You can reschedule or cancel free of charge up to 24 hours before your appointment: <a href="${escapeHtml(params.manageUrl)}" target="_blank" style="color:#9f6511;text-decoration:underline;">Manage your booking</a>.</p>`
+    : `<p>You can reschedule or cancel free of charge up to 24 hours before your appointment.</p>`;
   return {
-    subject: 'Your Strategic Review Is Confirmed',
+    subject: isReschedule
+      ? 'Your Strategic Review Has Been Rescheduled'
+      : 'Your Strategic Review Is Confirmed',
     htmlBody: wrapBrandedEmail(`
       <p>Hi ${fn},</p>
-      <p>Your Founder Pressure Scan Strategic Review has been confirmed.</p>
+      <p>${
+        isReschedule
+          ? 'Your Founder Pressure Scan Strategic Review has been rescheduled to a new time.'
+          : 'Your Founder Pressure Scan Strategic Review has been confirmed.'
+      }</p>
       <p>
         <strong>Date:</strong> ${escapeHtml(params.appointmentDate)}<br/>
         <strong>Time:</strong> ${escapeHtml(params.appointmentTimeAndTimezone)}<br/>
         <strong>Duration:</strong> 30 minutes<br/>
-        <strong>Location / Meeting Link:</strong> ${escapeHtml(params.meetingDetails)}
+        <strong>Location / Meeting Link:</strong> <a href="${escapeHtml(params.meetingDetails)}" target="_blank" style="color:#9f6511;text-decoration:underline;">${escapeHtml(params.meetingDetails)}</a>
       </p>
+      ${manageBlock}
       <p>During our session, we will explore the findings from your assessment in the context of your organisation, leadership structure and business ambitions.</p>
       <p>On the day of our meeting, you will receive a personalised overview of the primary areas we will explore together.</p>
       <p>I look forward to our conversation.</p>

@@ -3,7 +3,7 @@ import { randomUUID, timingSafeEqual } from 'crypto';
 import { prisma } from '../../utils/prisma';
 import { z } from 'zod';
 import { upsertContact, createOpportunity, createOpportunityWithDedup, bookAppointment, updateAppointment, cancelAppointment, getFreeSlots, getMonthAvailability, getCalendarInfo } from '../../services/ghl';
-import { sendCalendarBookingEmails } from '../../services/email';
+import { sendCalendarBookingEmails, sendBookingCancelledEmail } from '../../services/email';
 import { syncLeadAttribution, siteHostFromRequest } from '../../services/attributionService';
 import { consentRoutes } from './consent';
 import { assessmentRateLimiter, createRateLimiter } from '../../middleware/rateLimiter';
@@ -60,8 +60,14 @@ function requireLeadersPerformanceBrand(req: Request, res: Response, next: NextF
 const bookingRateLimiter = createRateLimiter({ limit: 10 });
 // Public calendar reads, which call GHL: 120 per IP per hour.
 const availabilityRateLimiter = createRateLimiter({ limit: 120 });
-// A review conversation needs preparation: it can be booked or moved to a time at least 24 hours away.
+// A review conversation needs preparation: it can be booked, rescheduled, or cancelled up to 24 hours before start.
 const BOOKING_MIN_NOTICE_MS = 24 * 60 * 60 * 1000;
+// First bookable date for Founder Pressure Scan strategic reviews (Dubai GST). Configurable via BOOKING_MIN_DATE.
+function getBookingMinDateMs(): number {
+  const minDate = (process.env.BOOKING_MIN_DATE || '2027-01-05').trim();
+  const parsed = new Date(`${minDate}T00:00:00+04:00`).getTime();
+  return Number.isFinite(parsed) ? parsed : new Date('2027-01-05T00:00:00+04:00').getTime();
+}
 
 function verifyBookingToken(key: string, token: string): boolean {
   const expected = signBookingToken(key);
@@ -139,11 +145,27 @@ async function findVerifiedBooking(reference: string | undefined, appointmentId:
   const email = (scan?.email || ledger?.contactEmail || '').trim().toLowerCase();
   if (!email) return null;
 
+  // Resolve the current appointment start time from the scan record or scheduled email ledger
+  let currentAppointmentAt: Date | null = scan?.scheduledReviewAt ?? null;
+  if (!currentAppointmentAt && ledger) {
+    const lastSeg = (ledger.idempotencyKey || '').split(':').pop() || '';
+    if (/^\d{12,}$/.test(lastSeg)) {
+      const parsedMs = Number(lastSeg);
+      if (Number.isFinite(parsedMs)) currentAppointmentAt = new Date(parsedMs);
+    }
+    if (!currentAppointmentAt && ledger.emailType === 'reminder_24h') {
+      currentAppointmentAt = new Date(ledger.sendAt.getTime() + 24 * 60 * 60 * 1000);
+    } else if (!currentAppointmentAt && ledger.emailType === 'reminder_1h') {
+      currentAppointmentAt = new Date(ledger.sendAt.getTime() + 60 * 60 * 1000);
+    }
+  }
+
   return {
     scan,
     email,
     appointmentId: ledger?.appointmentId || undefined,
     referenceNumber: scan?.referenceNumber,
+    currentAppointmentAt,
   };
 }
 
@@ -1347,6 +1369,9 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
     if (isNaN(appointmentDate.getTime()) || appointmentDate.getTime() < Date.now() + BOOKING_MIN_NOTICE_MS) {
       return res.status(400).json({ error: 'Please choose a time at least 24 hours from now.' });
     }
+    if (appointmentDate.getTime() < getBookingMinDateMs()) {
+      return res.status(400).json({ error: 'Appointments are available from 5 January 2027 onwards.' });
+    }
 
     const scan = reference
       ? await prisma.pressureScanSubmission.findFirst({
@@ -1531,6 +1556,16 @@ apiRoutes.post('/booking/reschedule', bookingRateLimiter, async (req, res) => {
       return res.status(403).json({ error: 'This booking link is not valid.' });
     }
 
+    // 24-hour rule on the existing appointment: rescheduling is only allowed up to 24 hours before start
+    if (
+      booking.currentAppointmentAt &&
+      booking.currentAppointmentAt.getTime() < Date.now() + BOOKING_MIN_NOTICE_MS
+    ) {
+      return res.status(400).json({
+        error: 'Appointments can only be rescheduled up to 24 hours before the scheduled start time.',
+      });
+    }
+
     let formattedTime = time;
     const timeMatch = time.match(/(\d+):(\d+)\s*(AM|PM)/i);
     if (timeMatch) {
@@ -1551,6 +1586,9 @@ apiRoutes.post('/booking/reschedule', bookingRateLimiter, async (req, res) => {
     const newAppointmentDate = new Date(dateTimeWithTz);
     if (isNaN(newAppointmentDate.getTime()) || newAppointmentDate.getTime() < Date.now() + BOOKING_MIN_NOTICE_MS) {
       return res.status(400).json({ error: 'Please choose a time at least 24 hours from now.' });
+    }
+    if (newAppointmentDate.getTime() < getBookingMinDateMs()) {
+      return res.status(400).json({ error: 'Appointments are available from 5 January 2027 onwards.' });
     }
 
     // Move the GHL appointment first: if the slot can't be had, nothing else changes.
@@ -1601,6 +1639,7 @@ apiRoutes.post('/booking/reschedule', bookingRateLimiter, async (req, res) => {
       dateTimeStr: dateTimeWithTz,
       referenceNumber: booking.referenceNumber || 'FPS-2026-N/A',
       zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+      isReschedule: true,
     }).catch((e) => console.error('[Booking Reschedule] Error sending confirmation:', e));
 
     // CRM in-app notification feed
@@ -1653,6 +1692,16 @@ apiRoutes.post('/booking/cancel', bookingRateLimiter, async (req, res) => {
       return res.status(403).json({ error: 'This booking link is not valid.' });
     }
 
+    // 24-hour rule on the existing appointment: cancelling is only allowed up to 24 hours before start
+    if (
+      booking.currentAppointmentAt &&
+      booking.currentAppointmentAt.getTime() < Date.now() + BOOKING_MIN_NOTICE_MS
+    ) {
+      return res.status(400).json({
+        error: 'Appointments can only be cancelled up to 24 hours before the scheduled start time.',
+      });
+    }
+
     if (booking.appointmentId) {
       try {
         await cancelAppointment(booking.appointmentId);
@@ -1682,6 +1731,17 @@ apiRoutes.post('/booking/cancel', bookingRateLimiter, async (req, res) => {
       appointmentId: booking.appointmentId,
       referenceNumber: booking.referenceNumber,
     }).catch((e: unknown) => console.warn('[Booking Cancel] Email 02/03 cancel warning:', e));
+
+    // Send appointment cancellation confirmation to visitor + brief staff alert
+    sendBookingCancelledEmail({
+      participantName: booking.scan?.fullName || 'Founder',
+      email: booking.email,
+      phone: booking.scan?.phone || undefined,
+      companyName: booking.scan?.companyName || undefined,
+      previousDateTime: previousReviewAt || booking.currentAppointmentAt,
+      referenceNumber: booking.referenceNumber,
+      reason: reason || undefined,
+    }).catch((e) => console.error('[Booking Cancel] Error sending cancellation email:', e));
 
     // CRM in-app notification feed (one per cancelled booking time)
     const bookingKey = booking.referenceNumber || booking.appointmentId || booking.email;
@@ -1758,7 +1818,14 @@ apiRoutes.get('/bookings/availability', availabilityRateLimiter, async (req, res
       return res.status(400).json({ error: 'A valid date (YYYY-MM-DD) is required' });
     }
     const slots = await getFreeSlots(date);
-    res.status(200).json(slots);
+    const earliest = Math.max(Date.now() + BOOKING_MIN_NOTICE_MS, getBookingMinDateMs());
+    const filteredSlots = Array.isArray(slots)
+      ? slots.filter((s: any) => {
+          const ts = new Date(typeof s === 'string' ? s : s?.startTime || '').getTime();
+          return !Number.isFinite(ts) || ts >= earliest;
+        })
+      : slots;
+    res.status(200).json(filteredSlots);
   } catch (error) {
     console.error('Failed to get availability:', error);
     res.status(500).json({ error: 'Failed to fetch availability' });
@@ -1829,8 +1896,8 @@ apiRoutes.get('/bookings/availability/month', availabilityRateLimiter, async (re
       };
     }
 
-    // Only times at least 24 hours away (Dubai time). A new object: the month map is cached.
-    const earliest = Date.now() + BOOKING_MIN_NOTICE_MS;
+    // Only times at least 24 hours away AND on/after BOOKING_MIN_DATE (default 2027-01-05, Dubai GST).
+    const earliest = Math.max(Date.now() + BOOKING_MIN_NOTICE_MS, getBookingMinDateMs());
     const bookable: Record<string, string[]> = {};
     for (const [dateStr, times] of Object.entries(availability)) {
       const filtered = times.filter((t) => new Date(`${dateStr}T${t}:00+04:00`).getTime() >= earliest);
