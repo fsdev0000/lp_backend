@@ -1174,7 +1174,7 @@ export async function sendBookingReminder24hEmail(data: BookingReminderEmailData
                   <td style="font-family:'Inter',Arial,sans-serif;font-size:13px;line-height:20px;color:#4a5568;">
                     <strong style="color:#1b2637;">Preparation Note:</strong> Please ensure your camera and audio are set up 2 minutes prior. Lionel will review your scan answers beforehand to focus directly on strategic priorities.${
                       manageUrl
-                        ? `<br/><br/>You can reschedule or cancel free of charge up to 24 hours before your appointment: <a href="${escapeHtml(manageUrl)}" target="_blank" style="color:#9f6511;text-decoration:underline;">Manage your booking</a>.`
+                        ? `<br/><br/><a href="${escapeHtml(manageUrl)}" target="_blank" style="color:#9f6511;text-decoration:underline;">View booking details</a>`
                         : ''
                     }
                   </td>
