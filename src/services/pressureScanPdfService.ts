@@ -556,8 +556,9 @@ export function generateParticipantResultsPdf(data: PressureScanPdfData): Buffer
   let explanation = '';
 
   if (analysis.isAllTied) {
+    const tiedMean = analysis.orderedDomains[0]?.mean ?? data.overallRawMean ?? 0;
     headline = 'Equally Strong Reported Signals Across All Five Domains';
-    explanation = 'Your responses reflect equally strong reported pressure across all five operational domains (5.00 / 5.00 — Emerging Signals) rather than an isolated functional bottleneck. Any potential interaction between these domains represents a possibility to explore during your review with Lionel Eersteling, helping anchor which operational lever to address first.';
+    explanation = `Your responses reflect equally strong reported pressure across all five operational domains (${tiedMean.toFixed(2)} / 5.00 — ${getApprovedSignalBadge(tiedMean)}) rather than an isolated functional bottleneck. Any potential interaction between these domains represents a possibility to explore during your review with Lionel Eersteling, helping anchor which operational lever to address first.`;
   } else {
     const primaryName = data.primarySignalAreas[0] || analysis.orderedDomains[0]?.domain;
     const isEmerging = (analysis.orderedDomains[0]?.mean ?? 0) >= 3.5;

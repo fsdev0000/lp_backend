@@ -89,11 +89,17 @@ export function formatAppointmentDateTime(
     timeZone: validTz,
   });
   const city = timezoneCityLabel(validTz);
-  const timeLabel = `${localTime} ${city} (${dubaiTime} Dubai)`;
+  const differentDay = localDate !== dubaiDate;
+  const timeLabel = differentDay
+    ? `${localTime} ${city} (${dubaiTime} Dubai, ${dubaiDate})`
+    : `${localTime} ${city} (${dubaiTime} Dubai)`;
+  const fullLabel = differentDay
+    ? `${localDate} at ${localTime} ${city} (${dubaiDate} at ${dubaiTime} Dubai)`
+    : `${localDate} at ${localTime} ${city} (${dubaiTime} Dubai)`;
   return {
     dateLabel: localDate,
     timeLabel,
-    fullLabel: `${localDate} at ${timeLabel}`,
+    fullLabel,
   };
 }
 

@@ -296,6 +296,9 @@ describe('FPS V1.1 Final Refinement — Questions, 24h Rule, Jan 5 2027 Min Date
     // Dual timezone formatter check
     const dual = formatAppointmentDateTime('2027-01-05T15:00:00+04:00', 'Europe/Amsterdam');
     expect(dual.timeLabel).toBe('12:00 Amsterdam (15:00 Dubai)');
+    const diffDay = formatAppointmentDateTime('2027-01-05T18:00:00+04:00', 'Pacific/Auckland');
+    expect(diffDay.fullLabel).toContain('Wednesday, 6 January 2027');
+    expect(diffDay.fullLabel).toContain('Tuesday, 5 January 2027');
     const dubaiOnly = formatAppointmentDateTime('2027-01-05T15:00:00+04:00', 'Asia/Dubai');
     expect(dubaiOnly.timeLabel).toBe('15:00 (Dubai GST)');
 
