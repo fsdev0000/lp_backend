@@ -236,6 +236,23 @@ export interface AdminBriefingData {
   opening_question?: string;
 }
 
+export const PRESSURE_REASON_LABELS: Record<string, string> = {
+  founder_involvement: 'Progress still depends heavily on my personal involvement',
+  decision_load: 'Too many decisions continue to concentrate around me',
+  execution_rhythm: 'Execution and commitments slip without repeated intervention',
+  leadership_ownership: 'Leaders hesitate to make decisions or take full ownership',
+  operational_resilience: 'The organisation struggles when I am unavailable or focused elsewhere',
+  unsure: 'I am not sure yet',
+};
+
+export function resolvePressureReasonLabel(raw?: string | null): string {
+  const clean = (raw || '').trim();
+  if (!clean) {
+    return 'We are preparing for the next stage of growth and I want to understand where my involvement may be limiting leadership ownership and execution.';
+  }
+  return PRESSURE_REASON_LABELS[clean.toLowerCase()] || clean;
+}
+
 export async function buildAdminBriefingEmail(founderData: AdminBriefingData): Promise<{ subject: string; html: string; referenceNumber: string; companyName: string }> {
   const templatePath = path.join(__dirname, '../../templates/internal-consultant-briefing.html');
   const rawTemplate = fs.readFileSync(templatePath, 'utf8');
@@ -249,11 +266,7 @@ export async function buildAdminBriefingEmail(founderData: AdminBriefingData): P
   const backendUrl = process.env.BACKEND_URL || frontendUrl;
   const reviewUrl = founderData.review_url || `${backendUrl}/api/v1/scan/review/${encodeURIComponent(referenceNumber)}/pdf`;
 
-  const initialReason = (
-    founderData.initial_reason ||
-    founderData.reason ||
-    'We are preparing for the next stage of growth and I want to understand where my involvement may be limiting leadership ownership and execution.'
-  ).trim();
+  const initialReason = resolvePressureReasonLabel(founderData.initial_reason || founderData.reason);
 
   // Subject requirement: [Founder Pressure Scan] New Submission: [Name] - [Company] (Ref: [Ref])
   const subject = `[Founder Pressure Scan] New Submission: ${participantName} — ${companyName} (Ref: ${referenceNumber})`;
@@ -640,7 +653,7 @@ export async function sendCalendarBookingEmails(data: CalendarBookingEmailData) 
   const frontendUrl = process.env.FRONTEND_URL || 'https://staging.leadersperformance.ae';
   const backendUrl = process.env.BACKEND_URL || frontendUrl;
   const secureReviewUrl = `${backendUrl}/api/v1/scan/review/${encodeURIComponent(data.referenceNumber)}/pdf`;
-  const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
+  const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
 
   const formattedAppt = formatAppointmentDateTime(data.dateTimeStr, data.timezone);
   const formattedDate = formattedAppt.fullLabel;
@@ -1097,7 +1110,7 @@ export async function sendBookingReminder24hEmail(data: BookingReminderEmailData
       data.referenceNumber && data.referenceNumber !== 'FPS-2026-N/A'
         ? scanScheduleUrl(frontendUrl, data.referenceNumber)
         : undefined;
-    const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
+    const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
     const formattedDate = formatAppointmentDateTime(data.dateTimeStr, data.timezone).fullLabel;
 
     const subject = `[Reminder] Your 1-on-1 Strategic Review with Lionel Eersteling Tomorrow (Ref: ${data.referenceNumber})`;
@@ -1260,7 +1273,7 @@ export async function sendBookingReminder24hEmail(data: BookingReminderEmailData
  */
 export async function sendBookingReminder2hEmail(data: BookingReminderEmailData) {
   try {
-    const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
+    const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
     const formattedDate = formatAppointmentDateTime(data.dateTimeStr, data.timezone).fullLabel;
 
     const subject = `[Starting in 2 Hours] Your 1-on-1 Strategic Review with Lionel Eersteling (Ref: ${data.referenceNumber})`;
@@ -1407,7 +1420,7 @@ export async function sendBookingReminder1hEmail(data: BookingReminderEmailData)
       data.referenceNumber && data.referenceNumber !== 'FPS-2026-N/A'
         ? scanScheduleUrl(frontendUrl, data.referenceNumber)
         : undefined;
-    const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
+    const zoomUrl = data.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
     const formattedDate = formatAppointmentDateTime(data.dateTimeStr, data.timezone).fullLabel;
 
     const subject = `[Starting in 1 Hour] Your 1-on-1 Strategic Review with Lionel Eersteling (Ref: ${data.referenceNumber})`;

@@ -238,6 +238,7 @@ export async function scheduleAppointmentReminders(
   const zoomUrl =
     params.zoomUrl ||
     process.env.REVIEW_MEETING_URL ||
+    process.env.MASTERCLASS_MEETING_URL ||
     'https://zoom.us/j/7114427991?pwd=leadersperformance';
 
   let reminder24hId: string | undefined;

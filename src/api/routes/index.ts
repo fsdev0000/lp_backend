@@ -60,6 +60,8 @@ function requireLeadersPerformanceBrand(req: Request, res: Response, next: NextF
 
 // Public booking calls (schedule, reschedule, cancel): 10 per IP per hour.
 const bookingRateLimiter = createRateLimiter({ limit: 10 });
+// Public scan lookup calls: 30 per IP per hour (protects against reference/email enumeration).
+const scanLookupRateLimiter = createRateLimiter({ limit: 30 });
 // Public calendar reads, which call GHL: 120 per IP per hour.
 const availabilityRateLimiter = createRateLimiter({ limit: 120 });
 // A review conversation needs preparation: it can be booked, rescheduled, or cancelled up to 24 hours before start.
@@ -181,6 +183,7 @@ async function findVerifiedBooking(reference: string | undefined, appointmentId:
     referenceNumber: scan?.referenceNumber,
     currentAppointmentAt,
     timezone,
+    alreadyCancelled: scan ? !scan.scheduledReviewAt : ledger?.status === 'cancelled',
   };
 }
 
@@ -794,7 +797,7 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
         privacyAcknowledged: true,
         marketingConsent,
         reviewStatus: 'AWAITING_REVIEW',
-        zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+        zoomMeetingUrl: process.env.REVIEW_MEETING_URL || process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
         // The site the scan came from, so staging and laptop scans stay out of production numbers.
         host: siteHostFromRequest(req),
       },
@@ -1060,17 +1063,18 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
  *       500:
  *         description: Internal Server Error
  */
-apiRoutes.get('/scan/lookup', async (req, res) => {
+apiRoutes.get('/scan/lookup', scanLookupRateLimiter, async (req, res) => {
   try {
     const rawEmail = (typeof req.query.email === 'string' ? req.query.email : '').trim().toLowerCase();
     const rawRef = (typeof req.query.ref === 'string' ? req.query.ref : typeof req.query.id === 'string' ? req.query.id : '').trim();
+    const rawToken = (typeof req.query.t === 'string' ? req.query.t : typeof req.query.token === 'string' ? req.query.token : '').trim();
 
     if (!rawEmail && !rawRef) {
       return res.status(400).json({ error: 'Valid business email or reference number is required.' });
     }
 
-    // Direct lookup by reference number or ID: a link from the founder's own email. Only what the website's
-    // booking screen reads (no signal, classification, score or scan id).
+    // Direct lookup by reference number or ID: PII (name, email, company, Zoom link) is returned ONLY when
+    // accompanied by a valid signed booking token (`t` / `token`). Without a valid token, return status only.
     if (rawRef) {
       const submission = await prisma.pressureScanSubmission.findFirst({
         where: {
@@ -1082,21 +1086,27 @@ apiRoutes.get('/scan/lookup', async (req, res) => {
         return res.json({ found: false, status: 'NOT_FOUND' });
       }
 
-      const zoomUrl = submission.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
+      const hasValidToken = Boolean(rawToken && verifyBookingToken(submission.referenceNumber, rawToken));
+      const zoomUrl = submission.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance';
       // Only a review still ahead counts as scheduled (cancel clears the time; a past one can be booked again).
       const isScheduled = Boolean(submission.scheduledReviewAt && submission.scheduledReviewAt.getTime() > Date.now());
 
       return res.json({
         found: true,
         status: isScheduled ? 'ALREADY_SCHEDULED' : 'AWAITING_SCHEDULE',
-        submission: {
-          referenceNumber: submission.referenceNumber,
-          fullName: submission.fullName,
-          companyName: submission.companyName,
-          email: submission.email,
-          scheduledReviewAt: submission.scheduledReviewAt,
-          zoomJoinUrl: isScheduled ? zoomUrl : null,
-        },
+        submission: hasValidToken
+          ? {
+              referenceNumber: submission.referenceNumber,
+              fullName: submission.fullName,
+              companyName: submission.companyName,
+              email: submission.email,
+              scheduledReviewAt: submission.scheduledReviewAt,
+              zoomJoinUrl: isScheduled ? zoomUrl : null,
+            }
+          : {
+              referenceNumber: submission.referenceNumber,
+              scheduledReviewAt: submission.scheduledReviewAt,
+            },
         referenceNumber: submission.referenceNumber,
       });
     }
@@ -1170,7 +1180,7 @@ apiRoutes.get('/scan/review/:referenceNumber', requireCrmAuth, requireWorkspaceA
       reviewerDecision: submission.reviewerDecision,
       reviewedAt: submission.reviewedAt,
       reviewedBy: submission.reviewedBy,
-      zoomMeetingUrl: submission.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+      zoomMeetingUrl: submission.zoomMeetingUrl || process.env.REVIEW_MEETING_URL || process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
       scheduledReviewAt: submission.scheduledReviewAt,
       submittedAt: submission.createdAt,
     });
@@ -1418,7 +1428,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
         where: { id: scan.id },
         data: {
           scheduledReviewAt: appointmentDate,
-          zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+          zoomMeetingUrl: process.env.REVIEW_MEETING_URL || process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
           ...(bookingTimezone ? { submittedContext: { ...existingCtx, bookingTimezone } as any } : {}),
         },
       }).catch((e: unknown) => console.warn('[Pressure Scan] Could not link booking to scan ref:', e));
@@ -1496,7 +1506,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
       companyName: finalCompany,
       phone: finalPhone,
       appointmentDate: appointmentDate,
-      zoomUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+      zoomUrl: process.env.REVIEW_MEETING_URL || process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
       timezone: bookingTimezone,
     });
 
@@ -1510,7 +1520,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
       companyName: finalCompany || 'Enterprise',
       dateTimeStr: dateTimeWithTz,
       referenceNumber: reference || 'FPS-2026-N/A',
-      zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+      zoomMeetingUrl: process.env.REVIEW_MEETING_URL || process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
       timezone: bookingTimezone,
     }).catch((e) => console.error('[Pressure Scan] Error sending calendar booking emails:', e));
 
@@ -1538,7 +1548,7 @@ apiRoutes.post('/booking/schedule', bookingRateLimiter, async (req, res) => {
       success: true,
       message: 'Session successfully booked',
       scheduledReviewAt: appointmentDate.toISOString(),
-      zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+      zoomMeetingUrl: process.env.REVIEW_MEETING_URL || process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
       // Needed for /booking/reschedule and /booking/cancel of this booking.
       bookingToken: signBookingToken(scan?.referenceNumber || appointmentId || '') || undefined,
     });
@@ -1672,7 +1682,7 @@ apiRoutes.post('/booking/reschedule', bookingRateLimiter, async (req, res) => {
       companyName: booking.scan?.companyName || undefined,
       dateTimeStr: dateTimeWithTz,
       referenceNumber: booking.referenceNumber || 'FPS-2026-N/A',
-      zoomMeetingUrl: process.env.REVIEW_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
+      zoomMeetingUrl: process.env.REVIEW_MEETING_URL || process.env.MASTERCLASS_MEETING_URL || 'https://zoom.us/j/7114427991?pwd=leadersperformance',
       isReschedule: true,
       timezone: effectiveTimezone,
     }).catch((e) => console.error('[Booking Reschedule] Error sending confirmation:', e));
@@ -1727,6 +1737,15 @@ apiRoutes.post('/booking/cancel', bookingRateLimiter, async (req, res) => {
       return res.status(403).json({ error: 'This booking link is not valid.' });
     }
 
+    // Idempotency guard: refuse cancelling an already-cancelled appointment so no duplicate emails are sent
+    if (booking.alreadyCancelled) {
+      return res.status(409).json({
+        success: false,
+        error: 'ALREADY_CANCELLED',
+        message: 'This appointment has already been cancelled.',
+      });
+    }
+
     // 24-hour rule on the existing appointment: cancelling is only allowed up to 24 hours before start
     if (
       booking.currentAppointmentAt &&
@@ -1753,6 +1772,11 @@ apiRoutes.post('/booking/cancel', bookingRateLimiter, async (req, res) => {
       await prisma.pressureScanSubmission.update({
         where: { id: booking.scan.id },
         data: { scheduledReviewAt: null },
+      });
+    } else if (booking.appointmentId) {
+      await prisma.scheduledEmail.updateMany({
+        where: { appointmentId: booking.appointmentId, emailType: 'booking_confirmation' },
+        data: { status: 'cancelled' },
       });
     }
 

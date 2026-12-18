@@ -77,7 +77,7 @@ jest.mock('../modules/automation/notifications/inbox.service', () => ({
 import { apiRoutes } from '../api/routes/index';
 import { pressureScanV11Router } from '../api/routes/pressureScanV11';
 import { OFFICIAL_QUESTIONS, analyzeScoreDistinction } from '../services/pressureScanPdfService';
-import { formatAppointmentDateTime } from '../services/email';
+import { formatAppointmentDateTime, resolvePressureReasonLabel } from '../services/email';
 import { buildFpsEmail02BookingConfirmation } from '../services/fpsCommunicationService';
 import { signBookingToken } from '../utils/bookingToken';
 import { signQualificationToken } from '../services/fpsQualificationService';
@@ -353,5 +353,73 @@ describe('FPS V1.1 Final Refinement — Questions, 24h Rule, Jan 5 2027 Min Date
     expect(analysis.isAllTied).toBe(true);
     expect(analysis.distinctionSummary).toContain('2.00/5.00');
     expect(analysis.distinctionSummary).not.toContain('5.00/5.00');
+  });
+
+  it('maps raw pressure keys (e.g. founder_involvement) to human-readable labels for team briefing email', () => {
+    expect(resolvePressureReasonLabel('founder_involvement')).toBe(
+      'Progress still depends heavily on my personal involvement'
+    );
+    expect(resolvePressureReasonLabel('decision_load')).toBe(
+      'Too many decisions continue to concentrate around me'
+    );
+    expect(resolvePressureReasonLabel('Custom founder note')).toBe('Custom founder note');
+  });
+
+  it('withholds PII on GET /scan/lookup?ref= without a valid booking token, and returns it with ?t=', async () => {
+    const ref = 'LP-FPS-2027-3001';
+    const token = signBookingToken(ref);
+    mockFindFirstSubmission.mockResolvedValue({
+      id: 'sub_lookup_1',
+      referenceNumber: ref,
+      fullName: 'Private Founder',
+      companyName: 'Secret Holdings',
+      email: 'private@secret.ae',
+      scheduledReviewAt: new Date('2027-01-12T15:00:00+04:00'),
+      zoomMeetingUrl: 'https://zoom.us/j/999999999',
+    });
+
+    const noTok = await request(app)
+      .get(`/api/v1/scan/lookup?ref=${ref}`)
+      .expect(200);
+    expect(noTok.body.found).toBe(true);
+    expect(noTok.body.submission.fullName).toBeUndefined();
+    expect(noTok.body.submission.email).toBeUndefined();
+    expect(noTok.body.submission.companyName).toBeUndefined();
+    expect(noTok.body.submission.zoomJoinUrl).toBeUndefined();
+
+    const withTok = await request(app)
+      .get(`/api/v1/scan/lookup?ref=${ref}&t=${encodeURIComponent(token)}`)
+      .expect(200);
+    expect(withTok.body.found).toBe(true);
+    expect(withTok.body.submission.fullName).toBe('Private Founder');
+    expect(withTok.body.submission.email).toBe('private@secret.ae');
+    expect(withTok.body.submission.companyName).toBe('Secret Holdings');
+    expect(withTok.body.submission.zoomJoinUrl).toBe('https://zoom.us/j/999999999');
+  });
+
+  it('returns 409 ALREADY_CANCELLED and sends zero emails when cancelling an already cancelled booking', async () => {
+    const ref = 'LP-FPS-2027-3002';
+    const token = signBookingToken(ref);
+    mockFindFirstSubmission.mockResolvedValue({
+      id: 'sub_already_cancelled',
+      referenceNumber: ref,
+      email: 'already@cancelled.ae',
+      fullName: 'Cancelled Founder',
+      companyName: 'Done Corp',
+      phone: null,
+      scheduledReviewAt: null, // Already cancelled!
+    });
+    mockFindFirstScheduledEmail.mockResolvedValue({
+      appointmentId: 'appt_done',
+      contactEmail: 'already@cancelled.ae',
+    });
+
+    const res = await request(app)
+      .post('/api/v1/booking/cancel')
+      .send({ reference: ref, token })
+      .expect(409);
+    expect(res.body.error).toBe('ALREADY_CANCELLED');
+    expect(mockCancelAppointment).not.toHaveBeenCalled();
+    expect(mockSendEmail).not.toHaveBeenCalled();
   });
 });
