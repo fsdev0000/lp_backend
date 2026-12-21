@@ -8,6 +8,8 @@ import {
 import { getSecret } from './secrets';
 import { prisma } from '../utils/prisma';
 import { generatePressureScanPdf } from './pressureScanPdfService';
+import { PRESSURE_REASON_LABELS, resolveOptionalPressureReasonLabel } from '../utils/pressureReasonLabels';
+export { PRESSURE_REASON_LABELS, resolveOptionalPressureReasonLabel };
 import { getSupabaseClient } from './supabaseStorageService';
 import { signBookingToken } from '../utils/bookingToken';
 
@@ -224,6 +226,9 @@ export interface AdminBriefingData {
   ref?: string;
   initial_reason?: string;
   reason?: string;
+  additional_reasons?: string[];
+  primary_objective?: string;
+  additional_objectives?: string[];
   review_status?: string;
   review_url?: string;
   submission_date?: Date | string | number;
@@ -236,21 +241,11 @@ export interface AdminBriefingData {
   opening_question?: string;
 }
 
-export const PRESSURE_REASON_LABELS: Record<string, string> = {
-  founder_involvement: 'Progress still depends heavily on my personal involvement',
-  decision_load: 'Too many decisions continue to concentrate around me',
-  execution_rhythm: 'Execution and commitments slip without repeated intervention',
-  leadership_ownership: 'Leaders hesitate to make decisions or take full ownership',
-  operational_resilience: 'The organisation struggles when I am unavailable or focused elsewhere',
-  unsure: 'I am not sure yet',
-};
-
 export function resolvePressureReasonLabel(raw?: string | null): string {
-  const clean = (raw || '').trim();
-  if (!clean) {
-    return 'We are preparing for the next stage of growth and I want to understand where my involvement may be limiting leadership ownership and execution.';
-  }
-  return PRESSURE_REASON_LABELS[clean.toLowerCase()] || clean;
+  return (
+    resolveOptionalPressureReasonLabel(raw) ||
+    'We are preparing for the next stage of growth and I want to understand where my involvement may be limiting leadership ownership and execution.'
+  );
 }
 
 export async function buildAdminBriefingEmail(founderData: AdminBriefingData): Promise<{ subject: string; html: string; referenceNumber: string; companyName: string }> {
@@ -267,6 +262,13 @@ export async function buildAdminBriefingEmail(founderData: AdminBriefingData): P
   const reviewUrl = founderData.review_url || `${backendUrl}/api/v1/scan/review/${encodeURIComponent(referenceNumber)}/pdf`;
 
   const initialReason = resolvePressureReasonLabel(founderData.initial_reason || founderData.reason);
+  const additionalReasons = (founderData.additional_reasons || [])
+    .map((k) => resolveOptionalPressureReasonLabel(k))
+    .filter((v): v is string => Boolean(v));
+  const primaryObjective = (founderData.primary_objective || '').trim() || '—';
+  const additionalObjectives = (founderData.additional_objectives || [])
+    .map((s) => String(s || '').trim())
+    .filter(Boolean);
 
   // Subject requirement: [Founder Pressure Scan] New Submission: [Name] - [Company] (Ref: [Ref])
   const subject = `[Founder Pressure Scan] New Submission: ${participantName} — ${companyName} (Ref: ${referenceNumber})`;
@@ -281,11 +283,14 @@ export async function buildAdminBriefingEmail(founderData: AdminBriefingData): P
     stage: escapeHtml(founderData.stage || '—'),
     signal_classification: escapeHtml(founderData.signal_classification || 'Pending Review'),
     primary_focus: escapeHtml(founderData.primary_focus || 'General Operating Cadence'),
+    primary_objective: escapeHtml(primaryObjective),
+    additional_objectives: escapeHtml(additionalObjectives.length > 0 ? additionalObjectives.join(' · ') : 'None'),
     submitted_at: escapeHtml(submittedAt),
     review_status: escapeHtml(reviewStatus),
     reference_number: escapeHtml(referenceNumber),
     review_url: escapeHtml(reviewUrl),
     initial_reason: escapeHtml(initialReason),
+    additional_reasons: escapeHtml(additionalReasons.length > 0 ? additionalReasons.join(' · ') : 'None'),
     // Backward compatibility mappings
     name: escapeHtml(participantName),
     company: escapeHtml(companyName),
@@ -314,6 +319,23 @@ export async function resolveScanPdfAttachmentUrl(
     if (submission) {
       const answersList = Array.isArray(submission.answers) ? (submission.answers as any[]) : [];
       const domainScoresList = Array.isArray(submission.domainScores) ? (submission.domainScores as any[]) : [];
+      const rawCtx = ((submission.submittedContext || {}) as Record<string, any>) || {};
+      let pdfContext: Record<string, any> = { ...rawCtx };
+      if (submission.qualificationId && !pdfContext.primaryObjective) {
+        const qual = await prisma.pressureScanQualification
+          .findUnique({
+            where: { id: submission.qualificationId },
+            select: { primaryObjective: true, additionalObjectives: true },
+          })
+          .catch(() => null);
+        if (qual) {
+          pdfContext = {
+            ...pdfContext,
+            primaryObjective: qual.primaryObjective || null,
+            additionalObjectives: Array.isArray(qual.additionalObjectives) ? qual.additionalObjectives : [],
+          };
+        }
+      }
 
       const pdfBuffer = generatePressureScanPdf(
         {
@@ -322,7 +344,7 @@ export async function resolveScanPdfAttachmentUrl(
           email: submission.email,
           companyName: submission.companyName,
           phone: submission.phone,
-          submittedContext: (submission.submittedContext as any) || null,
+          submittedContext: pdfContext as any,
           answers: answersList,
           overallRawMean: submission.overallRawMean,
           overallNormalised: submission.overallNormalised,

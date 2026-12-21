@@ -30,6 +30,11 @@ export const FPS_EMAIL_TYPES = {
   EMAIL_04_POST_SESSION_SUMMARY: 'fps_email_04_post_session_summary',
 } as const;
 
+export const FPS_INTERNAL_REMINDER_TYPES = {
+  MANUAL_REVIEW_REMINDER: 'fps_manual_review_reminder',
+  STRATEGIC_CONVERSATION_REMINDER: 'strategic_conversation_reminder',
+} as const;
+
 export function computeCommunicationHash(subject: string, htmlBody: string): string {
   return crypto
     .createHash('sha256')
@@ -512,4 +517,57 @@ export async function cancelFpsAppointmentComms(params: {
     });
   }
   return matching.length;
+}
+
+export function buildManualReviewDeclineEmail(params: {
+  fullName?: string | null;
+  locale?: string | null;
+  siteBase?: string;
+}): { subject: string; html: string; knowledgeHubUrl: string; locale: 'en' | 'nl' } {
+  const isNl = (params.locale || '').toLowerCase() === 'nl';
+  const locale: 'en' | 'nl' = isNl ? 'nl' : 'en';
+  const base = (params.siteBase || process.env.FRONTEND_URL || 'https://leadersperformance.ae').replace(/\/$/, '');
+  const firstName = escapeHtml((params.fullName || (isNl ? 'Ondernemer' : 'Founder')).trim().split(/\s+/)[0]);
+  const knowledgeHubUrl = isNl ? `${base}/nl/knowledge` : `${base}/knowledge`;
+
+  if (isNl) {
+    return {
+      locale,
+      knowledgeHubUrl,
+      subject: 'Update over uw aanvraag voor de Founder Pressure Scan — Leaders Performance',
+      html: `<p>Beste ${firstName},</p><p>Bedankt voor je interesse in de Founder Pressure Scan. Na beoordeling van je aanvraag denken wij dat andere mogelijkheden binnen Leaders Performance op dit moment beter aansluiten bij je bedrijfsprofiel en huidige ontwikkelingsfase. We nodigen je graag uit om ons gratis Knowledge Hub te ontdekken, waar je relevante inzichten en hulpmiddelen vindt voor jouw volgende stappen.</p><p><a href="${escapeHtml(knowledgeHubUrl)}" style="display:inline-block;padding:12px 24px;background:#010D20;color:#ffffff;text-decoration:none;font-weight:600;">Ontdek het Knowledge Hub</a></p><p>Of open deze link: ${escapeHtml(knowledgeHubUrl)}</p><p>Met vriendelijke groet,<br/>Lionel Eersteling<br/>Strategic Growth Partner · Leaders Performance</p>`,
+    };
+  }
+
+  return {
+    locale,
+    knowledgeHubUrl,
+    subject: 'Update on Your Founder Pressure Scan Request — Leaders Performance',
+    html: `<p>Hi ${firstName},</p><p>Thank you for your interest in the Founder Pressure Scan. Following our review, we believe that other resources within Leaders Performance may be better aligned with your current business profile and stage of development. We invite you to explore our free Knowledge Hub, where you will find relevant insights and resources to support your next steps.</p><p><a href="${escapeHtml(knowledgeHubUrl)}" style="display:inline-block;padding:12px 24px;background:#010D20;color:#ffffff;text-decoration:none;font-weight:600;">Explore the Knowledge Hub</a></p><p>Or copy this link: ${escapeHtml(knowledgeHubUrl)}</p><p>Lionel Eersteling<br/>Strategic Growth Partner · Leaders Performance</p>`,
+  };
+}
+
+export function buildManualReviewApproveEmail(params: {
+  fullName?: string | null;
+  locale?: string | null;
+  accessUrl: string;
+}): { subject: string; html: string; locale: 'en' | 'nl' } {
+  const isNl = (params.locale || '').toLowerCase() === 'nl';
+  const locale: 'en' | 'nl' = isNl ? 'nl' : 'en';
+  const firstName = escapeHtml((params.fullName || (isNl ? 'Ondernemer' : 'Founder')).trim().split(/\s+/)[0]);
+  const safeUrl = escapeHtml(params.accessUrl);
+
+  if (isNl) {
+    return {
+      locale,
+      subject: 'Uw toegang tot de Founder Pressure Scan — Leaders Performance',
+      html: `<p>Beste ${firstName},</p><p>Bedankt voor uw interesse in de Founder Pressure Scan. Na beoordeling door onze adviseur is uw organisatie goedgekeurd om de scan in te vullen.</p><p><a href="${safeUrl}" style="display:inline-block;padding:12px 24px;background:#010D20;color:#ffffff;text-decoration:none;font-weight:600;">Start uw Founder Pressure Scan</a></p><p>Of kopieer deze link: ${safeUrl}</p><p>Lionel Eersteling<br/>Strategic Growth Partner · Leaders Performance</p>`,
+    };
+  }
+
+  return {
+    locale,
+    subject: 'Your Founder Pressure Scan Access Link — Leaders Performance',
+    html: `<p>Hi ${firstName},</p><p>Thank you for your interest in the Founder Pressure Scan. Following our advisor review, your organisation has been approved to complete the assessment.</p><p><a href="${safeUrl}" style="display:inline-block;padding:12px 24px;background:#010D20;color:#ffffff;text-decoration:none;font-weight:600;">Begin Your Founder Pressure Scan</a></p><p>Or copy this link: ${safeUrl}</p><p>Lionel Eersteling<br/>Strategic Growth Partner · Leaders Performance</p>`,
+  };
 }

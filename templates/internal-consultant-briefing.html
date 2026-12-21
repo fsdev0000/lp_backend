@@ -273,6 +273,26 @@
                   </td>
                 </tr>
 
+                <!-- Row 8b: Primary Objective -->
+                <tr class="meta-row" style="border-bottom:1px solid #ebe4db;">
+                  <td class="meta-cell-label" style="padding:15px 0;width:170px;vertical-align:middle;font-family:'Inter',Arial,Helvetica,sans-serif;font-size:12px;font-weight:600;line-height:17px;letter-spacing:1.44px;text-transform:uppercase;color:#9f6511;">
+                    PRIMARY OBJECTIVE
+                  </td>
+                  <td class="meta-cell-value" style="padding:15px 0;vertical-align:middle;font-family:'Inter',Arial,Helvetica,sans-serif;font-size:15px;font-weight:500;line-height:22px;color:#1b2637;">
+                    {{primary_objective}}
+                  </td>
+                </tr>
+
+                <!-- Row 8c: Additional Objectives -->
+                <tr class="meta-row" style="border-bottom:1px solid #ebe4db;">
+                  <td class="meta-cell-label" style="padding:15px 0;width:170px;vertical-align:middle;font-family:'Inter',Arial,Helvetica,sans-serif;font-size:12px;font-weight:600;line-height:17px;letter-spacing:1.44px;text-transform:uppercase;color:#9f6511;">
+                    ADDITIONAL OBJECTIVES
+                  </td>
+                  <td class="meta-cell-value" style="padding:15px 0;vertical-align:middle;font-family:'Inter',Arial,Helvetica,sans-serif;font-size:15px;font-weight:500;line-height:22px;color:#1b2637;">
+                    {{additional_objectives}}
+                  </td>
+                </tr>
+
                 <!-- Row 9: Submitted -->
                 <tr class="meta-row" style="border-bottom:1px solid #ebe4db;">
                   <td class="meta-cell-label" style="padding:15px 0;width:170px;vertical-align:middle;font-family:'Inter',Arial,Helvetica,sans-serif;font-size:12px;font-weight:600;line-height:17px;letter-spacing:1.44px;text-transform:uppercase;color:#9f6511;">
@@ -325,8 +345,11 @@
                     <div style="font-family:'Inter',Arial,Helvetica,sans-serif;font-size:12px;font-weight:600;line-height:17px;letter-spacing:1.44px;text-transform:uppercase;color:#9f6511;margin-bottom:8px;">
                       ORIGINAL REASON FOR COMPLETING THE SCAN
                     </div>
-                    <div style="font-family:'Inter',Arial,Helvetica,sans-serif;font-size:15px;font-weight:400;line-height:24px;color:#4a5568;">
-                      {{initial_reason}}
+                    <div style="font-family:'Inter',Arial,Helvetica,sans-serif;font-size:15px;font-weight:400;line-height:24px;color:#4a5568;margin-bottom:8px;">
+                      <strong style="color:#1b2637;">Primary:</strong> {{initial_reason}}
+                    </div>
+                    <div style="font-family:'Inter',Arial,Helvetica,sans-serif;font-size:14px;font-weight:400;line-height:22px;color:#4a5568;">
+                      <strong style="color:#1b2637;">Additional:</strong> {{additional_reasons}}
                     </div>
                   </td>
                 </tr>

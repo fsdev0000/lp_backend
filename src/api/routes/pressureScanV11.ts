@@ -18,9 +18,14 @@ import {
 } from '../../services/fpsDiagnosticsService';
 import {
   approveFpsCommunication,
+  buildManualReviewApproveEmail,
+  buildManualReviewDeclineEmail,
   createPostSessionSummaryDraft,
   editFpsCommunication,
+  FPS_INTERNAL_REMINDER_TYPES,
 } from '../../services/fpsCommunicationService';
+import { addBusinessDays, formatSlaDeadline, getResponsibleOwnerEmail } from '../../utils/businessDays';
+import { resolveOptionalPressureReasonLabel } from '../../utils/pressureReasonLabels';
 
 export const pressureScanV11Router = Router();
 
@@ -44,7 +49,38 @@ const QualifySchema = z.object({
   leadershipCount: z.string().trim().min(1).max(40),
   delegationYesNo: z.enum(['Yes', 'No']),
   primaryObjective: z.string().trim().min(1).max(200),
+  additionalObjectives: z.array(z.string().trim().min(1).max(200)).max(2).optional().default([]),
+  locale: z.enum(['en', 'nl']).optional(),
 });
+
+function sanitizeAdditionalSelections(items: string[] | undefined, primary: string | null | undefined): string[] {
+  if (!Array.isArray(items) || items.length === 0) return [];
+  const primaryNorm = (primary || '').trim().toLowerCase();
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const raw of items) {
+    const clean = String(raw || '').trim();
+    if (!clean) continue;
+    const key = clean.toLowerCase();
+    if (key === primaryNorm || seen.has(key)) continue;
+    seen.add(key);
+    out.push(clean);
+    if (out.length >= 2) break;
+  }
+  return out;
+}
+
+function formatQualificationForCrm(row: any) {
+  const additional = Array.isArray(row?.additionalObjectives) ? row.additionalObjectives : [];
+  return {
+    ...row,
+    additionalObjectives: additional,
+    objectives: {
+      primary: row?.primaryObjective || null,
+      additional,
+    },
+  };
+}
 
 /**
  * POST /api/v1/pressure-scan/qualify
@@ -63,6 +99,10 @@ pressureScanV11Router.post('/qualify', qualifyRateLimiter, async (req: Request, 
 
     const data = parsed.data;
     const evaluation = evaluateFounderQualification(data);
+    const additionalObjectives = sanitizeAdditionalSelections(
+      data.additionalObjectives,
+      evaluation.normalized.primaryObjective
+    );
 
     if (evaluation.status === 'MANUAL_REVIEW' && !data.email) {
       return res.status(400).json({
@@ -71,6 +111,12 @@ pressureScanV11Router.post('/qualify', qualifyRateLimiter, async (req: Request, 
         message: 'Email is required for advisor review.',
       });
     }
+
+    const now = new Date();
+    const isManualReview = evaluation.status === 'MANUAL_REVIEW';
+    const assignedTo = isManualReview ? getResponsibleOwnerEmail() : null;
+    const responseDueAt = isManualReview ? addBusinessDays(now, 2) : null;
+    const reminderAt = isManualReview ? addBusinessDays(now, 1) : null;
 
     const record = await prisma.pressureScanQualification.create({
       data: {
@@ -87,6 +133,10 @@ pressureScanV11Router.post('/qualify', qualifyRateLimiter, async (req: Request, 
         leadershipCount: evaluation.normalized.leadershipCount,
         delegationYesNo: evaluation.normalized.delegationYesNo,
         primaryObjective: evaluation.normalized.primaryObjective,
+        additionalObjectives,
+        locale: data.locale || null,
+        assignedTo,
+        responseDueAt,
         status: evaluation.status,
         ruleVersion: evaluation.ruleVersion,
         outcomeReason: evaluation.outcomeReason,
@@ -100,20 +150,43 @@ pressureScanV11Router.post('/qualify', qualifyRateLimiter, async (req: Request, 
         ? signQualificationToken(record.id, evaluation.status)
         : null;
 
-    if (evaluation.status === 'MANUAL_REVIEW') {
+    if (isManualReview && assignedTo && responseDueAt && reminderAt) {
+      const additionalText = additionalObjectives.length > 0 ? additionalObjectives.join('; ') : 'None';
       inboxService
         .notify({
           category: 'LEAD',
           type: 'FPS_MANUAL_REVIEW_REQUESTED',
           title: 'Founder Pressure Scan — Manual Review Requested',
-          message: `${data.companyName || data.email || 'A founder'} (${evaluation.normalized.employeeBand} employees, ${evaluation.normalized.revenueBandEur}) requires manual advisor qualification.`,
+          message: `${data.companyName || data.email || 'A founder'} (${evaluation.normalized.employeeBand} employees, ${evaluation.normalized.revenueBandEur}) requires manual advisor qualification. Primary objective: ${evaluation.normalized.primaryObjective}. Additional objectives: ${additionalText}. Assigned to: ${assignedTo} · Response due: ${formatSlaDeadline(responseDueAt)}.`,
           link: '/leads',
           workspace: 'leaders_performance',
           entityId: record.id,
           dedupeKey: `FPS_MANUAL_REVIEW:${record.id}`,
+          recipients: [assignedTo],
           roles: ['Approver', 'Advisor'],
         })
         .catch(() => {});
+
+      prisma.scheduledEmail
+        .upsert({
+          where: { idempotencyKey: `${FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER}:${record.id}` },
+          create: {
+            contactId: '',
+            contactEmail: assignedTo,
+            emailType: FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER,
+            subject: `[Reminder] Manual Review Pending — ${data.companyName || data.email || 'Founder Pressure Scan'}`,
+            htmlBody: '',
+            referenceNumber: record.id,
+            sendAt: reminderAt,
+            status: 'pending',
+            requiresApproval: false,
+            idempotencyKey: `${FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER}:${record.id}`,
+          },
+          update: {},
+        })
+        .catch((schedErr: any) => {
+          console.warn('[FPS V1.1 /qualify] Could not schedule manual review reminder:', schedErr?.message || schedErr);
+        });
     }
 
     return res.status(200).json({
@@ -126,6 +199,8 @@ pressureScanV11Router.post('/qualify', qualifyRateLimiter, async (req: Request, 
       outcomeReason: evaluation.outcomeReason,
       declineMessage: evaluation.declineMessage,
       qualificationToken,
+      assignedTo,
+      responseDueAt,
     });
   } catch (err: any) {
     console.error('[FPS V1.1 /qualify] Error:', err?.message || err);
@@ -164,6 +239,8 @@ pressureScanV11Router.get('/verify-access', async (req: Request, res: Response) 
     role: string;
     employeeBand: string;
     primaryObjective: string;
+    additionalObjectives: string[];
+    locale: string | null;
     companyName: string | null;
     email: string | null;
     fullName: string | null;
@@ -182,6 +259,8 @@ pressureScanV11Router.get('/verify-access', async (req: Request, res: Response) 
         originalRevenueBand: true,
         employeeBand: true,
         primaryObjective: true,
+        additionalObjectives: true,
+        locale: true,
       },
     });
     if (record) {
@@ -192,6 +271,8 @@ pressureScanV11Router.get('/verify-access', async (req: Request, res: Response) 
         role: record.founderRole,
         employeeBand: record.employeeBand,
         primaryObjective: record.primaryObjective,
+        additionalObjectives: Array.isArray(record.additionalObjectives) ? record.additionalObjectives : [],
+        locale: record.locale || null,
         companyName: record.companyName || null,
         email: record.email || null,
         fullName: record.fullName || null,
@@ -225,9 +306,24 @@ advisorRouter.get('/review-queue', async (req: Request, res: Response) => {
       orderBy: [{ isPriority: 'desc' }, { createdAt: 'desc' }],
       take: 100,
     });
-    return res.status(200).json({ success: true, data: rows });
+    return res.status(200).json({ success: true, data: rows.map(formatQualificationForCrm) });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Failed to load review queue.' });
+  }
+});
+
+/** GET /api/v1/pressure-scan/crm/qualifications */
+advisorRouter.get('/qualifications', async (req: Request, res: Response) => {
+  try {
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim() : undefined;
+    const rows = await prisma.pressureScanQualification.findMany({
+      where: statusFilter ? { status: statusFilter } : undefined,
+      orderBy: [{ isPriority: 'desc' }, { createdAt: 'desc' }],
+      take: 100,
+    });
+    return res.status(200).json({ success: true, data: rows.map(formatQualificationForCrm) });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load qualifications.' });
   }
 });
 
@@ -275,13 +371,29 @@ advisorRouter.post('/qualifications/:id/override', async (req: Request, res: Res
         ? signQualificationToken(updated.id, 'MANUAL_APPROVED')
         : null;
 
+    // Cancel any pending manual-review SLA reminder now that a decision has been recorded
+    await prisma.scheduledEmail
+      .updateMany({
+        where: {
+          emailType: FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER,
+          referenceNumber: existing.id,
+          status: { in: ['pending', 'scheduled'] },
+        },
+        data: {
+          status: 'cancelled',
+          errorMessage: `Cancelled: Advisor recorded manual review decision (${parsed.data.decision}).`,
+        },
+      })
+      .catch(() => {});
+
     const siteBase = (process.env.FRONTEND_URL || 'https://leadersperformance.ae').replace(/\/$/, '');
+    const localePrefix = (updated.locale || '').toLowerCase() === 'nl' ? '/nl' : '';
     const accessUrl =
       parsed.data.decision === 'APPROVE' && qualificationToken
-        ? `${siteBase}/diagnostics?qt=${encodeURIComponent(qualificationToken)}`
+        ? `${siteBase}${localePrefix}/diagnostics?qt=${encodeURIComponent(qualificationToken)}`
         : null;
 
-    // Email the personal ?qt= access link to the founder on manual approval
+    // Email the personal ?qt= access link to the founder on manual approval (localized EN/NL)
     let accessLinkEmailSent = false;
     if (accessUrl && updated.email) {
       try {
@@ -290,23 +402,46 @@ advisorRouter.post('/qualifications/:id/override', async (req: Request, res: Res
           firstName: updated.fullName || 'Founder',
           tags: ['Founder Pressure Scan', 'Manual Approved'],
         });
-        await sendEmail(
-          contactId,
-          'Your Founder Pressure Scan Access Link — Leaders Performance',
-          `<p>Hi ${(updated.fullName || 'Founder').split(/\s+/)[0]},</p><p>Thank you for your interest in the Founder Pressure Scan. Following our advisor review, your organisation has been approved to complete the assessment.</p><p><a href="${accessUrl}" style="display:inline-block;padding:12px 24px;background:#010D20;color:#ffffff;text-decoration:none;font-weight:600;">Begin Your Founder Pressure Scan</a></p><p>Or copy this link: ${accessUrl}</p><p>Lionel Eersteling<br/>Strategic Growth Partner · Leaders Performance</p>`
-        );
+        const approveEmail = buildManualReviewApproveEmail({
+          fullName: updated.fullName,
+          locale: updated.locale,
+          accessUrl,
+        });
+        await sendEmail(contactId, approveEmail.subject, approveEmail.html);
         accessLinkEmailSent = true;
       } catch (emailErr: any) {
         console.warn('[FPS V1.1 Override] Could not email access link to founder:', emailErr?.message || emailErr);
       }
     }
 
+    // Email Danielle's approved decline message (localized EN/NL) with Knowledge Hub link on DECLINE
+    let declineEmailSent = false;
+    if (parsed.data.decision === 'DECLINE' && updated.email) {
+      try {
+        const contactId = await upsertContact({
+          email: updated.email,
+          firstName: updated.fullName || 'Founder',
+          tags: ['Founder Pressure Scan', 'Manual Declined'],
+        });
+        const declineEmail = buildManualReviewDeclineEmail({
+          fullName: updated.fullName,
+          locale: updated.locale,
+          siteBase,
+        });
+        await sendEmail(contactId, declineEmail.subject, declineEmail.html);
+        declineEmailSent = true;
+      } catch (emailErr: any) {
+        console.warn('[FPS V1.1 Override] Could not email decline message to founder:', emailErr?.message || emailErr);
+      }
+    }
+
     return res.status(200).json({
       success: true,
-      data: updated,
+      data: formatQualificationForCrm(updated),
       qualificationToken,
       accessUrl,
       accessLinkEmailSent,
+      declineEmailSent,
     });
   } catch (err: any) {
     return res.status(500).json({ success: false, error: err?.message || 'Override failed.' });
@@ -378,6 +513,18 @@ advisorRouter.get('/dossier/:reference', async (req: Request, res: Response) => 
       ? await prisma.pressureScanQualification.findUnique({ where: { id: submission.qualificationId } })
       : null;
 
+    const submittedCtx = ((submission.submittedContext || {}) as Record<string, any>) || {};
+    const primaryObjective: string | null = qualification?.primaryObjective || submittedCtx.primaryObjective || null;
+    const additionalObjectives: string[] = Array.isArray(qualification?.additionalObjectives)
+      ? qualification.additionalObjectives
+      : Array.isArray(submittedCtx.additionalObjectives)
+        ? submittedCtx.additionalObjectives
+        : [];
+    const primaryReasonRaw: string | null = submittedCtx.initial_reason || null;
+    const additionalReasonsRaw: string[] = Array.isArray(submittedCtx.additional_reasons)
+      ? submittedCtx.additional_reasons
+      : [];
+
     // Build contextual Module B & C on demand if not yet persisted (respects LEGACY / solo safeguard)
     let advisorIntelligence = submission.advisorIntelligence;
     let sessionPreparation = submission.sessionPreparation;
@@ -404,7 +551,10 @@ advisorRouter.get('/dossier/:reference', async (req: Request, res: Response) => 
           revenueBandEur: qualification?.revenueBandEur,
           leadershipCount: qualification?.leadershipCount,
           delegationYesNo: qualification?.delegationYesNo,
-          primaryObjective: qualification?.primaryObjective,
+          primaryObjective: primaryObjective || undefined,
+          additionalObjectives,
+          initialReason: primaryReasonRaw || undefined,
+          additionalReasons: additionalReasonsRaw,
           companyName: submission.companyName,
         });
         advisorIntelligence = advisorIntelligence || (built.advisorIntelligence as any);
@@ -423,7 +573,19 @@ advisorRouter.get('/dossier/:reference', async (req: Request, res: Response) => 
         referenceNumber: submission.referenceNumber,
         qualificationStatus: submission.qualificationStatus,
         isLegacy: submission.qualificationStatus === 'LEGACY',
-        qualification,
+        qualification: qualification ? formatQualificationForCrm(qualification) : null,
+        objectives: {
+          primary: primaryObjective,
+          additional: additionalObjectives,
+        },
+        initialReasons: {
+          primary: resolveOptionalPressureReasonLabel(primaryReasonRaw),
+          primaryKey: primaryReasonRaw,
+          additional: additionalReasonsRaw
+            .map((k) => resolveOptionalPressureReasonLabel(k))
+            .filter(Boolean) as string[],
+          additionalKeys: additionalReasonsRaw,
+        },
         moduleA_clientReport: {
           fullName: submission.fullName,
           email: submission.email,

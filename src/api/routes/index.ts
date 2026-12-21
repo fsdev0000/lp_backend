@@ -753,6 +753,29 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
         .findUnique({ where: { id: verifiedQual.qid } })
         .catch(() => null);
     }
+
+    // Multi-select initial pressure reasons (context-only; scoring/weighting unchanged)
+    const primaryPressureRaw = String(founder.initial_reason || founder.reason || founder.pressure || '').trim() || null;
+    const rawAdditionalPressures =
+      founder.additionalPressures ?? founder.additional_pressures ?? founder.additional_reasons;
+    const additionalPressures: string[] = [];
+    if (Array.isArray(rawAdditionalPressures)) {
+      const primaryNorm = (primaryPressureRaw || '').toLowerCase();
+      const seen = new Set<string>();
+      for (const item of rawAdditionalPressures) {
+        const clean = String(item || '').trim();
+        if (!clean) continue;
+        const key = clean.toLowerCase();
+        if (key === primaryNorm || seen.has(key)) continue;
+        seen.add(key);
+        additionalPressures.push(clean);
+        if (additionalPressures.length >= 2) break;
+      }
+    }
+    const additionalObjectives: string[] = Array.isArray(qualificationRecord?.additionalObjectives)
+      ? qualificationRecord.additionalObjectives
+      : [];
+
     const v11Diagnostics = computeContextualDiagnostics(validatedScores);
     const v11Dossier = buildAdvisorDossierModules(v11Diagnostics, {
       qualificationStatus: verifiedQual ? verifiedQual.status : 'LEGACY',
@@ -762,6 +785,9 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
       leadershipCount: qualificationRecord?.leadershipCount,
       delegationYesNo: qualificationRecord?.delegationYesNo,
       primaryObjective: qualificationRecord?.primaryObjective,
+      additionalObjectives,
+      initialReason: primaryPressureRaw || undefined,
+      additionalReasons: additionalPressures,
       companyName,
     });
 
@@ -783,7 +809,11 @@ apiRoutes.post('/assessments/submit', assessmentRateLimiter, async (req, res) =>
           companyStage: founder.companyStage || founder.stage || null,
           role: founder.role || 'Founder / CEO',
           industry: founder.industry || null,
-          initial_reason: founder.initial_reason || founder.reason || founder.pressure || null,
+          initial_reason: primaryPressureRaw,
+          additional_reasons: additionalPressures,
+          primaryObjective: qualificationRecord?.primaryObjective || null,
+          additionalObjectives,
+          locale: qualificationRecord?.locale || null,
           howDidYouHear: founder.howDidYouHear || req.body.howDidYouHear || null,
           ...(idempotencyKey ? { idempotencyKey } : {}),
         },
@@ -1275,6 +1305,24 @@ apiRoutes.get('/scan/review/:referenceNumber/pdf', requireCrmAuth, requireWorksp
 
     const audience = (req.query.audience === 'participant' ? 'participant' : 'internal') as 'internal' | 'participant';
 
+    const rawCtx = ((submission.submittedContext || {}) as Record<string, any>) || {};
+    let pdfContext: Record<string, any> = { ...rawCtx };
+    if (submission.qualificationId && !pdfContext.primaryObjective) {
+      const qual = await prisma.pressureScanQualification
+        .findUnique({
+          where: { id: submission.qualificationId },
+          select: { primaryObjective: true, additionalObjectives: true },
+        })
+        .catch(() => null);
+      if (qual) {
+        pdfContext = {
+          ...pdfContext,
+          primaryObjective: qual.primaryObjective || null,
+          additionalObjectives: Array.isArray(qual.additionalObjectives) ? qual.additionalObjectives : [],
+        };
+      }
+    }
+
     const pdfBuffer = generatePressureScanPdf(
       {
         referenceNumber: submission.referenceNumber,
@@ -1282,7 +1330,7 @@ apiRoutes.get('/scan/review/:referenceNumber/pdf', requireCrmAuth, requireWorksp
         email: submission.email,
         companyName: submission.companyName,
         phone: submission.phone,
-        submittedContext: submission.submittedContext as any,
+        submittedContext: pdfContext as any,
         answers: answersList,
         overallRawMean: submission.overallRawMean,
         overallNormalised: submission.overallNormalised,

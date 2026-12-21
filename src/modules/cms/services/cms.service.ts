@@ -360,7 +360,7 @@ export class CmsService {
           { label: 'Performance', href: '/', isExternal: false, order: 0 },
           { label: 'UNMASKED', href: '/unmasked', isExternal: false, order: 1 },
           { label: 'The Round Table', href: '/roundtables', isExternal: false, order: 2 },
-          { label: 'Knowledge', href: '/knowledge', isExternal: false, order: 3 },
+          { label: 'Knowledge Hub', href: '/knowledge', isExternal: false, order: 3 },
           { label: 'Meet Lionel', href: '/meetlionel', isExternal: false, order: 4 },
         ],
       };

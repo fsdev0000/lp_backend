@@ -498,6 +498,38 @@ export async function addContactNote(contactId: string, noteBody: string): Promi
     }
 }
 
+export async function createContactTask(
+    contactId: string,
+    params: { title: string; body?: string; dueDate: Date; assignedToUserId?: string }
+): Promise<string | null> {
+    try {
+        const headers = await ghlHeaders();
+        const payload: Record<string, any> = {
+            title: params.title,
+            dueDate: params.dueDate.toISOString(),
+            completed: false,
+        };
+        if (params.body) payload.body = params.body;
+        if (params.assignedToUserId) payload.assignedTo = params.assignedToUserId;
+
+        const res = await fetch(`${GHL_BASE}/contacts/${encodeURIComponent(contactId)}/tasks`, {
+            method: 'POST',
+            headers,
+            body: JSON.stringify(payload),
+        });
+        if (!res.ok) {
+            const errText = await res.text().catch(() => '');
+            console.warn(`[GHL Task] Failed to create task (${res.status}):`, errText.slice(0, 300));
+            return null;
+        }
+        const data: any = await res.json().catch(() => ({}));
+        return data?.task?.id || data?.id || null;
+    } catch (err: any) {
+        console.warn('[GHL Task] Error creating contact task:', err?.message || err);
+        return null;
+    }
+}
+
 export async function createOpportunityWithDedup(contactId: string, title: string, referenceNumber: string) {
     try {
         const openOpps = await getOpenOpportunitiesForContact(contactId);

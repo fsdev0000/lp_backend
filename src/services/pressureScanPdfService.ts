@@ -10,6 +10,7 @@
  */
 
 import { SimplePdfDocument, getTextWidth, wrapLines, sanitizeText } from './masterclassPdfService';
+import { resolveOptionalPressureReasonLabel } from '../utils/pressureReasonLabels';
 
 export interface PressureScanPdfData {
   referenceNumber: string;
@@ -310,6 +311,45 @@ export function generateAdvisorBriefingPdf(data: PressureScanPdfData): Buffer {
   doc.addText('Format: 30-Min Strategic Review', col3X, doc.currentY + 54, { font: 'F1', size: 8.5, color: textMuted });
 
   doc.currentY += 78;
+
+  // Stated Objectives & Initial Reasons Box (Primary & Additional shown separately)
+  const primaryObj = (data.submittedContext?.primaryObjective || '').trim() || 'Not specified';
+  const additionalObjs: string[] = Array.isArray(data.submittedContext?.additionalObjectives)
+    ? data.submittedContext!.additionalObjectives.map((s: any) => String(s || '').trim()).filter(Boolean)
+    : [];
+  const primaryReason = resolveOptionalPressureReasonLabel(data.submittedContext?.initial_reason) || 'Not specified';
+  const additionalReasons: string[] = Array.isArray(data.submittedContext?.additional_reasons)
+    ? data.submittedContext!.additional_reasons
+        .map((k: any) => resolveOptionalPressureReasonLabel(String(k || '')))
+        .filter((v: string | null): v is string => Boolean(v))
+    : [];
+
+  const objReasonItems: Array<{ label: string; value: string }> = [
+    { label: 'Primary Objective:', value: primaryObj },
+    { label: 'Additional Objectives:', value: additionalObjs.length > 0 ? additionalObjs.join('; ') : 'None' },
+    { label: 'Primary Initial Reason:', value: primaryReason },
+    { label: 'Additional Initial Reasons:', value: additionalReasons.length > 0 ? additionalReasons.join('; ') : 'None' },
+  ];
+  const objLinesRendered = objReasonItems.map((item) => ({
+    label: item.label,
+    lines: wrapLines(`${item.label} ${item.value}`, usableWidth - 28, 7.8, false),
+  }));
+  const objTotalLines = objLinesRendered.reduce((acc, entry) => acc + entry.lines.length, 0);
+  const objBoxHeight = 24 + objTotalLines * 10.5 + 6;
+  doc.addRect(leftX, doc.currentY, usableWidth, objBoxHeight, {
+    fillColor: cardBg,
+    strokeColor: lineBorder,
+    lineWidth: 0.75,
+  });
+  doc.addText('STATED OBJECTIVES & INITIAL REASONS', leftX + 14, doc.currentY + 13, { font: 'F2', size: 7.5, color: goldAccent });
+  let objY = doc.currentY + 25;
+  for (const entry of objLinesRendered) {
+    entry.lines.forEach((line, idx) => {
+      doc.addText(line, leftX + 14, objY, { font: idx === 0 ? 'F2' : 'F1', size: 7.8, color: textDark });
+      objY += 10.5;
+    });
+  }
+  doc.currentY += objBoxHeight + 10;
 
   // Signal Distinction Analysis Box (Dynamic Height)
   const distLines = wrapLines(analysis.distinctionSummary, usableWidth - 28, 8.5, false);

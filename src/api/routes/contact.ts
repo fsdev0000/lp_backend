@@ -1,10 +1,20 @@
 import { Router, Request, Response } from 'express';
+import { z } from 'zod';
 import { getSecret } from '../../services/secrets';
 import { contactRateLimiter } from '../../middleware/rateLimiter';
+import { requireCmsAdmin } from '../../middleware/cmsAuth';
 import { syncLeadAttribution, TechnicalAttribution } from '../../services/attributionService';
 import { inboxService } from '../../modules/automation/notifications/inbox.service';
-import { sendEmail, upsertContact } from '../../services/ghl';
+import { createContactTask, sendEmail, upsertContact } from '../../services/ghl';
 import { escapeHtml } from '../../services/email';
+import { prisma } from '../../utils/prisma';
+import {
+  addBusinessDays,
+  formatSlaDeadline,
+  getGhlResponsibleUserId,
+  getResponsibleOwnerEmail,
+} from '../../utils/businessDays';
+import { FPS_INTERNAL_REMINDER_TYPES } from '../../services/fpsCommunicationService';
 
 export const contactRouter = Router();
 
@@ -17,6 +27,7 @@ export interface ContactPayload {
   role?: string;
   preferred_contact_method?: string;
   message?: string;
+  locale?: 'en' | 'nl';
   howDidYouHear?: string;
   attribution?: TechnicalAttribution;
 }
@@ -85,6 +96,7 @@ function normalizePayload(body: any): ContactPayload {
     role: (body.role || '').trim(),
     preferred_contact_method: preferredMethod,
     message: (body.message || body.preparingFor || '').trim(),
+    locale: body.locale === 'nl' ? 'nl' : body.locale === 'en' ? 'en' : undefined,
     howDidYouHear: (body.howDidYouHear || body.how_did_you_hear || '').trim() || undefined,
     attribution: body.attribution || undefined,
   };
@@ -211,7 +223,11 @@ async function upsertGHLContact(payload: ContactPayload): Promise<string | null>
   return contactId;
 }
 
-async function sendInternalNotificationEmail(payload: ContactPayload, config: GHLConfig): Promise<void> {
+async function sendInternalNotificationEmail(
+  payload: ContactPayload,
+  config: GHLConfig,
+  sla?: { assignedTo: string; responseDueAt: Date }
+): Promise<void> {
   const locationId = config.ghlLocationId;
   const headers = getGHLHeaders(config.ghlApiKey);
   const submittedAt = new Date().toUTCString();
@@ -265,6 +281,16 @@ async function sendInternalNotificationEmail(payload: ContactPayload, config: GH
             ${preferred || 'Email'}
           </td>
         </tr>
+        ${sla ? `
+        <tr style="background: #F9F7F2;">
+          <td style="font-weight: bold; color: #8B7355; border-bottom: 1px solid #E8E2D5;">Assigned To:</td>
+          <td style="border-bottom: 1px solid #E8E2D5;">${escapeHtml(sla.assignedTo)}</td>
+        </tr>
+        <tr>
+          <td style="font-weight: bold; color: #8B7355; border-bottom: 1px solid #E8E2D5;">Response Due (2 biz days):</td>
+          <td style="border-bottom: 1px solid #E8E2D5; font-weight: bold; color: #9f6511;">${escapeHtml(formatSlaDeadline(sla.responseDueAt))}</td>
+        </tr>
+        ` : ''}
         ${payload.howDidYouHear ? `
         <tr style="background: #F9F7F2;">
           <td style="font-weight: bold; color: #8B7355; border-bottom: 1px solid #E8E2D5;">How Found Us:</td>
@@ -416,12 +442,70 @@ async function handleContact(req: Request, res: Response): Promise<void> {
     // 1. Upsert contact in GoHighLevel
     const contactId = await upsertGHLContact(payload);
 
+    // 1b. Compute owner assignment and 2-business-day SLA
+    const now = new Date();
+    const assignedTo = getResponsibleOwnerEmail();
+    const responseDueAt = addBusinessDays(now, 2);
+    const reminderAt = addBusinessDays(now, 1);
+    const deadlineLabel = formatSlaDeadline(responseDueAt);
+
     // 2. Send internal email notification
     try {
-      await sendInternalNotificationEmail(payload, config);
+      await sendInternalNotificationEmail(payload, config, { assignedTo, responseDueAt });
     } catch (notifErr) {
       console.warn('[Contact Us] Internal notification email error (contact was saved):', notifErr);
     }
+
+    // 2b. Assign GHL follow-up task, persist DB follow-up record, and schedule 1-business-day reminder (non-fatal)
+    (async () => {
+      let ghlTaskId: string | null = null;
+      if (contactId) {
+        ghlTaskId = await createContactTask(contactId, {
+          title: `Strategic Conversation Follow-Up: ${payload.first_name} ${payload.last_name}`,
+          body: `Assigned to ${assignedTo}. Respond within 2 business days (due ${deadlineLabel}). Company: ${payload.company}. Preferred contact: ${payload.preferred_contact_method || 'Email'}.`,
+          dueDate: responseDueAt,
+          assignedToUserId: getGhlResponsibleUserId(),
+        });
+      }
+
+      const requestRow = await prisma.strategicConversationRequest.create({
+        data: {
+          ghlContactId: contactId || null,
+          ghlTaskId,
+          firstName: payload.first_name,
+          lastName: payload.last_name,
+          email: payload.email.toLowerCase(),
+          phone: payload.phone || null,
+          company: payload.company || '',
+          role: payload.role || '',
+          preferredContactMethod: payload.preferred_contact_method || 'Email',
+          message: payload.message || '',
+          locale: payload.locale || null,
+          assignedTo,
+          responseDueAt,
+          followUpStatus: 'PENDING',
+        },
+      });
+
+      await prisma.scheduledEmail.upsert({
+        where: { idempotencyKey: `${FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER}:${requestRow.id}` },
+        create: {
+          contactId: '',
+          contactEmail: assignedTo,
+          emailType: FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER,
+          subject: `[Reminder] Strategic Conversation Follow-Up Due — ${payload.company || payload.email}`,
+          htmlBody: '',
+          referenceNumber: requestRow.id,
+          sendAt: reminderAt,
+          status: 'pending',
+          requiresApproval: false,
+          idempotencyKey: `${FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER}:${requestRow.id}`,
+        },
+        update: {},
+      });
+    })().catch((followUpErr) =>
+      console.warn('[Contact Us] Follow-up / reminder tracking warning:', followUpErr?.message || followUpErr)
+    );
 
     // 3. Persist and link attribution record in PostgreSQL
     syncLeadAttribution(
@@ -447,11 +531,12 @@ async function handleContact(req: Request, res: Response): Promise<void> {
       category: 'LEAD',
       type: 'CONTACT_FORM_SUBMITTED',
       title: 'New Strategic Conversation Inquiry',
-      message: `${payload.first_name} ${payload.last_name} (${payload.company || payload.email}) sent a message`,
+      message: `${payload.first_name} ${payload.last_name} (${payload.company || payload.email}) sent a message · Assigned to: ${assignedTo} · Response due: ${deadlineLabel}`,
       link: '/analytics',
       workspace: 'leaders_performance',
       entityId: contactId || payload.email,
       dedupeKey: `CONTACT_FORM_SUBMITTED:${payload.email}:${Date.now()}`,
+      recipients: [assignedTo],
       roles: ['Approver', 'Advisor'],
     }).catch((err) => console.warn('[Contact Us] Inbox notify warning:', err?.message));
 
@@ -468,3 +553,81 @@ async function handleContact(req: Request, res: Response): Promise<void> {
 // Support both /contact and /contact-us
 contactRouter.post('/contact', contactRateLimiter, handleContact);
 contactRouter.post('/contact-us', contactRateLimiter, handleContact);
+
+// CRM endpoints for Strategic Conversation follow-up tracking (Point 4)
+contactRouter.get('/crm/strategic-conversations', requireCmsAdmin, async (req: Request, res: Response) => {
+  try {
+    const statusFilter = typeof req.query.status === 'string' ? req.query.status.trim().toUpperCase() : undefined;
+    const assignedToFilter = typeof req.query.assignedTo === 'string' ? req.query.assignedTo.trim().toLowerCase() : undefined;
+    const where: Record<string, any> = {};
+    if (statusFilter) where.followUpStatus = statusFilter;
+    if (assignedToFilter) where.assignedTo = assignedToFilter;
+
+    const rows = await prisma.strategicConversationRequest.findMany({
+      where: Object.keys(where).length > 0 ? where : undefined,
+      orderBy: [{ responseDueAt: 'asc' }, { createdAt: 'desc' }],
+      take: 100,
+    });
+    return res.status(200).json({ success: true, data: rows });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load strategic conversations.' });
+  }
+});
+
+const UpdateStrategicConversationSchema = z.object({
+  followUpStatus: z.enum(['PENDING', 'IN_PROGRESS', 'RESPONDED', 'CLOSED']).optional(),
+  assignedTo: z.string().trim().email().max(254).optional(),
+  followUpNotes: z.string().trim().max(2000).optional(),
+});
+
+contactRouter.patch('/crm/strategic-conversations/:id', requireCmsAdmin, async (req: Request, res: Response) => {
+  try {
+    const parsed = UpdateStrategicConversationSchema.safeParse(req.body);
+    if (!parsed.success) {
+      return res.status(400).json({ success: false, error: 'Invalid follow-up update.', details: parsed.error.flatten() });
+    }
+
+    const existing = await prisma.strategicConversationRequest.findUnique({
+      where: { id: String(req.params.id) },
+    });
+    if (!existing) {
+      return res.status(404).json({ success: false, error: 'Strategic conversation request not found.' });
+    }
+
+    const updateData: Record<string, any> = {};
+    if (parsed.data.followUpStatus !== undefined) updateData.followUpStatus = parsed.data.followUpStatus;
+    if (parsed.data.assignedTo !== undefined) updateData.assignedTo = parsed.data.assignedTo.toLowerCase();
+    if (parsed.data.followUpNotes !== undefined) updateData.followUpNotes = parsed.data.followUpNotes;
+
+    const isCompleting =
+      parsed.data.followUpStatus === 'RESPONDED' || parsed.data.followUpStatus === 'CLOSED';
+    if (isCompleting && !existing.respondedAt) {
+      updateData.respondedAt = new Date();
+    }
+
+    const updated = await prisma.strategicConversationRequest.update({
+      where: { id: existing.id },
+      data: updateData,
+    });
+
+    if (isCompleting) {
+      await prisma.scheduledEmail
+        .updateMany({
+          where: {
+            emailType: FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER,
+            referenceNumber: existing.id,
+            status: { in: ['pending', 'scheduled'] },
+          },
+          data: {
+            status: 'cancelled',
+            errorMessage: `Cancelled: Strategic conversation marked ${parsed.data.followUpStatus}.`,
+          },
+        })
+        .catch(() => {});
+    }
+
+    return res.status(200).json({ success: true, data: updated });
+  } catch (err: any) {
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to update strategic conversation.' });
+  }
+});

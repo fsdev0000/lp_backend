@@ -14,10 +14,11 @@ import {
 } from './email';
 import { sendEmail, upsertContact, watchEmailSends } from './ghl';
 import { checkParticipantHasBooked } from './scanFollowupService';
-import { isSafeToSendCommunication } from './fpsCommunicationService';
+import { FPS_INTERNAL_REMINDER_TYPES, isSafeToSendCommunication } from './fpsCommunicationService';
 import { inboxService } from '../modules/automation/notifications/inbox.service';
 import { retryUnmaskedGhlSyncs } from './unmaskedPrivateService';
 import { isLiveProduction } from '../config/appEnv';
+import { formatSlaDeadline, getResponsibleOwnerEmail } from '../utils/businessDays';
 
 let reminderInterval: NodeJS.Timeout | null = null;
 let isProcessingBatch = false;
@@ -57,9 +58,18 @@ const SCAN_BRIEFING_STAFF = [
 const QUEUED_SCAN_EMAIL_TYPES = ['scan_briefing', 'results'];
 const SCAN_EMAIL_MAX_RETRIES = 5;
 
-function scanBriefingData(submission: PressureScanSubmission): AdminBriefingData {
+function scanBriefingData(
+  submission: PressureScanSubmission,
+  qualification?: { primaryObjective?: string | null; additionalObjectives?: string[] | null } | null
+): AdminBriefingData {
   const ctx = (submission.submittedContext || {}) as Record<string, any>;
   const frontendUrl = process.env.FRONTEND_URL || 'https://staging.leadersperformance.ae';
+  const primaryObjective = ctx.primaryObjective || qualification?.primaryObjective || undefined;
+  const additionalObjectives = Array.isArray(ctx.additionalObjectives)
+    ? ctx.additionalObjectives
+    : Array.isArray(qualification?.additionalObjectives)
+      ? qualification!.additionalObjectives
+      : undefined;
   return {
     name: submission.fullName,
     participant_name: submission.fullName,
@@ -72,6 +82,9 @@ function scanBriefingData(submission: PressureScanSubmission): AdminBriefingData
     signal_classification: submission.signalClassification,
     reference_number: submission.referenceNumber,
     initial_reason: ctx.initial_reason || undefined,
+    additional_reasons: Array.isArray(ctx.additional_reasons) ? ctx.additional_reasons : undefined,
+    primary_objective: primaryObjective,
+    additional_objectives: additionalObjectives,
     primary_focus: (submission.primarySignalAreas || []).join(' & '),
     // Secure frontend review link only
     review_url: `${frontendUrl}/diagnostics?id=${submission.referenceNumber}`,
@@ -102,7 +115,19 @@ export async function sendScanStaffBriefing(
       if (id) contactIds.set(s.email, id);
     }
     if (contactIds.size === 0) return staff.map((s) => s.email);
-    const watch = await watchEmailSends(() => sendAdminBriefing(scanBriefingData(submission), [...contactIds.values()]));
+    const ctx = ((submission.submittedContext || {}) as Record<string, any>) || {};
+    let qualification: { primaryObjective?: string | null; additionalObjectives?: string[] | null } | null = null;
+    if (submission.qualificationId && !ctx.primaryObjective) {
+      qualification = await prisma.pressureScanQualification
+        .findUnique({
+          where: { id: submission.qualificationId },
+          select: { primaryObjective: true, additionalObjectives: true },
+        })
+        .catch(() => null);
+    }
+    const watch = await watchEmailSends(() =>
+      sendAdminBriefing(scanBriefingData(submission, qualification), [...contactIds.values()])
+    );
     return staff.filter((s) => !contactIds.has(s.email) || !ghlTookEmail(watch, contactIds.get(s.email)!)).map((s) => s.email);
   } catch (e: any) {
     console.error('[Pressure Scan] Staff briefing failed:', e?.message || e);
@@ -718,10 +743,56 @@ export async function processScheduledEmails(): Promise<{
         }
       }
 
+      // 3c. Authoritative verification for FPS Manual Review internal SLA reminder
+      let pendingManualReview: any = null;
+      if (emailRecord.emailType === FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER) {
+        pendingManualReview = emailRecord.referenceNumber
+          ? await prisma.pressureScanQualification.findUnique({ where: { id: emailRecord.referenceNumber } })
+          : null;
+        if (!pendingManualReview || pendingManualReview.status !== 'MANUAL_REVIEW') {
+          await prisma.scheduledEmail.update({
+            where: { id: emailRecord.id },
+            data: {
+              status: 'cancelled',
+              errorMessage: 'Cancelled: Manual review request is no longer pending.',
+            },
+          });
+          cancelled++;
+          continue;
+        }
+      }
+
+      // 3d. Authoritative verification for Strategic Conversation internal SLA reminder
+      let pendingStrategicInquiry: any = null;
+      if (emailRecord.emailType === FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER) {
+        pendingStrategicInquiry = emailRecord.referenceNumber
+          ? await prisma.strategicConversationRequest.findUnique({ where: { id: emailRecord.referenceNumber } })
+          : null;
+        if (
+          !pendingStrategicInquiry ||
+          pendingStrategicInquiry.followUpStatus === 'RESPONDED' ||
+          pendingStrategicInquiry.followUpStatus === 'CLOSED'
+        ) {
+          await prisma.scheduledEmail.update({
+            where: { id: emailRecord.id },
+            data: {
+              status: 'cancelled',
+              errorMessage: 'Cancelled: Strategic conversation inquiry already handled.',
+            },
+          });
+          cancelled++;
+          continue;
+        }
+      }
+
+      const isInternalSlaReminder =
+        emailRecord.emailType === FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER ||
+        emailRecord.emailType === FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER;
+
       // 4. Resolve Contact ID & Details
       let contactId = emailRecord.contactId;
       let submission: any = null;
-      if (emailRecord.referenceNumber) {
+      if (emailRecord.referenceNumber && !isInternalSlaReminder) {
         submission = await prisma.pressureScanSubmission.findFirst({
           where: {
             OR: [
@@ -740,7 +811,7 @@ export async function processScheduledEmails(): Promise<{
         process.env.REVIEW_MEETING_URL ||
         'https://zoom.us/j/7114427991?pwd=leadersperformance';
 
-      if (!contactId && emailRecord.emailType !== 'scan_briefing') {
+      if (!contactId && emailRecord.emailType !== 'scan_briefing' && !isInternalSlaReminder) {
         try {
           contactId = await upsertContact({
             email: emailRecord.contactEmail,
@@ -820,6 +891,87 @@ export async function processScheduledEmails(): Promise<{
           // The founder's results email GHL didn't accept at submit
           if (!submission) throw new Error('Scan not found for the queued results email');
           dispatchSuccess = await sendScanResultsEmail(submission, contactId || undefined);
+        } else if (emailRecord.emailType === FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER) {
+          const ownerEmail = (pendingManualReview.assignedTo || emailRecord.contactEmail || getResponsibleOwnerEmail()).trim().toLowerCase();
+          const additionalObjs = Array.isArray(pendingManualReview.additionalObjectives)
+            ? pendingManualReview.additionalObjectives
+            : [];
+          const dueLabel = pendingManualReview.responseDueAt
+            ? formatSlaDeadline(new Date(pendingManualReview.responseDueAt))
+            : 'within 2 business days';
+          const applicantLabel = pendingManualReview.companyName || pendingManualReview.email || 'Founder';
+
+          await inboxService
+            .notify({
+              category: 'LEAD',
+              type: 'FPS_MANUAL_REVIEW_REMINDER',
+              title: 'Reminder: Manual Review Response Due Soon',
+              message: `${applicantLabel} is still awaiting manual advisor qualification. Primary objective: ${pendingManualReview.primaryObjective}. Additional objectives: ${additionalObjs.length ? additionalObjs.join('; ') : 'None'}. Response due: ${dueLabel}.`,
+              link: '/leads',
+              workspace: 'leaders_performance',
+              entityId: pendingManualReview.id,
+              dedupeKey: `FPS_MANUAL_REVIEW_REMINDER:${pendingManualReview.id}`,
+              recipients: [ownerEmail],
+              roles: ['Approver', 'Advisor'],
+            })
+            .catch(() => {});
+
+          const staffContactId = await upsertContact({
+            email: ownerEmail,
+            firstName: 'Leaders',
+            lastName: 'Advisor',
+            tags: ['lp-staff'],
+          });
+          await sendEmail(
+            staffContactId,
+            `[Reminder] Manual Review Response Due — ${applicantLabel}`,
+            `<p>This is an automatic reminder that a Founder Pressure Scan manual review request is still awaiting a decision.</p>` +
+              `<p><strong>Applicant:</strong> ${escapeHtml(pendingManualReview.fullName || '—')} (${escapeHtml(pendingManualReview.email || '—')})<br/>` +
+              `<strong>Company:</strong> ${escapeHtml(pendingManualReview.companyName || '—')}<br/>` +
+              `<strong>Primary Objective:</strong> ${escapeHtml(pendingManualReview.primaryObjective || '—')}<br/>` +
+              `<strong>Additional Objectives:</strong> ${escapeHtml(additionalObjs.length ? additionalObjs.join('; ') : 'None')}<br/>` +
+              `<strong>Response Due:</strong> ${escapeHtml(dueLabel)}</p>`
+          );
+          dispatchSuccess = true;
+        } else if (emailRecord.emailType === FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER) {
+          const ownerEmail = (pendingStrategicInquiry.assignedTo || emailRecord.contactEmail || getResponsibleOwnerEmail()).trim().toLowerCase();
+          const dueLabel = pendingStrategicInquiry.responseDueAt
+            ? formatSlaDeadline(new Date(pendingStrategicInquiry.responseDueAt))
+            : 'within 2 business days';
+          const fullName = `${pendingStrategicInquiry.firstName} ${pendingStrategicInquiry.lastName}`.trim();
+
+          await inboxService
+            .notify({
+              category: 'LEAD',
+              type: 'STRATEGIC_CONVERSATION_REMINDER',
+              title: 'Reminder: Strategic Conversation Follow-Up Due',
+              message: `${fullName} (${pendingStrategicInquiry.company || pendingStrategicInquiry.email}) still has follow-up status ${pendingStrategicInquiry.followUpStatus}. Response due: ${dueLabel}.`,
+              link: '/analytics',
+              workspace: 'leaders_performance',
+              entityId: pendingStrategicInquiry.id,
+              dedupeKey: `STRATEGIC_CONVERSATION_REMINDER:${pendingStrategicInquiry.id}`,
+              recipients: [ownerEmail],
+              roles: ['Approver', 'Advisor'],
+            })
+            .catch(() => {});
+
+          const staffContactId = await upsertContact({
+            email: ownerEmail,
+            firstName: 'Leaders',
+            lastName: 'Advisor',
+            tags: ['lp-staff'],
+          });
+          await sendEmail(
+            staffContactId,
+            `[Reminder] Strategic Conversation Follow-Up Due — ${pendingStrategicInquiry.company || fullName}`,
+            `<p>This is an automatic reminder that a Strategic Conversation inquiry is still awaiting follow-up (status: <strong>${escapeHtml(pendingStrategicInquiry.followUpStatus)}</strong>).</p>` +
+              `<p><strong>Name:</strong> ${escapeHtml(fullName)} (${escapeHtml(pendingStrategicInquiry.email)})<br/>` +
+              `<strong>Company:</strong> ${escapeHtml(pendingStrategicInquiry.company)}<br/>` +
+              `<strong>Preferred Contact:</strong> ${escapeHtml(pendingStrategicInquiry.preferredContactMethod || 'Email')}<br/>` +
+              `<strong>Response Due:</strong> ${escapeHtml(dueLabel)}</p>` +
+              `<p><strong>Message:</strong><br/>${escapeHtml(pendingStrategicInquiry.message)}</p>`
+          );
+          dispatchSuccess = true;
         } else {
           // Generic HTML body send (no PDF attached to founder)
           if (!contactId) throw new Error('Contact ID missing for generic scheduled email dispatch');

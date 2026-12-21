@@ -13,7 +13,7 @@ import crypto from 'crypto';
 export const QUALIFICATION_RULE_VERSION = '1.1.0';
 
 export const NOT_QUALIFIED_MESSAGE =
-  'Thank you for exploring the Founder Pressure Scan. This assessment is specifically designed for established founder-led organisations with existing teams and leadership responsibilities. Based on your responses, other resources, tools and programmes within Leaders Performance may be better suited to your current business situation and future ambitions. We invite you to explore our free Knowledge Centre and discover what aligns with your personal and professional development.';
+  'Thank you for exploring the Founder Pressure Scan. This assessment is specifically designed for established founder-led organisations with existing teams and leadership responsibilities. Based on your responses, other resources, tools and programmes within Leaders Performance may be better suited to your current business situation and future ambitions. We invite you to explore our free Knowledge Hub and discover what aligns with your personal and professional development.';
 
 export type FounderRoleOption =
   | 'Founder / Owner'

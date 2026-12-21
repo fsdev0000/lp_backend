@@ -430,34 +430,65 @@ model PressureScanSubmission {
 }
 
 model PressureScanQualification {
-  id                      String   @id @default(uuid())
+  id                      String    @id @default(uuid())
   email                   String?
-  fullName                String?  @map("full_name")
-  companyName             String?  @map("company_name")
-  founderRole             String   @map("founder_role")
-  employeeBand            String   @map("employee_band")
-  usesExternalContractors Boolean  @default(false) @map("uses_external_contractors")
-  contractorDetails       String?  @map("contractor_details")
-  revenueBandEur          String   @map("revenue_band_eur")
-  originalCurrency        String   @default("EUR") @map("original_currency")
-  originalRevenueBand     String?  @map("original_revenue_band")
-  leadershipCount         String   @map("leadership_count")
-  delegationYesNo         String   @map("delegation_yes_no")
-  primaryObjective        String   @map("primary_objective")
-  status                  String   // IDEAL_CLIENT_PROFILE | QUALIFIED | MANUAL_REVIEW | NOT_QUALIFIED
-  ruleVersion             String   @map("rule_version")
-  outcomeReason           String   @db.Text @map("outcome_reason")
-  isPriority              Boolean  @default(false) @map("is_priority")
-  overrideHistory         Json?    @map("override_history")
-  submissionId            String?  @map("submission_id")
-  createdAt               DateTime @default(now()) @map("created_at")
-  updatedAt               DateTime @updatedAt @map("updated_at")
+  fullName                String?   @map("full_name")
+  companyName             String?   @map("company_name")
+  founderRole             String    @map("founder_role")
+  employeeBand            String    @map("employee_band")
+  usesExternalContractors Boolean   @default(false) @map("uses_external_contractors")
+  contractorDetails       String?   @map("contractor_details")
+  revenueBandEur          String    @map("revenue_band_eur")
+  originalCurrency        String    @default("EUR") @map("original_currency")
+  originalRevenueBand     String?   @map("original_revenue_band")
+  leadershipCount         String    @map("leadership_count")
+  delegationYesNo         String    @map("delegation_yes_no")
+  primaryObjective        String    @map("primary_objective")
+  additionalObjectives    String[]  @default([]) @map("additional_objectives")
+  locale                  String?
+  assignedTo              String?   @map("assigned_to")
+  responseDueAt           DateTime? @map("response_due_at")
+  status                  String    // IDEAL_CLIENT_PROFILE | QUALIFIED | MANUAL_REVIEW | NOT_QUALIFIED
+  ruleVersion             String    @map("rule_version")
+  outcomeReason           String    @db.Text @map("outcome_reason")
+  isPriority              Boolean   @default(false) @map("is_priority")
+  overrideHistory         Json?     @map("override_history")
+  submissionId            String?   @map("submission_id")
+  createdAt               DateTime  @default(now()) @map("created_at")
+  updatedAt               DateTime  @updatedAt @map("updated_at")
 
   @@index([email])
   @@index([status])
   @@index([isPriority])
   @@index([createdAt])
   @@map("pressure_scan_qualifications")
+}
+
+model StrategicConversationRequest {
+  id                     String    @id @default(uuid())
+  ghlContactId           String?   @map("ghl_contact_id")
+  ghlTaskId              String?   @map("ghl_task_id")
+  firstName              String    @map("first_name")
+  lastName               String    @map("last_name")
+  email                  String
+  phone                  String?
+  company                String
+  role                   String
+  preferredContactMethod String?   @map("preferred_contact_method")
+  message                String    @db.Text
+  locale                 String?
+  assignedTo             String    @map("assigned_to")
+  responseDueAt          DateTime  @map("response_due_at")
+  followUpStatus         String    @default("PENDING") @map("follow_up_status")
+  respondedAt            DateTime? @map("responded_at")
+  followUpNotes          String?   @db.Text @map("follow_up_notes")
+  createdAt              DateTime  @default(now()) @map("created_at")
+  updatedAt              DateTime  @updatedAt @map("updated_at")
+
+  @@index([email])
+  @@index([followUpStatus, responseDueAt])
+  @@index([assignedTo])
+  @@map("strategic_conversation_requests")
 }
 
 model ScheduledEmail {

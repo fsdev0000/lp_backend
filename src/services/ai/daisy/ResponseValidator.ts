@@ -38,7 +38,6 @@ export class ResponseValidator {
     const prohibitedProducts = [
       /Profit Leak Scan/gi,
       /UNMASKED/gi,
-      /Knowledge Hub/gi,
       /Roundtables/gi,
       /Capital Protection/gi
     ];
@@ -53,7 +52,7 @@ export class ResponseValidator {
       }
     }
 
-    if (scopeViolation && (/UNMASKED|Knowledge Hub|Roundtables|Capital Protection/i.test(output))) {
+    if (scopeViolation && (/UNMASKED|Roundtables|Capital Protection/i.test(output))) {
       output = "At the moment I'm here specifically to help you understand your completed Founder Pressure Scan and, if it's helpful, guide you toward a Strategic Review with Lionel Eersteling.";
     }
 

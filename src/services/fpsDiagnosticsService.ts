@@ -167,6 +167,8 @@ export function computeContextualDiagnostics(
   };
 }
 
+import { resolveOptionalPressureReasonLabel } from '../utils/pressureReasonLabels';
+
 export interface OrganisationalContext {
   qualificationStatus?: string;
   employeeBand?: string;
@@ -175,6 +177,9 @@ export interface OrganisationalContext {
   leadershipCount?: string;
   delegationYesNo?: string;
   primaryObjective?: string;
+  additionalObjectives?: string[];
+  initialReason?: string;
+  additionalReasons?: string[];
   companyName?: string;
 }
 
@@ -183,6 +188,8 @@ export interface AdvisorIntelligenceModule {
   confidentiality: 'ADVISOR_ONLY_CONFIDENTIAL';
   organisationalContextSummary: string;
   contextualReviewRequired: boolean;
+  objectives?: { primary: string | null; additional: string[] };
+  initialReasons?: { primary: string | null; additional: string[] };
   confirmedFindings: string[];
   aiHypotheses: string[]; // Explicitly separated from confirmed findings (Section 7)
   crossDomainPatterns: string[];
@@ -233,14 +240,34 @@ export function buildAdvisorDossierModules(
     );
   }
 
+  const additionalObjectives = Array.isArray(context.additionalObjectives)
+    ? context.additionalObjectives.map((s) => String(s || '').trim()).filter(Boolean)
+    : [];
+  const primaryObjective = (context.primaryObjective || '').trim() || null;
+  const primaryReasonLabel = resolveOptionalPressureReasonLabel(context.initialReason);
+  const additionalReasonLabels = Array.isArray(context.additionalReasons)
+    ? context.additionalReasons
+        .map((k) => resolveOptionalPressureReasonLabel(k))
+        .filter((v): v is string => Boolean(v))
+    : [];
+
   // Safeguard for solo founders / legacy scans without org context (Section 11 — German Romanov test case)
   if (isLegacyOrUnqualified) {
+    const contextLines = [
+      'Legacy or non-qualified profile without confirmed delegated management structure. Organisational and management-team conclusions are intentionally withheld.',
+    ];
+    if (primaryObjective) contextLines.push(`Primary objective: ${primaryObjective}.`);
+    if (additionalObjectives.length > 0) contextLines.push(`Additional objectives: ${additionalObjectives.join('; ')}.`);
+    if (primaryReasonLabel) contextLines.push(`Primary initial reason: ${primaryReasonLabel}.`);
+    if (additionalReasonLabels.length > 0) contextLines.push(`Additional initial reasons: ${additionalReasonLabels.join('; ')}.`);
+
     const advisorIntelligence: AdvisorIntelligenceModule = {
       generatedAt: new Date().toISOString(),
       confidentiality: 'ADVISOR_ONLY_CONFIDENTIAL',
-      organisationalContextSummary:
-        'Legacy or non-qualified profile without confirmed delegated management structure. Organisational and management-team conclusions are intentionally withheld.',
+      organisationalContextSummary: contextLines.join(' '),
       contextualReviewRequired: true,
+      objectives: { primary: primaryObjective, additional: additionalObjectives },
+      initialReasons: { primary: primaryReasonLabel, additional: additionalReasonLabels },
       confirmedFindings,
       aiHypotheses: [
         'Hypothesis (requires manual context verification): Elevated founder-involvement scores may reflect an independent/solo operating model rather than organisational inefficiency.',
@@ -284,11 +311,20 @@ export function buildAdvisorDossierModules(
   }
 
   // Qualified company contextual intelligence
-  const orgSummary = `Founder-led organisation (${context.employeeBand || '10+'} employees${
-    context.usesExternalContractors ? ' + external contractors' : ''
-  }, ${context.revenueBandEur || '€1M+'} EUR, ${context.leadershipCount || '1+'} non-founder leaders, delegation: ${
-    context.delegationYesNo || 'Yes'
-  }, objective: ${context.primaryObjective || 'Growth'}).`;
+  const orgSummaryParts = [
+    `Founder-led organisation (${context.employeeBand || '10+'} employees${
+      context.usesExternalContractors ? ' + external contractors' : ''
+    }, ${context.revenueBandEur || '€1M+'} EUR, ${context.leadershipCount || '1+'} non-founder leaders, delegation: ${
+      context.delegationYesNo || 'Yes'
+    }).`,
+    `Primary objective: ${primaryObjective || 'Growth'}.`,
+    `Additional objectives: ${additionalObjectives.length > 0 ? additionalObjectives.join('; ') : 'None'}.`,
+  ];
+  if (primaryReasonLabel) orgSummaryParts.push(`Primary initial reason: ${primaryReasonLabel}.`);
+  if (additionalReasonLabels.length > 0) {
+    orgSummaryParts.push(`Additional initial reasons: ${additionalReasonLabels.join('; ')}.`);
+  }
+  const orgSummary = orgSummaryParts.join(' ');
 
   const isLowOverall = diagnostics.overallRawMean < 2.5;
   const isModerateOverall = diagnostics.overallRawMean >= 2.5 && diagnostics.overallRawMean < 3.5;
@@ -326,6 +362,8 @@ export function buildAdvisorDossierModules(
     confidentiality: 'ADVISOR_ONLY_CONFIDENTIAL',
     organisationalContextSummary: orgSummary,
     contextualReviewRequired: false,
+    objectives: { primary: primaryObjective, additional: additionalObjectives },
+    initialReasons: { primary: primaryReasonLabel, additional: additionalReasonLabels },
     confirmedFindings,
     aiHypotheses,
     crossDomainPatterns,

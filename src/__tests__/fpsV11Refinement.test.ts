@@ -286,6 +286,8 @@ describe('FPS V1.1 Final Refinement — Questions, 24h Rule, Jan 5 2027 Min Date
       role: 'Founder / CEO',
       employeeBand: '10–25',
       primaryObjective: 'Scale leadership team',
+      additionalObjectives: [],
+      locale: null,
       companyName: 'Growth BV',
       email: 'approved@example.com',
       fullName: 'Approved Founder',
