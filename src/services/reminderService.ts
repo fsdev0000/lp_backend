@@ -14,7 +14,7 @@ import {
 } from './email';
 import { sendEmail, upsertContact, watchEmailSends } from './ghl';
 import { checkParticipantHasBooked } from './scanFollowupService';
-import { FPS_INTERNAL_REMINDER_TYPES, isSafeToSendCommunication } from './fpsCommunicationService';
+import { FPS_INTERNAL_REMINDER_TYPES, INTERNAL_REMINDER_STATUSES, isSafeToSendCommunication } from './fpsCommunicationService';
 import { inboxService } from '../modules/automation/notifications/inbox.service';
 import { retryUnmaskedGhlSyncs } from './unmaskedPrivateService';
 import { isLiveProduction } from '../config/appEnv';
@@ -616,15 +616,20 @@ export async function processScheduledEmails(): Promise<{
       where: { status: 'processing', errorMessage: { startsWith: CLAIM_NOTE, lt: staleClaimBefore } },
       data: { status: 'pending', errorMessage: 'Released a stale sending claim (the process stopped mid-batch).' },
     });
-    if (released.count > 0) {
-      console.warn(`[Reminder Service] Released ${released.count} stale processing claim(s).`);
+    const releasedInternal = await prisma.scheduledEmail.updateMany({
+      where: { status: INTERNAL_REMINDER_STATUSES.PROCESSING, errorMessage: { startsWith: CLAIM_NOTE, lt: staleClaimBefore } },
+      data: { status: INTERNAL_REMINDER_STATUSES.PENDING, errorMessage: 'Released a stale sending claim (the process stopped mid-batch).' },
+    });
+    const totalReleased = released.count + releasedInternal.count;
+    if (totalReleased > 0) {
+      console.warn(`[Reminder Service] Released ${totalReleased} stale processing claim(s).`);
     }
 
-    // 1. Fetch pending/scheduled emails whose scheduled send time has arrived
+    // 1. Fetch pending/scheduled emails (and isolated internal_pending SLA reminders) whose sendAt has arrived
     // (draft & pending_approval are NEVER fetched for automatic sending — Test F)
     const candidateEmails = await prisma.scheduledEmail.findMany({
       where: {
-        status: { in: ['pending', 'scheduled'] },
+        status: { in: ['pending', 'scheduled', INTERNAL_REMINDER_STATUSES.PENDING] },
         sendAt: { lte: now },
       },
       orderBy: { sendAt: 'asc' },
@@ -680,10 +685,24 @@ export async function processScheduledEmails(): Promise<{
         continue;
       }
 
+      const isInternalSlaReminder =
+        emailRecord.emailType === FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER ||
+        emailRecord.emailType === FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER;
+
       // 2. Concurrency Lock: Atomically claim row (with the claim time, see CLAIM_NOTE)
       const claimed = await prisma.scheduledEmail.updateMany({
-        where: { id: emailRecord.id, status: { in: ['pending', 'scheduled'] } },
-        data: { status: 'processing', errorMessage: `${CLAIM_NOTE}${new Date().toISOString()}` },
+        where: {
+          id: emailRecord.id,
+          status: {
+            in: isInternalSlaReminder
+              ? [INTERNAL_REMINDER_STATUSES.PENDING, 'pending', 'scheduled']
+              : ['pending', 'scheduled'],
+          },
+        },
+        data: {
+          status: isInternalSlaReminder ? INTERNAL_REMINDER_STATUSES.PROCESSING : 'processing',
+          errorMessage: `${CLAIM_NOTE}${new Date().toISOString()}`,
+        },
       });
 
       if (claimed.count === 0) {
@@ -784,10 +803,6 @@ export async function processScheduledEmails(): Promise<{
           continue;
         }
       }
-
-      const isInternalSlaReminder =
-        emailRecord.emailType === FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER ||
-        emailRecord.emailType === FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER;
 
       // 4. Resolve Contact ID & Details
       let contactId = emailRecord.contactId;
@@ -1010,7 +1025,7 @@ export async function processScheduledEmails(): Promise<{
           await prisma.scheduledEmail.update({
             where: { id: emailRecord.id },
             data: {
-              status: 'pending',
+              status: isInternalSlaReminder ? INTERNAL_REMINDER_STATUSES.PENDING : 'pending',
               retryCount: currentRetries,
               sendAt: nextSendAt,
               errorMessage: `Transient error (attempt ${currentRetries}): ${errorMsg}`,

@@ -35,6 +35,16 @@ export const FPS_INTERNAL_REMINDER_TYPES = {
   STRATEGIC_CONVERSATION_REMINDER: 'strategic_conversation_reminder',
 } as const;
 
+/**
+ * Dedicated statuses so older production deployments (which only poll
+ * `status IN ('pending', 'scheduled')` and `'processing'`) never claim or
+ * send empty internal SLA reminder rows from the shared database.
+ */
+export const INTERNAL_REMINDER_STATUSES = {
+  PENDING: 'internal_pending',
+  PROCESSING: 'internal_processing',
+} as const;
+
 export function computeCommunicationHash(subject: string, htmlBody: string): string {
   return crypto
     .createHash('sha256')
@@ -534,7 +544,7 @@ export function buildManualReviewDeclineEmail(params: {
     return {
       locale,
       knowledgeHubUrl,
-      subject: 'Update over uw aanvraag voor de Founder Pressure Scan — Leaders Performance',
+      subject: 'Update over je aanvraag voor de Founder Pressure Scan — Leaders Performance',
       html: `<p>Beste ${firstName},</p><p>Bedankt voor je interesse in de Founder Pressure Scan. Na beoordeling van je aanvraag denken wij dat andere mogelijkheden binnen Leaders Performance op dit moment beter aansluiten bij je bedrijfsprofiel en huidige ontwikkelingsfase. We nodigen je graag uit om ons gratis Knowledge Hub te ontdekken, waar je relevante inzichten en hulpmiddelen vindt voor jouw volgende stappen.</p><p><a href="${escapeHtml(knowledgeHubUrl)}" style="display:inline-block;padding:12px 24px;background:#010D20;color:#ffffff;text-decoration:none;font-weight:600;">Ontdek het Knowledge Hub</a></p><p>Of open deze link: ${escapeHtml(knowledgeHubUrl)}</p><p>Met vriendelijke groet,<br/>Lionel Eersteling<br/>Strategic Growth Partner · Leaders Performance</p>`,
     };
   }
@@ -560,8 +570,8 @@ export function buildManualReviewApproveEmail(params: {
   if (isNl) {
     return {
       locale,
-      subject: 'Uw toegang tot de Founder Pressure Scan — Leaders Performance',
-      html: `<p>Beste ${firstName},</p><p>Bedankt voor uw interesse in de Founder Pressure Scan. Na beoordeling door onze adviseur is uw organisatie goedgekeurd om de scan in te vullen.</p><p><a href="${safeUrl}" style="display:inline-block;padding:12px 24px;background:#010D20;color:#ffffff;text-decoration:none;font-weight:600;">Start uw Founder Pressure Scan</a></p><p>Of kopieer deze link: ${safeUrl}</p><p>Lionel Eersteling<br/>Strategic Growth Partner · Leaders Performance</p>`,
+      subject: 'Je toegang tot de Founder Pressure Scan — Leaders Performance',
+      html: `<p>Beste ${firstName},</p><p>Bedankt voor je interesse in de Founder Pressure Scan. Na beoordeling door onze adviseur is je organisatie goedgekeurd om de scan in te vullen.</p><p><a href="${safeUrl}" style="display:inline-block;padding:12px 24px;background:#010D20;color:#ffffff;text-decoration:none;font-weight:600;">Start je Founder Pressure Scan</a></p><p>Of kopieer deze link: ${safeUrl}</p><p>Lionel Eersteling<br/>Strategic Growth Partner · Leaders Performance</p>`,
     };
   }
 

@@ -3,21 +3,24 @@
  * for Founder Pressure Scan manual reviews and Strategic Conversation inquiries.
  */
 
+const DUBAI_OFFSET_MS = 4 * 60 * 60 * 1000; // Asia/Dubai (UTC+4, no DST)
+
 export function addBusinessDays(from: Date, businessDays: number): Date {
-  const result = new Date(from.getTime());
+  // Shift into Asia/Dubai wall-clock time so weekends are evaluated on the Dubai calendar.
+  const dubaiShifted = new Date(from.getTime() + DUBAI_OFFSET_MS);
   if (!Number.isFinite(businessDays) || businessDays <= 0) {
-    return result;
+    return new Date(from.getTime());
   }
 
   let remaining = Math.floor(businessDays);
   while (remaining > 0) {
-    result.setUTCDate(result.getUTCDate() + 1);
-    const day = result.getUTCDay(); // 0 = Sun, 6 = Sat
+    dubaiShifted.setUTCDate(dubaiShifted.getUTCDate() + 1);
+    const day = dubaiShifted.getUTCDay(); // 0 = Sun, 6 = Sat
     if (day !== 0 && day !== 6) {
       remaining -= 1;
     }
   }
-  return result;
+  return new Date(dubaiShifted.getTime() - DUBAI_OFFSET_MS);
 }
 
 export function getResponsibleOwnerEmail(): string {

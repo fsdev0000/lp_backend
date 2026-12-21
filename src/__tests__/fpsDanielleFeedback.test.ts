@@ -87,6 +87,7 @@ import {
   buildManualReviewApproveEmail,
   buildManualReviewDeclineEmail,
   FPS_INTERNAL_REMINDER_TYPES,
+  INTERNAL_REMINDER_STATUSES,
 } from '../services/fpsCommunicationService';
 import { buildAdvisorDossierModules, computeContextualDiagnostics } from '../services/fpsDiagnosticsService';
 import { buildAdminBriefingEmail } from '../services/email';
@@ -136,6 +137,11 @@ describe("Danielle's 5 Approved FPS & Strategic Conversation Points", () => {
 
       const wednesday = new Date('2026-12-16T09:30:00.000Z'); // Wednesday
       expect(addBusinessDays(wednesday, 2).toISOString()).toBe('2026-12-18T09:30:00.000Z'); // Friday
+
+      // Saturday 01:00 Dubai (Friday 21:00 UTC) must be treated as Saturday, not Friday
+      const saturdayDubai = new Date('2026-12-18T21:00:00.000Z');
+      expect(addBusinessDays(saturdayDubai, 1).toISOString()).toBe('2026-12-20T21:00:00.000Z'); // Monday 01:00 Dubai
+      expect(addBusinessDays(saturdayDubai, 2).toISOString()).toBe('2026-12-21T21:00:00.000Z'); // Tuesday 01:00 Dubai
     });
 
     it('reads configurable owner email from env', () => {
@@ -187,6 +193,7 @@ describe("Danielle's 5 Approved FPS & Strategic Conversation Points", () => {
       expect(mockSchedUpsert).toHaveBeenCalledTimes(1);
       const schedCall = mockSchedUpsert.mock.calls[0][0];
       expect(schedCall.create.emailType).toBe(FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER);
+      expect(schedCall.create.status).toBe(INTERNAL_REMINDER_STATUSES.PENDING);
       expect(schedCall.create.contactEmail).toBe('owner@leadersperformance.ae');
       expect(schedCall.create.referenceNumber).toBe('qual-mr-1');
 
@@ -345,6 +352,8 @@ describe("Danielle's 5 Approved FPS & Strategic Conversation Points", () => {
 
       const nl = buildManualReviewDeclineEmail({ fullName: 'Jan Jansen', locale: 'nl', siteBase: 'https://leadersperformance.ae' });
       expect(nl.knowledgeHubUrl).toBe('https://leadersperformance.ae/nl/knowledge');
+      expect(nl.subject).toContain('je aanvraag');
+      expect(nl.subject).not.toMatch(/\buw\b/i);
       expect(nl.html).toContain(
         'Bedankt voor je interesse in de Founder Pressure Scan. Na beoordeling van je aanvraag denken wij dat andere mogelijkheden binnen Leaders Performance op dit moment beter aansluiten bij je bedrijfsprofiel en huidige ontwikkelingsfase. We nodigen je graag uit om ons gratis Knowledge Hub te ontdekken, waar je relevante inzichten en hulpmiddelen vindt voor jouw volgende stappen.'
       );
@@ -375,6 +384,7 @@ describe("Danielle's 5 Approved FPS & Strategic Conversation Points", () => {
           where: expect.objectContaining({
             emailType: FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER,
             referenceNumber: 'qual-decline-nl',
+            status: { in: [INTERNAL_REMINDER_STATUSES.PENDING, 'pending', 'scheduled'] },
           }),
           data: expect.objectContaining({ status: 'cancelled' }),
         })
@@ -410,8 +420,11 @@ describe("Danielle's 5 Approved FPS & Strategic Conversation Points", () => {
         locale: 'nl',
         accessUrl: res.body.accessUrl,
       });
-      expect(approveEmail.html).toContain('Start uw Founder Pressure Scan');
-      expect(mockSendEmail.mock.calls[0][2]).toContain('Start uw Founder Pressure Scan');
+      expect(approveEmail.subject).toContain('Je toegang');
+      expect(approveEmail.subject).not.toMatch(/\buw\b/i);
+      expect(approveEmail.html).toContain('Start je Founder Pressure Scan');
+      expect(approveEmail.html).not.toMatch(/\buw\b/i);
+      expect(mockSendEmail.mock.calls[0][2]).toContain('Start je Founder Pressure Scan');
     });
   });
 
@@ -445,6 +458,7 @@ describe("Danielle's 5 Approved FPS & Strategic Conversation Points", () => {
       expect(mockSchedUpsert.mock.calls[0][0].create.emailType).toBe(
         FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER
       );
+      expect(mockSchedUpsert.mock.calls[0][0].create.status).toBe(INTERNAL_REMINDER_STATUSES.PENDING);
     });
 
     it('updates follow-up status via CRM PATCH and cancels pending reminder when RESPONDED', async () => {
@@ -472,6 +486,7 @@ describe("Danielle's 5 Approved FPS & Strategic Conversation Points", () => {
           where: expect.objectContaining({
             emailType: FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER,
             referenceNumber: 'sc-req-1',
+            status: { in: [INTERNAL_REMINDER_STATUSES.PENDING, 'pending', 'scheduled'] },
           }),
           data: expect.objectContaining({ status: 'cancelled' }),
         })
@@ -489,7 +504,7 @@ describe("Danielle's 5 Approved FPS & Strategic Conversation Points", () => {
             emailType: FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER,
             contactEmail: 'owner@leadersperformance.ae',
             referenceNumber: 'qual-open',
-            status: 'pending',
+            status: INTERNAL_REMINDER_STATUSES.PENDING,
             requiresApproval: false,
             sendAt: new Date(Date.now() - 1000),
             subject: 'Reminder',
@@ -500,7 +515,7 @@ describe("Danielle's 5 Approved FPS & Strategic Conversation Points", () => {
             emailType: FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER,
             contactEmail: 'owner@leadersperformance.ae',
             referenceNumber: 'sc-done',
-            status: 'pending',
+            status: INTERNAL_REMINDER_STATUSES.PENDING,
             requiresApproval: false,
             sendAt: new Date(Date.now() - 1000),
             subject: 'Reminder',
@@ -529,6 +544,15 @@ describe("Danielle's 5 Approved FPS & Strategic Conversation Points", () => {
       const stats = await processScheduledEmails();
       expect(stats.sent).toBe(1);
       expect(stats.cancelled).toBe(1);
+      expect(mockSchedUpdateMany).toHaveBeenCalledWith(
+        expect.objectContaining({
+          where: expect.objectContaining({
+            id: 'se-1',
+            status: { in: [INTERNAL_REMINDER_STATUSES.PENDING, 'pending', 'scheduled'] },
+          }),
+          data: expect.objectContaining({ status: INTERNAL_REMINDER_STATUSES.PROCESSING }),
+        })
+      );
       expect(mockInboxNotify).toHaveBeenCalledWith(
         expect.objectContaining({
           type: 'FPS_MANUAL_REVIEW_REMINDER',

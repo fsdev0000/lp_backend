@@ -23,6 +23,7 @@ import {
   createPostSessionSummaryDraft,
   editFpsCommunication,
   FPS_INTERNAL_REMINDER_TYPES,
+  INTERNAL_REMINDER_STATUSES,
 } from '../../services/fpsCommunicationService';
 import { addBusinessDays, formatSlaDeadline, getResponsibleOwnerEmail } from '../../utils/businessDays';
 import { resolveOptionalPressureReasonLabel } from '../../utils/pressureReasonLabels';
@@ -178,7 +179,7 @@ pressureScanV11Router.post('/qualify', qualifyRateLimiter, async (req: Request, 
             htmlBody: '',
             referenceNumber: record.id,
             sendAt: reminderAt,
-            status: 'pending',
+            status: INTERNAL_REMINDER_STATUSES.PENDING,
             requiresApproval: false,
             idempotencyKey: `${FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER}:${record.id}`,
           },
@@ -377,7 +378,7 @@ advisorRouter.post('/qualifications/:id/override', async (req: Request, res: Res
         where: {
           emailType: FPS_INTERNAL_REMINDER_TYPES.MANUAL_REVIEW_REMINDER,
           referenceNumber: existing.id,
-          status: { in: ['pending', 'scheduled'] },
+          status: { in: [INTERNAL_REMINDER_STATUSES.PENDING, 'pending', 'scheduled'] },
         },
         data: {
           status: 'cancelled',

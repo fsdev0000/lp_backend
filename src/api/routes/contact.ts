@@ -14,7 +14,7 @@ import {
   getGhlResponsibleUserId,
   getResponsibleOwnerEmail,
 } from '../../utils/businessDays';
-import { FPS_INTERNAL_REMINDER_TYPES } from '../../services/fpsCommunicationService';
+import { FPS_INTERNAL_REMINDER_TYPES, INTERNAL_REMINDER_STATUSES } from '../../services/fpsCommunicationService';
 
 export const contactRouter = Router();
 
@@ -497,7 +497,7 @@ async function handleContact(req: Request, res: Response): Promise<void> {
           htmlBody: '',
           referenceNumber: requestRow.id,
           sendAt: reminderAt,
-          status: 'pending',
+          status: INTERNAL_REMINDER_STATUSES.PENDING,
           requiresApproval: false,
           idempotencyKey: `${FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER}:${requestRow.id}`,
         },
@@ -616,7 +616,7 @@ contactRouter.patch('/crm/strategic-conversations/:id', requireCmsAdmin, async (
           where: {
             emailType: FPS_INTERNAL_REMINDER_TYPES.STRATEGIC_CONVERSATION_REMINDER,
             referenceNumber: existing.id,
-            status: { in: ['pending', 'scheduled'] },
+            status: { in: [INTERNAL_REMINDER_STATUSES.PENDING, 'pending', 'scheduled'] },
           },
           data: {
             status: 'cancelled',
