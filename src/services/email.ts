@@ -1038,7 +1038,7 @@ export async function sendBookingCancelledEmail(data: BookingCancelledEmailData)
           <tr>
             <td style="padding:36px 40px;font-size:15px;line-height:24px;color:#1b2637;">
               <p>Hi ${escapeHtml(firstName)},</p>
-              <p>Your Founder Pressure Scan Strategic Review appointment with <strong>Lionel Eersteling</strong> has been cancelled free of charge.</p>
+              <p>Your Founder Pressure Scan Strategic Review appointment with <strong>Lionel Eersteling</strong> has been cancelled.</p>
               ${formattedPrev ? `<p><strong>Cancelled Slot:</strong> ${escapeHtml(formattedPrev)}</p>` : ''}
               ${ref ? `<p><strong>Scan Reference:</strong> ${escapeHtml(ref)}</p>` : ''}
               <p>If you would like to schedule a new time in the future, you can choose a new slot here: <a href="${escapeHtml(rebookUrl)}" target="_blank" style="color:#9f6511;text-decoration:underline;">Book a new Strategic Review</a>.</p>

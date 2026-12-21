@@ -129,7 +129,7 @@ describe('FPS V1.1 Final Refinement — Questions, 24h Rule, Jan 5 2027 Min Date
     });
     const escapedManageUrl = manageUrl.replace(/&/g, '&amp;');
     expect(confirmEmail.subject).toBe('Your Strategic Review Is Confirmed');
-    expect(confirmEmail.htmlBody).toContain('You can reschedule or cancel free of charge up to 24 hours before');
+    expect(confirmEmail.htmlBody).toContain('Rescheduling and cancellation are available up to 24 hours before');
     expect(confirmEmail.htmlBody).toContain(escapedManageUrl);
 
     const rescheduleEmail = buildFpsEmail02BookingConfirmation({
@@ -227,7 +227,7 @@ describe('FPS V1.1 Final Refinement — Questions, 24h Rule, Jan 5 2027 Min Date
       (c: any[]) => String(c[1]).includes('Cancelled')
     );
     expect(visitorEmailCall).toBeDefined();
-    expect(String(visitorEmailCall[2])).toContain('cancelled free of charge');
+    expect(String(visitorEmailCall[2])).toContain('has been cancelled.');
   });
 
   it('enforces minimum date 2027-01-05 in /bookings/availability/month and /booking/schedule', async () => {

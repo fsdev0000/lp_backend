@@ -128,8 +128,8 @@ export function buildFpsEmail02BookingConfirmation(params: {
   const fn = escapeHtml(params.firstName || 'Founder');
   const isReschedule = Boolean(params.isReschedule);
   const manageBlock = params.manageUrl
-    ? `<p>You can reschedule or cancel free of charge up to 24 hours before your appointment: <a href="${escapeHtml(params.manageUrl)}" target="_blank" style="color:#9f6511;text-decoration:underline;">Manage your booking</a>.</p>`
-    : `<p>You can reschedule or cancel free of charge up to 24 hours before your appointment.</p>`;
+    ? `<p>Rescheduling and cancellation are available up to 24 hours before your appointment: <a href="${escapeHtml(params.manageUrl)}" target="_blank" style="color:#9f6511;text-decoration:underline;">Manage your booking</a>.</p>`
+    : `<p>Rescheduling and cancellation are available up to 24 hours before your appointment.</p>`;
   return {
     subject: isReschedule
       ? 'Your Strategic Review Has Been Rescheduled'
