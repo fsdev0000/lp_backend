@@ -11,6 +11,10 @@ import { generateIcsContent, generateGoogleCalendarUrl, generateOutlookCalendarU
 import { generateMasterclassWorksheetPdf } from './masterclassPdfService';
 import { validateReferralInvite, ReferralValidationResult, saveWithReferralUse } from './masterclassReferralService';
 import { createEnvStripeClient, isPurchaseModeAccepted, retrieveCheckoutSessionCached } from './stripeWebhookEnv';
+import {
+  buildStripeTermsConsentParams,
+  getCurrentTermsVersion,
+} from './termsAcceptanceService';
 
 function getPrisma(): any {
   return prismaInstance;
@@ -809,6 +813,7 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
     },
     success_url: successUrl,
     cancel_url: cancelUrl,
+    ...buildStripeTermsConsentParams('en', frontendUrl),
     // N14: a referral checkout stays open one hour (Stripe's default is 24), the time its use is held for.
     ...(referralId ? { expires_at: Math.floor(Date.now() / 1000) + 60 * 60 } : {}),
     metadata: {
@@ -818,6 +823,7 @@ export async function createSessionAndEnrollment(payload: MasterclassUserPayload
       company: normalizedCompany,
       source: payload.source || (referralSource || 'website'),
       product: 'The Founder’s Next Move',
+      termsVersion: getCurrentTermsVersion(),
       ...(isReferralValid && referralCode ? { referralCode } : {}),
       ...(isReferralValid && referrerName ? { referrerName } : {}),
       ...(isReferralValid ? { discountPercent: referralDiscountPercent } : {}),

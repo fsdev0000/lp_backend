@@ -9,6 +9,12 @@ import { getStripeClient, isProductionEnvironment, recordEventProcessed, isEvent
 import { isPurchaseModeAccepted, retrieveCheckoutSessionCached } from './stripeWebhookEnv';
 import { upsertContact, sendEmail } from './ghl';
 import { getFrontendUrl, getBackendUrl, formatPurchaseAmount } from './bookInvoiceEmailService';
+import {
+  buildStripeTermsConsentParams,
+  extractTermsAcceptanceFromSession,
+  getCurrentTermsVersion,
+  recordCheckoutTermsAcceptance,
+} from './termsAcceptanceService';
 
 export const DEFAULT_BOOK_ID = 'reset-by-discipline';
 
@@ -373,6 +379,7 @@ export async function createAudiobookCheckoutSession(
 
   const session = await stripe.checkout.sessions.create({
     mode: 'payment',
+    locale: 'en',
     invoice_creation: {
       enabled: true,
       invoice_data: {
@@ -395,6 +402,7 @@ export async function createAudiobookCheckoutSession(
       returnPath
     )}`,
     cancel_url: `${frontendUrl}${returnPath.startsWith('/') ? returnPath : `/${returnPath}`}`,
+    ...buildStripeTermsConsentParams('en', frontendUrl),
     metadata: {
       bookId: normalized,
       productType: 'audiobook',
@@ -402,6 +410,7 @@ export async function createAudiobookCheckoutSession(
       returnPath,
       product: 'Reset by Discipline (English Audiobook)',
       author: 'Lionel Eersteling',
+      termsVersion: getCurrentTermsVersion(),
     },
   });
 
@@ -520,6 +529,19 @@ export async function checkPurchaseAccess(
             typeof session.payment_intent === 'string'
               ? session.payment_intent
               : session.payment_intent?.id || null;
+          const terms = extractTermsAcceptanceFromSession(session, purchase?.paidAt || new Date());
+
+          if (terms.accepted && terms.termsAcceptedAt && terms.termsVersion) {
+            await recordCheckoutTermsAcceptance({
+              productType: 'audiobook',
+              stripeSessionId: session.id,
+              customerEmail: rawEmail || purchase?.customerEmail || null,
+              termsVersion: terms.termsVersion,
+              termsAcceptedAt: terms.termsAcceptedAt,
+              productRef: normalized,
+              locale: 'en',
+            });
+          }
 
           if (purchase) {
             const updated = await prisma.audiobookPurchase.update({
@@ -532,6 +554,12 @@ export async function checkPurchaseAccess(
                 customerEmail: rawEmail || purchase.customerEmail,
                 customerName: rawName || purchase.customerName,
                 amount: session.amount_total ?? purchase.amount,
+                ...(terms.accepted && terms.termsAcceptedAt && !purchase.termsAcceptedAt
+                  ? { termsAcceptedAt: terms.termsAcceptedAt }
+                  : {}),
+                ...(terms.accepted && terms.termsVersion && !purchase.termsVersion
+                  ? { termsVersion: terms.termsVersion }
+                  : {}),
               },
             });
             return {
@@ -557,6 +585,8 @@ export async function checkPurchaseAccess(
                 amount: session.amount_total,
                 currency: session.currency || 'usd',
                 paidAt: new Date(),
+                termsAcceptedAt: terms.termsAcceptedAt,
+                termsVersion: terms.termsVersion,
               },
             });
             return {
@@ -664,6 +694,7 @@ export async function handleAudiobookWebhookSession(
 
   if (eventType === 'checkout.session.completed' || eventType === 'checkout.session.async_payment_succeeded') {
     const isPaid = session.payment_status === 'paid';
+    const terms = extractTermsAcceptanceFromSession(session, purchase?.paidAt || new Date());
     let accessToken = purchase?.accessToken;
 
     if (purchase && !isPaid && purchase.paymentStatus === 'paid') {
@@ -681,6 +712,12 @@ export async function handleAudiobookWebhookSession(
           customerEmail: customerEmail || purchase.customerEmail,
           customerName: customerName || purchase.customerName,
           amount: amount ?? purchase.amount,
+          ...(isPaid && terms.accepted && terms.termsAcceptedAt && !purchase.termsAcceptedAt
+            ? { termsAcceptedAt: terms.termsAcceptedAt }
+            : {}),
+          ...(isPaid && terms.accepted && terms.termsVersion && !purchase.termsVersion
+            ? { termsVersion: terms.termsVersion }
+            : {}),
         },
       });
       accessToken = purchase.accessToken;
@@ -700,7 +737,21 @@ export async function handleAudiobookWebhookSession(
           amount,
           currency: session.currency || 'usd',
           paidAt: isPaid ? new Date() : null,
+          termsAcceptedAt: isPaid ? terms.termsAcceptedAt : null,
+          termsVersion: isPaid ? terms.termsVersion : null,
         },
+      });
+    }
+
+    if (isPaid && terms.accepted && terms.termsAcceptedAt && terms.termsVersion) {
+      await recordCheckoutTermsAcceptance({
+        productType: 'audiobook',
+        stripeSessionId: sessionId,
+        customerEmail: customerEmail || purchase?.customerEmail || null,
+        termsVersion: terms.termsVersion,
+        termsAcceptedAt: terms.termsAcceptedAt,
+        productRef: session.metadata?.bookId || DEFAULT_BOOK_ID,
+        locale: 'en',
       });
     }
 

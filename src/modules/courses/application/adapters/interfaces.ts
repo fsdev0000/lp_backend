@@ -89,6 +89,8 @@ export interface RetrievedCourseCheckoutSession {
   transactionId: string | null;
   receiptNumber: string | null;
   receiptUrl: string | null;
+  termsAcceptedAt?: Date | null;
+  termsVersion?: string | null;
 }
 
 export interface IPaymentAdapter {

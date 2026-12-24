@@ -119,6 +119,8 @@ export interface PaymentEntity {
   livemode: boolean;
   paidAt: Date | null;
   refundedAt: Date | null;
+  termsAcceptedAt?: Date | null;
+  termsVersion?: string | null;
   createdAt: Date;
   updatedAt: Date;
 }

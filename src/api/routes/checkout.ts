@@ -12,6 +12,10 @@ import {
 } from '../../services/stripeWebhookEnv';
 import { maskIdentifier } from '../../services/stripeWebhookService';
 import { createRateLimiter } from '../../middleware/rateLimiter';
+import {
+  buildStripeTermsConsentParams,
+  getCurrentTermsVersion,
+} from '../../services/termsAcceptanceService';
 
 export const checkoutRouter = Router();
 
@@ -199,6 +203,7 @@ checkoutRouter.post('/create-checkout', checkoutCreateLimiter, async (req: Reque
 
     const session = await stripe.checkout.sessions.create({
       mode: 'payment',
+      locale: version,
       line_items: [
         {
           price: priceId,
@@ -207,11 +212,13 @@ checkoutRouter.post('/create-checkout', checkoutCreateLimiter, async (req: Reque
       ],
       success_url: `${frontendUrl}/payment-success?session_id={CHECKOUT_SESSION_ID}&version=${version}&from=${encodeURIComponent(returnPath)}`,
       cancel_url: `${frontendUrl}${returnPath}`,
+      ...buildStripeTermsConsentParams(version, frontendUrl),
       metadata: {
         product: productTitle,
         author: 'Lionel Eersteling',
         version,
         returnPath,
+        termsVersion: getCurrentTermsVersion(),
       },
     });
 

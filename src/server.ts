@@ -454,6 +454,7 @@ import {
   drainAppointmentReminderWorker,
 } from './services/reminderService';
 import { runNotificationRetention } from './modules/automation/notifications/inbox.service';
+import { runDataRetentionJob } from './services/dataRetentionService';
 
 import { validateAnalyticsCredentials } from './modules/analytics/adapters/credentialValidator';
 import { assertTokenEncryptionKeyConfigured } from './modules/automation/crypto/tokenCrypto';
@@ -485,6 +486,8 @@ httpServer.listen(PORT, () => {
     const runRetention = () => {
       // Inbox rows, sent/failed outbox rows and old used-password markers (B82).
       runNotificationRetention().catch((e) => console.warn('[Retention] Notification cleanup notice:', e?.message));
+      // 24-month operational PII retention (Privacy Policy v2.4 Section 5).
+      runDataRetentionJob().catch((e) => console.warn('[Retention] Data retention notice:', e?.message));
     };
     setTimeout(runRetention, 60 * 1000).unref();
     retentionTimer = setInterval(runRetention, RETENTION_INTERVAL_MS);
@@ -496,6 +499,16 @@ httpServer.listen(PORT, () => {
     console.log(
       `[Startup] APP_ENV=${getAppEnv()} is not the live backend: GSC/LinkedIn/Instagram sync jobs, the health daemon, the customer-email worker and notification retention are off.`
     );
+    if (getAppEnv() === 'staging') {
+      const runStagingRetentionDryRun = () => {
+        runDataRetentionJob({ dryRun: true }).catch((e) =>
+          console.warn('[Retention][DRY-RUN] Staging data retention preview notice:', e?.message)
+        );
+      };
+      setTimeout(runStagingRetentionDryRun, 60 * 1000).unref();
+      retentionTimer = setInterval(runStagingRetentionDryRun, RETENTION_INTERVAL_MS);
+      retentionTimer.unref();
+    }
   }
 
   syncDefaultReferralsToDb().catch((e) => console.warn('[Startup] Referral sync notice:', e?.message));

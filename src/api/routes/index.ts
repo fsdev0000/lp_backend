@@ -43,6 +43,7 @@ import {
 } from '../../middleware/crmRoleAuth';
 import { requireInternalKey } from '../../middleware/internalKeyAuth';
 import { signBookingToken } from '../../utils/bookingToken';
+import { runDataRetentionJob } from '../../services/dataRetentionService';
 
 // Pressure Scans belong to Leaders Performance: their review routes are closed to users without that brand.
 function requireLeadersPerformanceBrand(req: Request, res: Response, next: NextFunction): void {
@@ -1897,6 +1898,29 @@ apiRoutes.post('/cron/process-scheduled-emails', requireInternalKey, async (_req
   } catch (err: any) {
     console.error('[Cron] process-scheduled-emails failed:', err?.message || err);
     return res.status(500).json({ error: 'Processing failed' });
+  }
+});
+
+/**
+ * @openapi
+ * /cron/run-data-retention:
+ *   post:
+ *     summary: Run or preview 24-month data retention job
+ *     description: Always executes in read-only dry-run mode on non-production environments (staging/dev/test). Requires the X-Internal-Key header.
+ *     tags:
+ *       - Privacy
+ */
+apiRoutes.post('/cron/run-data-retention', requireInternalKey, async (req, res) => {
+  try {
+    const requestedDryRun = req.query.dryRun === 'true' || req.body?.dryRun === true;
+    const report = await runDataRetentionJob({ dryRun: requestedDryRun });
+    return res.status(200).json({
+      success: true,
+      ...report,
+    });
+  } catch (err: any) {
+    console.error('[Cron] run-data-retention failed:', err?.message || err);
+    return res.status(500).json({ error: 'Data retention run failed' });
   }
 });
 

@@ -604,3 +604,53 @@ export async function sendAdminBriefing(data: any, adminIds: string[]) {
         }
     }
 }
+
+export async function findContactByEmailPublic(email: string): Promise<any | null> {
+  const locationId = await getSecret('GHL_LOCATION_ID');
+  if (!locationId) throw new Error('GHL_LOCATION_ID not configured in Vault or env');
+  const headers = await ghlHeaders();
+  return findContactByEmail(email, locationId, headers);
+}
+
+export async function listAppointmentsForContact(contactId: string): Promise<any[]> {
+  const headers = await ghlHeaders();
+  const res = await fetch(`${GHL_BASE}/contacts/${encodeURIComponent(contactId)}/appointments`, {
+    method: 'GET',
+    headers,
+  });
+  if (!res.ok) {
+    throw new Error(`GHL appointments fetch failed (${res.status}): ${(await res.text().catch(() => '')).slice(0, 300)}`);
+  }
+  const data: any = await res.json().catch(() => ({}));
+  return Array.isArray(data?.events)
+    ? data.events
+    : Array.isArray(data?.appointments)
+      ? data.appointments
+      : [];
+}
+
+export async function deleteOpportunity(opportunityId: string): Promise<boolean> {
+  const headers = await ghlHeaders();
+  const res = await fetch(`${GHL_BASE}/opportunities/${encodeURIComponent(opportunityId)}`, {
+    method: 'DELETE',
+    headers,
+  });
+  if (!res.ok) {
+    console.warn(`[GHL] Failed to delete opportunity ${opportunityId} (${res.status}): ${(await res.text().catch(() => '')).slice(0, 200)}`);
+    return false;
+  }
+  return true;
+}
+
+export async function deleteContact(contactId: string): Promise<boolean> {
+  const headers = await ghlHeaders();
+  const res = await fetch(`${GHL_BASE}/contacts/${encodeURIComponent(contactId)}`, {
+    method: 'DELETE',
+    headers,
+  });
+  if (!res.ok) {
+    console.warn(`[GHL] Failed to delete contact ${contactId} (${res.status}): ${(await res.text().catch(() => '')).slice(0, 200)}`);
+    return false;
+  }
+  return true;
+}

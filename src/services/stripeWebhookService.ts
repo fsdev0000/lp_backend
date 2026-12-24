@@ -11,6 +11,10 @@ import { handleAudiobookWebhookSession } from './audiobookService';
 import { handleTextBookWebhookSession } from './bookInvoiceEmailService';
 import { coursePaymentWebhookUseCase } from '../modules/courses';
 import { isLiveStripeEnvironment, getEnvStripeSecretKey, createEnvStripeClient } from './stripeWebhookEnv';
+import {
+  extractTermsAcceptanceFromSession,
+  recordCheckoutTermsAcceptance,
+} from './termsAcceptanceService';
 
 /**
  * Determine whether the current runtime environment is Production.
@@ -417,6 +421,9 @@ async function handleCheckoutSessionSuccess(
         }
       }
 
+      const coursePaidAt = paidAt || (session.created ? new Date(session.created * 1000) : new Date());
+      const courseTerms = extractTermsAcceptanceFromSession(session, coursePaidAt);
+
       const courseRes = await coursePaymentWebhookUseCase.handleCheckoutCompleted({
         providerSessionId: sessionId,
         paymentIntentId,
@@ -432,10 +439,12 @@ async function handleCheckoutSessionSuccess(
         customerEmail: session.customer_details?.email || session.customer_email || null,
         customerName: session.customer_details?.name || null,
         attribution: Object.keys(utmAttribution).length > 0 ? utmAttribution : null,
-        paidAt: paidAt || (session.created ? new Date(session.created * 1000) : new Date()),
+        paidAt: coursePaidAt,
         transactionId: chargeId || paymentIntentId || sessionId,
         receiptNumber,
         receiptUrl,
+        termsAcceptedAt: courseTerms.termsAcceptedAt,
+        termsVersion: courseTerms.termsVersion,
       });
       if (courseRes.handled) {
         await recordEventProcessed(eventId, 'checkout.session.completed', {
@@ -492,6 +501,11 @@ async function handleCheckoutSessionSuccess(
     const wasPaid = enrollment.paymentStatus === 'paid';
     // B104: test or live mode, as Stripe reported it.
     parsedMetadata.livemode = session.livemode;
+    const masterclassTerms = extractTermsAcceptanceFromSession(session, enrollment.paidAt || new Date());
+    if (masterclassTerms.accepted && masterclassTerms.termsAcceptedAt && masterclassTerms.termsVersion) {
+      parsedMetadata.termsAcceptedAt = masterclassTerms.termsAcceptedAt.toISOString();
+      parsedMetadata.termsVersion = masterclassTerms.termsVersion;
+    }
 
     await prisma.masterclassEnrollment.update({
       where: { id: enrollment.id },
@@ -507,6 +521,18 @@ async function handleCheckoutSessionSuccess(
         metadata: JSON.stringify(parsedMetadata),
       },
     });
+
+    if (masterclassTerms.accepted && masterclassTerms.termsAcceptedAt && masterclassTerms.termsVersion) {
+      await recordCheckoutTermsAcceptance({
+        productType: 'masterclass',
+        stripeSessionId: sessionId,
+        customerEmail: trustedEmail,
+        termsVersion: masterclassTerms.termsVersion,
+        termsAcceptedAt: masterclassTerms.termsAcceptedAt,
+        productRef: enrollment.courseKey || 'founders-next-move',
+        locale: session.metadata?.locale === 'nl' ? 'nl' : 'en',
+      });
+    }
 
     // Increment referral usage count once, when the enrollment first becomes paid (N9: not on every retry)
     if (session.metadata?.referralCode && !wasPaid) {

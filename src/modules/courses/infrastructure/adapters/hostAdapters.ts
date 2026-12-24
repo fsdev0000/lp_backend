@@ -33,6 +33,11 @@ import {
   isPurchaseModeAccepted,
   retrieveCheckoutSessionCached,
 } from '../../../../services/stripeWebhookEnv';
+import {
+  buildStripeTermsConsentParams,
+  extractTermsAcceptanceFromSession,
+  getCurrentTermsVersion,
+} from '../../../../services/termsAcceptanceService';
 import { getSupabaseClient } from '../../../../services/supabaseStorageService';
 import {
   crmUserFromSessionPayload,
@@ -745,11 +750,13 @@ export class StripePaymentAdapter implements IPaymentAdapter {
       success_url: input.successUrl,
       cancel_url: input.cancelUrl,
       allow_promotion_codes: false,
+      ...buildStripeTermsConsentParams(input.locale === 'nl' ? 'nl' : 'en'),
       metadata: {
         module: 'courses',
         courseId: input.courseId,
         courseSlug: input.courseSlug,
         locale: input.locale === 'nl' ? 'nl' : 'en',
+        termsVersion: getCurrentTermsVersion(),
         ...(input.enrollmentId ? { enrollmentId: input.enrollmentId } : {}),
         ...(input.leadSource ? { source: input.leadSource } : {}),
         ...(input.howDidYouHear ? { howDidYouHear: input.howDidYouHear } : {}),
@@ -825,6 +832,8 @@ export class StripePaymentAdapter implements IPaymentAdapter {
       }
     }
 
+    const termsAcceptance = extractTermsAcceptanceFromSession(session, paidAt);
+
     return {
       providerSessionId: session.id,
       paymentStatus: session.payment_status || 'unpaid',
@@ -844,6 +853,8 @@ export class StripePaymentAdapter implements IPaymentAdapter {
       transactionId: chargeId || paymentIntentId || session.id,
       receiptNumber,
       receiptUrl,
+      termsAcceptedAt: termsAcceptance.termsAcceptedAt,
+      termsVersion: termsAcceptance.termsVersion,
     };
   }
 

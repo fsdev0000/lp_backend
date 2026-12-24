@@ -367,6 +367,8 @@ model AudiobookPurchase {
   accessToken           String    @unique @map("access_token")
   expiresAt             DateTime? @map("expires_at")
   paidAt                DateTime? @map("paid_at")
+  termsAcceptedAt       DateTime? @map("terms_accepted_at")
+  termsVersion          String?   @map("terms_version")
   createdAt             DateTime  @default(now()) @map("created_at")
   updatedAt             DateTime  @updatedAt @map("updated_at")
 
@@ -1427,6 +1429,8 @@ model CoursePayment {
   livemode              Boolean   @default(false)
   paidAt                DateTime? @map("paid_at")
   refundedAt            DateTime? @map("refunded_at")
+  termsAcceptedAt       DateTime? @map("terms_accepted_at")
+  termsVersion          String?   @map("terms_version")
   createdAt             DateTime  @default(now()) @map("created_at")
   updatedAt             DateTime  @updatedAt @map("updated_at")
 

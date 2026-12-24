@@ -177,6 +177,8 @@ export interface IPaymentRepository {
     paidAt: Date;
     expiresAt: Date | null;
     totalVideosCount: number;
+    termsAcceptedAt?: Date | null;
+    termsVersion?: string | null;
   }): Promise<void>;
   updatePaymentAndRevokeTx(input: {
     paymentId: string;

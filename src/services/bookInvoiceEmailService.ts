@@ -5,6 +5,10 @@ import Stripe from 'stripe';
 import { prisma } from '../utils/prisma';
 import { getStripeClient, recordEventProcessed, maskIdentifier } from './stripeWebhookService';
 import { upsertContact, sendEmail } from './ghl';
+import {
+  extractTermsAcceptanceFromSession,
+  recordCheckoutTermsAcceptance,
+} from './termsAcceptanceService';
 
 /** N6: one paid session downloads the PDF at most this often per day (not in a loop). */
 const BOOK_DOWNLOADS_PER_DAY = 10;
@@ -588,6 +592,19 @@ export async function handleTextBookWebhookSession(
         : session.payment_intent?.id || null;
 
     if (isPaid && customerEmail) {
+      const bookTerms = extractTermsAcceptanceFromSession(session);
+      if (bookTerms.accepted && bookTerms.termsAcceptedAt && bookTerms.termsVersion) {
+        await recordCheckoutTermsAcceptance({
+          productType: 'book_pdf',
+          stripeSessionId: sessionId,
+          customerEmail,
+          termsVersion: bookTerms.termsVersion,
+          termsAcceptedAt: bookTerms.termsAcceptedAt,
+          productRef: `reset-by-discipline-${version}`,
+          locale: version,
+        });
+      }
+
       // Idempotency check: prevent sending duplicate emails for the same payment session
       const alreadySent = await isBookInvoiceEmailSent(sessionId);
       if (alreadySent) {
@@ -689,6 +706,18 @@ export async function sendTextBookPurchaseEmailsIfPending(
   if (!customerEmail) return false;
 
   const version = detectBookVersion(checkoutSession);
+  const bookTerms = extractTermsAcceptanceFromSession(checkoutSession);
+  if (bookTerms.accepted && bookTerms.termsAcceptedAt && bookTerms.termsVersion) {
+    await recordCheckoutTermsAcceptance({
+      productType: 'book_pdf',
+      stripeSessionId: sessionId,
+      customerEmail,
+      termsVersion: bookTerms.termsVersion,
+      termsAcceptedAt: bookTerms.termsAcceptedAt,
+      productRef: `reset-by-discipline-${version}`,
+      locale: version,
+    });
+  }
   const paymentIntentId =
     typeof checkoutSession.payment_intent === 'string'
       ? checkoutSession.payment_intent

@@ -16,6 +16,7 @@ import {
 } from '../../domain/rules/courseRules';
 import { CourseMediaCache } from '../../infrastructure/cache/courseMediaCache';
 import { IEmailDeliveryAdapter, IGhlAdapter, IPaymentAdapter } from '../adapters/interfaces';
+import { recordCheckoutTermsAcceptance } from '../../../../services/termsAcceptanceService';
 
 export class CreateCourseCheckoutUseCase {
   constructor(
@@ -245,6 +246,8 @@ export class HandleCoursePaymentWebhookUseCase {
     transactionId?: string | null;
     receiptNumber?: string | null;
     receiptUrl?: string | null;
+    termsAcceptedAt?: Date | null;
+    termsVersion?: string | null;
   }): Promise<{ handled: boolean; message: string; alreadyOwned?: boolean; refunded?: boolean }> {
     const payment = await this.paymentRepo.findByProviderSessionId(input.providerSessionId);
     if (
@@ -436,7 +439,21 @@ export class HandleCoursePaymentWebhookUseCase {
       paidAt,
       expiresAt,
       totalVideosCount: videos.length,
+      termsAcceptedAt: input.termsAcceptedAt ?? null,
+      termsVersion: input.termsVersion ?? null,
     });
+
+    if (input.termsAcceptedAt && input.termsVersion) {
+      await recordCheckoutTermsAcceptance({
+        productType: 'course',
+        stripeSessionId: input.providerSessionId,
+        customerEmail: enrollment.email,
+        termsVersion: input.termsVersion,
+        termsAcceptedAt: input.termsAcceptedAt,
+        productRef: course.slug,
+        locale: input.metadataLocale || 'en',
+      });
+    }
 
     if (!wasAlreadyPaid) {
       const displayName = enrollment.fullName || input.customerName || null;
@@ -739,6 +756,8 @@ export class ConfirmCourseCheckoutUseCase {
       transactionId: session.transactionId,
       receiptNumber: session.receiptNumber,
       receiptUrl: session.receiptUrl,
+      termsAcceptedAt: session.termsAcceptedAt ?? null,
+      termsVersion: session.termsVersion ?? null,
     });
 
     const alreadyOwned = Boolean(webhookRes.alreadyOwned);

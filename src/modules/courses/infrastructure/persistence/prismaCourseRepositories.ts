@@ -369,6 +369,8 @@ export class PrismaPaymentRepository implements IPaymentRepository {
     paidAt: Date;
     expiresAt: Date | null;
     totalVideosCount: number;
+    termsAcceptedAt?: Date | null;
+    termsVersion?: string | null;
   }): Promise<void> {
     await this.prisma.$transaction(async (tx) => {
       await tx.coursePayment.update({
@@ -380,6 +382,8 @@ export class PrismaPaymentRepository implements IPaymentRepository {
           currency: input.currency,
           livemode: input.livemode,
           paidAt: input.paidAt,
+          ...(input.termsAcceptedAt ? { termsAcceptedAt: input.termsAcceptedAt } : {}),
+          ...(input.termsVersion ? { termsVersion: input.termsVersion } : {}),
         },
       });
       await tx.courseEnrollment.update({
